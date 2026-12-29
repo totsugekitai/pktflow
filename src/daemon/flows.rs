@@ -289,10 +289,10 @@ mod tests {
         let idle = names(&[]);
         let running = RunningFlows::from([("p1", idle.as_slice())]);
         let mut ranged = flow("f1", "p1", 10);
-        ranged.size = Some(model::Size {
-            choice: "increment".into(),
-            fixed: None,
-        });
+        ranged.packet[1] = serde_json::from_value(json!({"choice": "ipv4", "ipv4": {
+            "time_to_live": {"choice": "random", "random": {"min": 2, "max": 1}},
+        }}))
+        .unwrap();
 
         let Err(err) = plan_start(
             &names(&["f1"]),

@@ -2,8 +2,20 @@
 
 #include <stdint.h>
 
+#include <rte_build_config.h>
 #include <rte_mbuf.h>
 #include <rte_mbuf_core.h>
+
+#include <assert.h>
+
+#include "dpdk_api.h"
+
+// Comparing two equal values is the point of this check.
+// NOLINTBEGIN(misc-redundant-expression)
+static_assert(
+        DPDK_MBUF_HEADROOM == RTE_PKTMBUF_HEADROOM,
+        "DPDK_MBUF_HEADROOM differs from the headroom of the DPDK build");
+// NOLINTEND(misc-redundant-expression)
 
 static inline struct rte_mbuf *to_rte_mbuf(dpdk_mbuf_t *m) {
         return (struct rte_mbuf *)m;

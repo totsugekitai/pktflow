@@ -213,8 +213,8 @@ curl -X POST localhost:7878/control/state -d '{
 
 - tx_rx: only `port`. `tx_name` is the transmitting port. `rx_names` is optional; its first entry is reported as `port_rx`
 - packet: one `ethernet` header, an optional `vlan` header, and exactly one of `ipv4`, `ipv6`, or `arp`
-- size: only `fixed`. Frame length in bytes including the FCS (default: 64). Ignored for ARP
-- rate: `pps`, `bps`, `kbps`, `mbps`, or `gbps` (integers). Sends at full speed if omitted. Bit rates count L2 frames without the FCS, preamble, and IFG
+- size: only `fixed`. Frame length in bytes including the FCS (default: 64, at most 1522, because the port MTU stays at the default of 1500). Ignored for ARP, but the limit still applies
+- rate: `pps`, `bps`, `kbps`, `mbps`, or `gbps` (integers). Sends at full speed if omitted. Bit rates count L2 frames without the FCS, preamble, and IFG. A `kbps` or `mbps` value must fit in an unsigned 64-bit integer when converted to bits per second
 - duration: `continuous` (default) or `fixed_packets`
 
 Header fields (all optional):
@@ -242,7 +242,8 @@ Each field takes one of these patterns:
 {"choice": "random", "random": {"min": "10.0.0.1", "max": "10.0.0.254", "seed": 1, "count": 100}}
 ```
 
-- The values repeat after `count` packets (default: 1)
+- The values repeat after `count` packets (default: 1, from 1 to 65536)
+- `values` takes at most 65536 entries
 - `random` is not available for MAC addresses. A `seed` of 0 (default) gives a different sequence each time
 - The combined cycle of all fields in a flow (the least common multiple of their lengths) must not exceed 65536
 - Some errors, such as a `size` too small for the headers or a cycle that is too long, are only reported when the flow is started

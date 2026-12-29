@@ -38,8 +38,9 @@ impl Mbuf {
     }
 
     pub fn append(&mut self, len: usize) -> Option<&mut [u8]> {
+        let dpdk_len = u16::try_from(len).ok()?;
         unsafe {
-            let ptr = ffi::dpdk_mbuf_append(self.ptr, len as u16);
+            let ptr = ffi::dpdk_mbuf_append(self.ptr, dpdk_len);
             if ptr.is_null() {
                 None
             } else {
@@ -170,5 +171,19 @@ impl<'a> Iterator for IterMut<'a> {
         let ptr = self.current;
         self.current = unsafe { self.current.add(1) };
         Some(unsafe { &mut *ptr })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr::null_mut;
+
+    use super::*;
+
+    #[test]
+    fn append_rejects_a_length_above_u16_without_calling_dpdk() {
+        // DPDK would dereference the null pointer and crash the test.
+        let mut mbuf = Mbuf { ptr: null_mut() };
+        assert!(mbuf.append(usize::from(u16::MAX) + 1).is_none());
     }
 }

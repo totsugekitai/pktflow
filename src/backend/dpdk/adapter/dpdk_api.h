@@ -101,6 +101,8 @@ uint16_t dpdk_tx_queue_burst(
         const uint16_t nb_pkts);
 
 // DPDK mbuf
+// Room reserved in front of the data of a new mbuf (RTE_PKTMBUF_HEADROOM).
+#define DPDK_MBUF_HEADROOM 128
 // uint32_t dpdk_mbuf_pkt_len(dpdk_mbuf_t *m);
 void *dpdk_mbuf_data(dpdk_mbuf_t *m);
 uint16_t dpdk_mbuf_data_len(dpdk_mbuf_t *m);

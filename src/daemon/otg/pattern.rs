@@ -91,6 +91,26 @@ impl PatternStep for u16 {
     }
 }
 
+/// Longest supported cycle of values: of one field, and of all fields of
+/// a flow combined. Bounds the size and build time of the frame table.
+pub const MAX_PATTERN_PERIOD: u64 = 65536;
+
+/// The `count` of a counting pattern, in `1..=MAX_PATTERN_PERIOD`.
+#[derive(Debug, Clone, Copy)]
+pub struct PatternCount(u32);
+
+impl TryFrom<u32> for PatternCount {
+    type Error = anyhow::Error;
+
+    fn try_from(count: u32) -> Result<Self> {
+        ensure!(
+            (1..=MAX_PATTERN_PERIOD).contains(&u64::from(count)),
+            "pattern count ({count}) must be between 1 and {MAX_PATTERN_PERIOD}"
+        );
+        Ok(Self(count))
+    }
+}
+
 /// One OTG `Pattern.*` choice for a header field of type `T`. `auto` is
 /// intentionally absent: it only makes sense for `Flow.Router` (device)
 /// endpoints, which pktflow does not support (flows only use
@@ -102,18 +122,18 @@ pub enum Pattern<T> {
     Increment {
         start: T,
         step: T,
-        count: u32,
+        count: PatternCount,
     },
     Decrement {
         start: T,
         step: T,
-        count: u32,
+        count: PatternCount,
     },
     Random {
         min: T,
         max: T,
         seed: u32,
-        count: u32,
+        count: PatternCount,
     },
 }
 
@@ -144,20 +164,18 @@ impl<T: PatternStep> Pattern<T> {
                 vs.clone()
             }
             Pattern::Increment { start, step, count } => {
-                ensure!(*count >= 1, "pattern increment count must be at least 1");
                 let m = mask(T::BITS);
                 let base = start.to_u128() & m;
                 let delta = step.to_u128() & m;
-                (0..*count)
+                (0..count.0)
                     .map(|i| T::from_u128(base.wrapping_add(delta.wrapping_mul(i as u128)) & m))
                     .collect()
             }
             Pattern::Decrement { start, step, count } => {
-                ensure!(*count >= 1, "pattern decrement count must be at least 1");
                 let m = mask(T::BITS);
                 let base = start.to_u128() & m;
                 let delta = step.to_u128() & m;
-                (0..*count)
+                (0..count.0)
                     .map(|i| T::from_u128(base.wrapping_sub(delta.wrapping_mul(i as u128)) & m))
                     .collect()
             }
@@ -167,7 +185,6 @@ impl<T: PatternStep> Pattern<T> {
                 seed,
                 count,
             } => {
-                ensure!(*count >= 1, "pattern random count must be at least 1");
                 let lo = min.to_u128();
                 let hi = max.to_u128();
                 ensure!(lo <= hi, "pattern random \"min\" must not exceed \"max\"");
@@ -175,12 +192,12 @@ impl<T: PatternStep> Pattern<T> {
                 // other value must reproduce the same sequence every time.
                 if *seed == 0 {
                     let mut rng = rand::rng();
-                    (0..*count)
+                    (0..count.0)
                         .map(|_| T::from_u128(rng.random_range(lo..=hi)))
                         .collect()
                 } else {
                     let mut rng = StdRng::seed_from_u64(*seed as u64);
-                    (0..*count)
+                    (0..count.0)
                         .map(|_| T::from_u128(rng.random_range(lo..=hi)))
                         .collect()
                 }
@@ -254,6 +271,11 @@ where
                 .values
                 .context("pattern choice \"values\" requires a \"values\" field")?;
             ensure!(!values.is_empty(), "pattern \"values\" must not be empty");
+            ensure!(
+                values.len() as u64 <= MAX_PATTERN_PERIOD,
+                "pattern \"values\" has {} entries, more than the limit of {MAX_PATTERN_PERIOD}",
+                values.len()
+            );
             Pattern::Values(
                 values
                     .into_iter()
@@ -268,7 +290,7 @@ where
             Pattern::Increment {
                 start: convert(c.start)?,
                 step: convert(c.step)?,
-                count: c.count,
+                count: c.count.try_into().context("pattern choice \"increment\"")?,
             }
         }
         "decrement" => {
@@ -278,7 +300,7 @@ where
             Pattern::Decrement {
                 start: convert(c.start)?,
                 step: convert(c.step)?,
-                count: c.count,
+                count: c.count.try_into().context("pattern choice \"decrement\"")?,
             }
         }
         "random" => {
@@ -293,7 +315,7 @@ where
                 min: convert(r.min)?,
                 max: convert(r.max)?,
                 seed: r.seed,
-                count: r.count,
+                count: r.count.try_into().context("pattern choice \"random\"")?,
             }
         }
         "auto" => bail!(
@@ -314,7 +336,13 @@ pub fn lcm(a: u64, b: u64) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    fn count(n: u32) -> PatternCount {
+        n.try_into().unwrap()
+    }
 
     #[test]
     fn value_pattern_has_period_one() {
@@ -336,7 +364,7 @@ mod tests {
         let p = Pattern::Increment {
             start: 254u8,
             step: 1,
-            count: 4,
+            count: count(4),
         }
         .resolve()
         .unwrap();
@@ -351,7 +379,7 @@ mod tests {
         let p = Pattern::Decrement {
             start: 1u8,
             step: 1,
-            count: 3,
+            count: count(3),
         }
         .resolve()
         .unwrap();
@@ -363,7 +391,7 @@ mod tests {
         let p = Pattern::Increment {
             start: Ipv4Addr::new(10, 0, 0, 1),
             step: Ipv4Addr::new(0, 0, 0, 1),
-            count: 3,
+            count: count(3),
         }
         .resolve()
         .unwrap();
@@ -378,7 +406,7 @@ mod tests {
             min: 0u16,
             max: 1000,
             seed: 42,
-            count: 5,
+            count: count(5),
         };
         let a = pattern.resolve().unwrap();
         let b = pattern.resolve().unwrap();
@@ -394,7 +422,7 @@ mod tests {
             min: 10u8,
             max: 5,
             seed: 1,
-            count: 1,
+            count: count(1),
         }
         .resolve()
         .unwrap_err();
@@ -406,5 +434,43 @@ mod tests {
         assert_eq!(lcm(4, 3), Some(12));
         assert_eq!(lcm(1, 5), Some(5));
         assert_eq!(lcm(6, 4), Some(12));
+    }
+
+    /// Parses a counting pattern as a client sends it.
+    fn parse_counter(choice: &str, count: u32) -> Result<Pattern<u8>> {
+        let body = match choice {
+            "random" => json!({"min": 0, "max": 1, "count": count}),
+            _ => json!({"start": 0, "step": 1, "count": count}),
+        };
+        let raw = serde_json::from_value(json!({"choice": choice, choice: body})).unwrap();
+        from_raw(raw, |v: u8| Ok(v), true)
+    }
+
+    #[test]
+    fn parsing_limits_the_count_of_a_pattern() {
+        for choice in ["increment", "decrement", "random"] {
+            for count in [1, 65536] {
+                parse_counter(choice, count).unwrap();
+            }
+            for count in [0, 65537, u32::MAX] {
+                let msg = format!("{:#}", parse_counter(choice, count).unwrap_err());
+                assert!(msg.contains(choice), "{msg}");
+                assert!(msg.contains(&format!("count ({count})")), "{msg}");
+                assert!(msg.contains("65536"), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn parsing_limits_the_length_of_values() {
+        let parse = |len: usize| {
+            let raw = serde_json::from_value(json!({"choice": "values", "values": vec![0; len]}));
+            from_raw(raw.unwrap(), |v: u8| Ok(v), true)
+        };
+        parse(65536).unwrap();
+        let msg = parse(65537).unwrap_err().to_string();
+        assert!(msg.contains("values"), "{msg}");
+        assert!(msg.contains("65537"), "{msg}");
+        assert!(msg.contains("65536"), "{msg}");
     }
 }

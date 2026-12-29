@@ -2,6 +2,9 @@ use std::{fmt, str::FromStr};
 
 use anyhow::{Context, anyhow, ensure};
 
+/// Length of the frame check sequence, which the NIC appends.
+pub const FCS_LEN: usize = 4;
+
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MacAddr([u8; 6]);

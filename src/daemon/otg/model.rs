@@ -17,9 +17,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    backend::MAX_FRAME_LEN,
     config::{DEFAULT_RX_DESC, PortConfig},
     daemon::otg::pattern::{self, Pattern, RawPattern},
-    proto::ether::MacAddr,
+    proto::ether::{FCS_LEN, MacAddr},
 };
 
 // ---------------------------------------------------------------------
@@ -377,6 +378,9 @@ impl TryFrom<Header> for ResolvedHeader {
 // Flow.size / Flow.rate / Flow.duration
 // ---------------------------------------------------------------------
 
+/// Largest supported `Flow.size.fixed`.
+const MAX_FIXED_SIZE: u32 = (MAX_FRAME_LEN + FCS_LEN) as u32;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Size {
     #[serde(default = "default_choice_fixed")]
@@ -397,7 +401,12 @@ impl Size {
             "flow size choice {:?} is not supported (only \"fixed\")",
             self.choice
         );
-        Ok(self.fixed.unwrap_or(64))
+        let len = self.fixed.unwrap_or(64);
+        ensure!(
+            len <= MAX_FIXED_SIZE,
+            "size.fixed ({len}) exceeds the limit of {MAX_FIXED_SIZE}"
+        );
+        Ok(len)
     }
 }
 
@@ -417,6 +426,13 @@ fn default_choice_pps() -> String {
     "pps".into()
 }
 
+/// Converts a rate given in units of `bits` bits per second.
+fn to_bps(choice: &str, value: u64, bits: u64) -> Result<u64> {
+    value.checked_mul(bits).with_context(|| {
+        format!("flow rate {choice} ({value}) does not fit in u64 bits per second")
+    })
+}
+
 impl TryFrom<Rate> for crate::proto::stream::Rate {
     type Error = anyhow::Error;
 
@@ -425,8 +441,8 @@ impl TryFrom<Rate> for crate::proto::stream::Rate {
         Ok(match r.choice.as_str() {
             "pps" => R::Pps(r.pps.unwrap_or(1000)),
             "bps" => R::Bps(r.bps.unwrap_or(1_000_000_000)),
-            "kbps" => R::Bps(r.kbps.unwrap_or(1_000_000) * 1_000),
-            "mbps" => R::Bps(r.mbps.unwrap_or(1_000) * 1_000_000),
+            "kbps" => R::Bps(to_bps("kbps", r.kbps.unwrap_or(1_000_000), 1_000)?),
+            "mbps" => R::Bps(to_bps("mbps", r.mbps.unwrap_or(1_000), 1_000_000)?),
             "gbps" => R::Bps(r.gbps.unwrap_or(1) as u64 * 1_000_000_000),
             "percentage" => bail!(
                 "flow rate choice \"percentage\" is not supported (pktflow does not track negotiated port bandwidth)"
@@ -772,6 +788,8 @@ pub struct Version {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn port(location: &str) -> Port {
@@ -810,5 +828,22 @@ mod tests {
             parsed.to_location_string(),
             "0000:0a:00.1?rxq=4&txq=2&rxd=64"
         );
+    }
+
+    fn parse_rate(choice: &str, value: u64) -> Result<crate::proto::stream::Rate> {
+        let rate: Rate = serde_json::from_value(json!({"choice": choice, choice: value})).unwrap();
+        rate.try_into()
+    }
+
+    #[test]
+    fn a_rate_must_fit_in_u64_bits_per_second() {
+        use crate::proto::stream::Rate as R;
+        for (choice, unit) in [("kbps", 1_000), ("mbps", 1_000_000)] {
+            let largest = u64::MAX / unit;
+            assert_eq!(parse_rate(choice, largest).unwrap(), R::Bps(largest * unit));
+            let msg = parse_rate(choice, largest + 1).unwrap_err().to_string();
+            assert!(msg.contains(choice), "{msg}");
+            assert!(msg.contains(&(largest + 1).to_string()), "{msg}");
+        }
     }
 }

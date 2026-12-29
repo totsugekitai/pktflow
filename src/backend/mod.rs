@@ -5,6 +5,10 @@ use serde::Serialize;
 
 pub mod dpdk;
 
+/// Longest frame, without the FCS, that a port sends with the default MTU of
+/// 1500, VLAN tag included.
+pub const MAX_FRAME_LEN: usize = 1518;
+
 /// Hardware-level counters of one port as reported by the backend
 /// (`rte_eth_stats` for DPDK). Values are cumulative since port start.
 #[derive(Debug, Clone, Copy, Default, Serialize)]

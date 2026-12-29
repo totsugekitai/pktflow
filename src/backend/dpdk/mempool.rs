@@ -6,12 +6,20 @@ use std::{
 
 use anyhow::{Context, Error, Result, ensure};
 
-use crate::backend::dpdk::{ffi, mbuf::MbufBurst, queue::TX_DESC};
+use crate::backend::{
+    MAX_FRAME_LEN,
+    dpdk::{ffi, mbuf::MbufBurst, queue::TX_DESC},
+};
 
 /// Mbufs each lcore keeps in its local cache of a port pool.
 pub(super) const MBUF_CACHE_SIZE: u32 = 256;
-/// Data room of each mbuf in a port pool, headroom included.
+/// Data room of each mbuf in a port pool, headroom included. Rx buffers and
+/// one-shot frames need more than the `MAX_FRAME_LEN` checked below.
 pub(super) const MBUF_DATA_ROOM: u16 = 2048;
+const _: () = assert!(
+    ffi::DPDK_MBUF_HEADROOM as usize + MAX_FRAME_LEN <= MBUF_DATA_ROOM as usize,
+    "the longest frame does not fit in an mbuf"
+);
 /// Mbufs reserved per lcore: DPDK lets a cache grow to 1.5x its size before
 /// flushing, and the rest covers bursts in flight.
 const LCORE_RESERVE: u32 = 2 * MBUF_CACHE_SIZE;
