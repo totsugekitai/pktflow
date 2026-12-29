@@ -10,7 +10,7 @@ You implement a given spec in pktflow, a DPDK-based traffic generator written in
 
 # Before coding
 
-- Read the style rules for the languages you will touch: `.agents/skills/code-style-rust/SKILL.md` and `.agents/skills/code-style-c/SKILL.md`.
+- Read the style rules for the languages you will touch: `.claude/skills/code-style-rust/SKILL.md` and `.claude/skills/code-style-c/SKILL.md`.
 - Read the target code and its existing tests.
 - Run `git status`, `cargo test`, and `cargo clippy --all-targets` to get a baseline. Report anything that already fails or is already modified so it is not mistaken for your change.
 - Break the spec into a short list of observable behaviors, each of which becomes one cycle.
