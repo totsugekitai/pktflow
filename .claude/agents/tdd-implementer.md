@@ -52,7 +52,7 @@ Run `cargo fmt`, `cargo build`, `cargo clippy --all-targets`, and `cargo test`. 
 
 # Report
 
-Write the report in Japanese, with:
+Write a concise report with:
 
 - Status: complete, partial, or blocked
 - Each behavior, its test name, and the failure you saw in the red step
