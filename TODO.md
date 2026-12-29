@@ -58,9 +58,11 @@ Defects in existing code, as opposed to the intentional gaps above.
 
 ## Daemon
 
-- `POST /config` is not atomic: if adding one port fails, ports added
-  before it stay and keep running although the request returned an error.
-- Errors from adding a port do not always name the port.
+- If a port keeps transmitting while `POST /config` drops one of its
+  running flows, starting another flow on that port panics the daemon
+  (`start_flows` looks the dropped flow up in `self.flows`). Until a
+  flow of the same name is configured on that port again, the dropped
+  flow's Tx also cannot be stopped, so the port cannot be removed.
 
 ## Backend
 

@@ -14,6 +14,7 @@
 
 mod api;
 mod otg;
+mod ports;
 
 use std::{
     collections::HashMap,
@@ -32,7 +33,10 @@ use crate::{
         dpdk::{DpdkBackend, Lcore},
     },
     config::{Config, PortConfig, find_duplicate_pci},
-    daemon::otg::{flow::FlowConfig, model},
+    daemon::{
+        otg::{flow::FlowConfig, model},
+        ports::{CurrentPort, PortOps, apply_plan, plan_ports},
+    },
     signal,
     worker::{
         StopFlag,
@@ -238,6 +242,115 @@ fn validate_ports(ports: &[model::Port]) -> Result<HashMap<String, PortConfig>> 
     Ok(new_ports)
 }
 
+/// What outlives a port's removal, so that it can be restored.
+struct SavedPort {
+    location: PortConfig,
+    counters: Arc<PortCounters>,
+    last_pcap: Option<PathBuf>,
+    pcap_seq: u32,
+}
+
+/// [`PortOps`] on the real devices.
+struct DpdkPortOps<'a> {
+    ports: &'a mut HashMap<String, PortEntry>,
+    backend: &'a mut DpdkBackend,
+}
+
+impl DpdkPortOps<'_> {
+    /// Initializes and starts the device and its Rx worker. On failure the
+    /// device is removed from the backend again.
+    fn bring_up(&mut self, name: &str, saved: SavedPort) -> Result<()> {
+        let pci = saved.location.pci().clone();
+        let port = self.backend.add_port(&saved.location)?;
+        let up = port.write().unwrap().start();
+        if let Err(e) = up {
+            drop(port);
+            let _ = self.backend.remove_port(pci.as_str());
+            return Err(e.context("failed to bring up the port"));
+        }
+        let stop = StopFlag::new();
+        let worker = RxWorker::new(port.clone(), stop.clone(), saved.counters.clone());
+        let handle = match self.backend.spawn(worker) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(port);
+                let _ = self.backend.remove_port(pci.as_str());
+                return Err(e.context("failed to start the Rx worker"));
+            }
+        };
+        info!("Port {name:?} ({pci}) added.");
+        self.ports.insert(
+            name.to_string(),
+            PortEntry {
+                port,
+                location: saved.location,
+                rx: Task {
+                    handle,
+                    stop,
+                    done: StopFlag::new(),
+                },
+                tx: None,
+                tx_flow_names: Vec::new(),
+                pcap: None,
+                counters: saved.counters,
+                last_pcap: saved.last_pcap,
+                pcap_seq: saved.pcap_seq,
+            },
+        );
+        Ok(())
+    }
+}
+
+impl PortOps for DpdkPortOps<'_> {
+    type Saved = SavedPort;
+
+    fn add(&mut self, name: &str, config: &PortConfig) -> Result<()> {
+        self.bring_up(
+            name,
+            SavedPort {
+                location: config.clone(),
+                counters: Arc::new(PortCounters::new()),
+                last_pcap: None,
+                pcap_seq: 0,
+            },
+        )
+    }
+
+    /// The port must have no tx or capture task.
+    fn remove(&mut self, name: &str) -> Result<SavedPort> {
+        let PortEntry {
+            port,
+            location,
+            rx,
+            counters,
+            last_pcap,
+            pcap_seq,
+            ..
+        } = self
+            .ports
+            .remove(name)
+            .with_context(|| format!("no port {name:?}"))?;
+        rx.stop.signal();
+        self.backend.reap(rx.handle);
+        // The device is detached when the last `Arc` drops.
+        drop(port);
+        // Fails only for an unregistered PCI address, which is not expected
+        // here; the port would not be restored.
+        self.backend.remove_port(location.pci().as_str())?;
+        info!("Port {name:?} ({}) removed.", location.pci());
+        Ok(SavedPort {
+            location,
+            counters,
+            last_pcap,
+            pcap_seq,
+        })
+    }
+
+    fn restore(&mut self, name: &str, saved: SavedPort) -> Result<()> {
+        self.bring_up(name, saved)
+    }
+}
+
 struct Daemon {
     ports: HashMap<String, PortEntry>,
     /// Stored verbatim so `GetConfig` echoes exactly what was
@@ -348,84 +461,22 @@ impl Daemon {
             );
         }
 
-        // Ports removed from the config.
-        let removed: Vec<String> = self
-            .ports
-            .keys()
-            .filter(|n| !new_ports.contains_key(*n))
-            .cloned()
-            .collect();
-        for name in &removed {
-            let entry = self.ports.get_mut(name).unwrap();
-            entry.reap_finished(backend);
-            ensure!(
-                entry.tx.is_none() && entry.pcap.is_none(),
-                "port {name:?} still has a running tx/capture task; stop it before removing the port from the config"
-            );
-            entry.rx.stop.signal();
-            backend.reap(entry.rx.handle);
-            let pci = entry.location.pci().clone();
-            self.ports.remove(name);
-            backend.remove_port(pci.as_str())?;
-            info!("Port {name:?} ({pci}) removed.");
-        }
-
-        // Ports that already exist must keep the same location (queue
-        // counts are only applied at device configure time).
-        for (name, loc) in &new_ports {
-            if let Some(existing) = self.ports.get(name) {
-                ensure!(
-                    existing.location == *loc,
-                    "port {name:?}: changing its location/rxq/txq/rxd requires removing and re-adding it"
-                );
-            }
-        }
-
-        // Ports added by this config.
-        for (name, loc) in &new_ports {
-            if self.ports.contains_key(name) {
-                continue;
-            }
-            let port = backend.add_port(loc)?;
-            let up = port.write().unwrap().start();
-            if let Err(e) = up {
-                drop(port);
-                let _ = backend.remove_port(loc.pci().as_str());
-                return Err(e.context(format!("failed to bring up port {name:?} ({})", loc.pci())));
-            }
-            let counters = Arc::new(PortCounters::new());
-            let stop = StopFlag::new();
-            let worker = RxWorker::new(port.clone(), stop.clone(), counters.clone());
-            let handle = match backend.spawn(worker) {
-                Ok(h) => h,
-                Err(e) => {
-                    drop(port);
-                    let _ = backend.remove_port(loc.pci().as_str());
-                    return Err(
-                        e.context(format!("failed to start the Rx worker for port {name:?}"))
-                    );
-                }
-            };
-            info!("Port {name:?} ({}) added.", loc.pci());
-            self.ports.insert(
-                name.clone(),
-                PortEntry {
-                    port,
-                    location: loc.clone(),
-                    rx: Task {
-                        handle,
-                        stop,
-                        done: StopFlag::new(),
-                    },
-                    tx: None,
-                    tx_flow_names: Vec::new(),
-                    pcap: None,
-                    counters,
-                    last_pcap: None,
-                    pcap_seq: 0,
-                },
-            );
-        }
+        let plan = plan_ports(
+            self.ports.iter().map(|(name, e)| CurrentPort {
+                name,
+                config: &e.location,
+                tx_running: e.tx.is_some(),
+                capture_running: e.pcap.is_some(),
+            }),
+            &new_ports,
+        )?;
+        apply_plan(
+            &plan,
+            &mut DpdkPortOps {
+                ports: &mut self.ports,
+                backend,
+            },
+        )?;
 
         self.flows = new_flows;
         self.captures = new_captures;

@@ -95,6 +95,7 @@ curl -X POST localhost:7878/config -d '{
 ```
 
 - `POST /config` replaces the whole configuration. Always send every port, capture, and flow you want to keep; `{}` removes everything
+- If the request fails, the previous configuration stays in effect. Ports that had already been removed are brought up again, so reception on them is briefly interrupted and a link set `down` is up again. If a port cannot be brought back, the error names it and `GET /config` no longer lists it (flows and captures may still refer to it)
 - Adding a port brings it up and starts receiving immediately. There is no separate operation to start or stop Rx
 - Stop traffic and captures before changing the configuration. Removing a port that is still transmitting or capturing is an error
 - To change the `location` of an existing port, remove the port from the configuration first, then add it again
