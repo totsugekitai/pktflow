@@ -13,7 +13,7 @@ pktflow/
 |- build.rs                     : Build script
 |- Cargo.toml                   : Cargo configuration file
 |
-|- doc/                         : Human-written development documentation
+|- doc/                         : Development documentation
 |
 +- src/                         : Full set of program code
     |- main.rs                  : Entry point
@@ -36,10 +36,6 @@ pktflow/
 
 Refer to README.md, as it is documented there.
 
-# Things You Should Do
-
-- After making changes, commit with `git -c commit.gpgSign=false commit` (commit without GPG signing)
-
 # Things You Must Never Do
 
-- Do not make any changes to files under `doc/` (read-only; reading is allowed, but no edits)
+- Do not commit without the user's explicit permission
