@@ -1,0 +1,94 @@
+---
+name: tdd-checklist
+description: Development workflow for pktflow that settles the design with the user, implements it with the tdd-implementer agent, reviews it with every *-reviewer agent, and repeats fixes until no required findings remain. Use when the user asks for this workflow or wants a feature or non-trivial fix taken from design through reviewed implementation. Not for small edits, questions, or a standalone review.
+argument-hint: "[what to build or fix]"
+---
+
+# TDD Checklist
+
+Request: $ARGUMENTS
+
+You run the workflow: you own the design conversation, judge the review findings, and talk to the user. `tdd-implementer` writes all the code, and the reviewers only report. Running this skill is the user's permission to spawn these agents.
+
+Track these steps with the task tools, or as a checklist in your messages:
+
+- [ ] 1. Design and implementation checklist agreed with the user
+- [ ] 2. Implemented by `tdd-implementer`
+- [ ] 3. Reviewed by all `*-reviewer` agents
+- [ ] 4. Findings judged, and required ones fixed and reviewed again
+- [ ] 5. Result reported
+
+## 1. Design
+
+If the request is empty, ask what to build. Otherwise read the relevant code first, so that you only ask what the code cannot answer.
+
+Work out the design in conversation with the user. Raise the decisions that are really theirs, such as externally visible behavior, scope, and trade-offs, each with your recommendation. Then present the design for approval:
+
+- Purpose, and what is out of scope
+- Files, types, and APIs to add or change
+- What cannot be unit tested and needs checking on a real NIC
+- The implementation checklist
+
+The implementation checklist turns the design into the items handed to `tdd-implementer`:
+
+```markdown
+- [ ] 1. <observable behavior, with concrete input and expected result> (`path/to/file.rs`)
+- [ ] 2. ...
+```
+
+- Make each item one behavior that a single TDD cycle can cover, including errors and boundaries.
+- Order the items so that each builds only on earlier ones.
+- Mark work that cannot start from a failing test, such as a thin FFI wrapper or a sample config change, with `[no unit test]` and say how it will be checked.
+- Together, the items must cover the whole design and nothing beyond it.
+
+Do not start implementing until the user has explicitly approved the design. Answering a question or commenting on one part is not approval of the whole.
+
+## 2. Implement
+
+Make sure you are in the working tree where the change belongs, creating a worktree if the session requires one. All agents must work in that same tree, so do not give them their own worktree isolation. Record the starting commit (`git rev-parse HEAD`) and any changes already present, so that reviewers can tell what is new.
+
+Start `tdd-implementer` with the approved design. It does not see this conversation, so the prompt must contain the full design, its constraints, and the implementation checklist verbatim. Tell it to work through the items in order and to report each one by number as done or not done, with the test that covers it.
+
+When it returns, run `cargo test` yourself and go through the checklist against the diff. Tick an item only when you have seen its code and its test (or the stated check for `[no unit test]` items); the agent's report alone is not enough. Send unfinished items back to it. Show the user the updated checklist. Also check `git status` for changes that no item accounts for. If it stopped with a question, resolve it, asking the user if it affects the approved design, and then have it continue. This is still part of the initial implementation, not a fix round.
+
+## 3. Review
+
+List the reviewers with `ls .claude/agents/*-reviewer.md` and start all of them in parallel, so that reviewers added later are included. Give each one:
+
+- The approved design and implementation checklist
+- What to review: the changes since the starting commit, including uncommitted and untracked files, and excluding changes that were already present
+- From the second review on, the findings that were fixed, and those you rejected with the reason
+
+Wait for every reviewer to finish before going on. Do not change code while they are running. If a reviewer fails, run it again; never treat a missing review as a pass.
+
+## 4. Judge and fix
+
+Check each finding against the code yourself; reviewers can be wrong. Merge duplicates and sort them:
+
+- **Required**: a real defect that this change introduces or exposes. That means a vulnerability, incorrect behavior or a departure from the design, a test that would miss a plausible bug in important behavior or a missing test for it, a weakened test, or an SSoT or structural violation that will cause concrete trouble. Findings rated critical or high belong here unless you can show they are wrong.
+- **Optional**: a valid improvement that can wait, or a problem that existed before this change.
+- **Rejected**: incorrect or not applicable. Note the reason.
+
+If nothing is required, go to step 5. Do not spend a round on optional findings alone.
+
+Otherwise run a fix round:
+
+1. Tell the user in a line or two which round this is and what is being fixed.
+2. Add each required finding to the checklist as a new numbered item, with its location and the behavior expected after the fix. Start `tdd-implementer` with the design and these new items.
+3. Check the result as in step 2, then repeat step 3 with all reviewers, since a fix can break something another reviewer had passed.
+
+**Limit**: run at most 3 fix rounds on your own. The initial implementation does not count. If required findings remain after the review of round 3, stop and show the user what remains, why it has not converged, and what you recommend. Start another round only if the user agrees, and ask again before each one after that.
+
+If a finding shows that the design itself is wrong, go back to the user before fixing it, whatever the round. Never downgrade a finding to finish sooner.
+
+## 5. Report
+
+Report to the user:
+
+- The final implementation checklist, and the changed files
+- The actual results of `cargo test` and `cargo clippy --all-targets`
+- The number of fix rounds and the required findings that were fixed
+- Remaining optional findings, and rejected ones with reasons
+- What is unverified, such as behavior on real NICs
+
+Leave the changes uncommitted, and ask the user whether to commit.
