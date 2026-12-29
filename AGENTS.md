@@ -13,7 +13,7 @@ pktflow/
 |- build.rs                     : Build script
 |- Cargo.toml                   : Cargo configuration file
 |
-|- doc/                         : Development documentation
+|- docs/                        : Development documentation
 |
 +- src/                         : Full set of program code
     |- main.rs                  : Entry point
