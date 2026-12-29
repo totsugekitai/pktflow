@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    config::{DEFAULT_RX_DESC, PortConfig},
     daemon::otg::pattern::{self, Pattern, RawPattern},
     proto::ether::MacAddr,
 };
@@ -42,22 +43,14 @@ pub struct Port {
     pub location: String,
 }
 
-/// Parsed form of [`Port::location`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PortLocation {
-    pub pci: String,
-    pub rxq: u16,
-    pub txq: u16,
-    pub rxd: u16,
-}
-
 impl Port {
-    pub fn parsed_location(&self) -> Result<PortLocation> {
+    /// Parses and validates [`Port::location`].
+    pub fn parsed_location(&self) -> Result<PortConfig> {
         let mut rxq = 1u16;
         let mut txq = 1u16;
-        let mut rxd = crate::config::DEFAULT_RX_DESC;
+        let mut rxd = DEFAULT_RX_DESC;
         let pci = match self.location.split_once('?') {
-            None => self.location.clone(),
+            None => self.location.as_str(),
             Some((pci, query)) => {
                 for kv in query.split('&').filter(|s| !s.is_empty()) {
                     let (k, v) = kv.split_once('=').with_context(|| {
@@ -79,18 +72,23 @@ impl Port {
                         ),
                     }
                 }
-                pci.to_string()
+                pci
             }
         };
-        Ok(PortLocation { pci, rxq, txq, rxd })
+        PortConfig::new(pci, rxq, txq, rxd)
+            .with_context(|| format!("invalid location on port {:?}", self.name))
     }
 }
 
-impl PortLocation {
+impl PortConfig {
+    /// Canonical [`Port::location`] notation.
     pub fn to_location_string(&self) -> String {
         format!(
             "{}?rxq={}&txq={}&rxd={}",
-            self.pci, self.rxq, self.txq, self.rxd
+            self.pci(),
+            self.nb_rxq(),
+            self.nb_txq(),
+            self.nb_rxd()
         )
     }
 }
@@ -770,4 +768,47 @@ pub struct Version {
     pub api_spec_version: String,
     pub sdk_version: String,
     pub app_version: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn port(location: &str) -> Port {
+        Port {
+            name: "p1".into(),
+            location: location.into(),
+        }
+    }
+
+    #[test]
+    fn location_is_validated_with_port_name_in_error() {
+        for (location, reason) in [
+            ("net_af_packet0,iface=eth0", "invalid PCI address"),
+            ("0000:02:00.0?rxq=0", "rxq"),
+            ("0000:02:00.0?txq=0", "txq"),
+            ("0000:02:00.0?rxd=63", "at least 64"),
+        ] {
+            let err = port(location).parsed_location().expect_err(location);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("port \"p1\""), "{msg}");
+            assert!(msg.contains(reason), "{msg}");
+        }
+    }
+
+    #[test]
+    fn location_defaults_and_canonical_notation_are_kept() {
+        let parsed = port("0000:02:00.0").parsed_location().unwrap();
+        assert_eq!(
+            parsed.to_location_string(),
+            "0000:02:00.0?rxq=1&txq=1&rxd=1024"
+        );
+        let parsed = port("0000:0A:00.1?rxd=64&txq=2&rxq=4")
+            .parsed_location()
+            .unwrap();
+        assert_eq!(
+            parsed.to_location_string(),
+            "0000:0a:00.1?rxq=4&txq=2&rxd=64"
+        );
+    }
 }

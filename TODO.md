@@ -55,23 +55,6 @@ does not do today (it only keeps a port-wide aggregate). `frames_tx` /
 # Known issues
 
 Defects in existing code, as opposed to the intentional gaps above.
-Items marked "(unconfirmed)" were found by reading the code and have not
-been reproduced.
-
-## Input validation
-
-- The PCI part of a port `location` is not checked and reaches
-  `rte_dev_probe` as is, so a client of the unauthenticated REST API may
-  be able to attach other devices, e.g. a `net_af_packet` vdev on a host
-  NIC (unconfirmed). Accept only the `DDDD:BB:DD.F` form.
-- `rxq=0` / `txq=0` are accepted, but the workers always use queue 0 and
-  may panic, which can hang the daemon (unconfirmed).
-- `rxd=1` is accepted, but the port receives no frames (seen on
-  ConnectX-6 Dx).
-- Comma-separated `lcores` in the config file are parsed incorrectly:
-  `"1,3"` yields `[1]` (unconfirmed). This also skews the mempool size.
-- Listing the same PCI address twice in the config file fails with an
-  unhelpful "File exists" mempool error (unconfirmed).
 
 ## Daemon
 

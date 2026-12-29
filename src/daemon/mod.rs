@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as aContext, Result, ensure};
+use anyhow::{Context as aContext, Result, bail, ensure};
 use tracing::{error, info};
 
 use crate::{
@@ -31,7 +31,7 @@ use crate::{
         Backend, Port as _, Worker,
         dpdk::{DpdkBackend, Lcore},
     },
-    config::Config,
+    config::{Config, PortConfig, find_duplicate_pci},
     daemon::otg::{flow::FlowConfig, model},
     signal,
     worker::{
@@ -105,7 +105,7 @@ struct PcapTask {
 
 struct PortEntry {
     port: Arc<RwLock<DpdkPort>>,
-    location: model::PortLocation,
+    location: PortConfig,
     /// Always running from the moment the port is added until it is
     /// removed from the config.
     rx: Task,
@@ -215,6 +215,29 @@ pub fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Parses and validates the port list of a `POST /config` request, keyed
+/// by port name.
+fn validate_ports(ports: &[model::Port]) -> Result<HashMap<String, PortConfig>> {
+    let mut new_ports: HashMap<String, PortConfig> = HashMap::new();
+    for p in ports {
+        ensure!(
+            new_ports
+                .insert(p.name.clone(), p.parsed_location()?)
+                .is_none(),
+            "duplicate port name {:?}",
+            p.name
+        );
+    }
+    // Walk the request order so that the error names the ports stably.
+    let pcis = ports
+        .iter()
+        .map(|p| (p.name.as_str(), new_ports[&p.name].pci()));
+    if let Some((first, second, pci)) = find_duplicate_pci(pcis) {
+        bail!("duplicate PCI address {pci} on ports {first:?} and {second:?}");
+    }
+    Ok(new_ports)
+}
+
 struct Daemon {
     ports: HashMap<String, PortEntry>,
     /// Stored verbatim so `GetConfig` echoes exactly what was
@@ -280,16 +303,7 @@ impl Daemon {
     // -------------------------------------------------------------
 
     fn set_config(&mut self, backend: &mut DpdkBackend, config: model::Config) -> Result<Reply> {
-        let mut new_ports: HashMap<String, model::PortLocation> = HashMap::new();
-        for p in &config.ports {
-            ensure!(
-                new_ports
-                    .insert(p.name.clone(), p.parsed_location()?)
-                    .is_none(),
-                "duplicate port name {:?}",
-                p.name
-            );
-        }
+        let new_ports = validate_ports(&config.ports)?;
 
         let mut new_flows: HashMap<String, model::Flow> = HashMap::new();
         for f in &config.flows {
@@ -350,9 +364,9 @@ impl Daemon {
             );
             entry.rx.stop.signal();
             backend.reap(entry.rx.handle);
-            let pci = entry.location.pci.clone();
+            let pci = entry.location.pci().clone();
             self.ports.remove(name);
-            backend.remove_port(&pci)?;
+            backend.remove_port(pci.as_str())?;
             info!("Port {name:?} ({pci}) removed.");
         }
 
@@ -372,18 +386,12 @@ impl Daemon {
             if self.ports.contains_key(name) {
                 continue;
             }
-            let cfg = crate::config::PortConfig {
-                pci: loc.pci.clone(),
-                nb_rxq: loc.rxq,
-                nb_txq: loc.txq,
-                nb_rxd: loc.rxd,
-            };
-            let port = backend.add_port(&cfg)?;
+            let port = backend.add_port(loc)?;
             let up = port.write().unwrap().start();
             if let Err(e) = up {
                 drop(port);
-                let _ = backend.remove_port(&loc.pci);
-                return Err(e.context(format!("failed to bring up port {name:?} ({})", loc.pci)));
+                let _ = backend.remove_port(loc.pci().as_str());
+                return Err(e.context(format!("failed to bring up port {name:?} ({})", loc.pci())));
             }
             let counters = Arc::new(PortCounters::new());
             let stop = StopFlag::new();
@@ -392,13 +400,13 @@ impl Daemon {
                 Ok(h) => h,
                 Err(e) => {
                     drop(port);
-                    let _ = backend.remove_port(&loc.pci);
+                    let _ = backend.remove_port(loc.pci().as_str());
                     return Err(
                         e.context(format!("failed to start the Rx worker for port {name:?}"))
                     );
                 }
             };
-            info!("Port {name:?} ({}) added.", loc.pci);
+            info!("Port {name:?} ({}) added.", loc.pci());
             self.ports.insert(
                 name.clone(),
                 PortEntry {
@@ -487,7 +495,7 @@ impl Daemon {
 
     fn start_pcap(&mut self, backend: &mut DpdkBackend, name: &str) -> Result<()> {
         let dir = self.pcap_dir.clone();
-        let pci = self.ports[name].location.pci.clone();
+        let pci = self.ports[name].location.pci().clone();
         ensure!(
             self.captures
                 .values()
@@ -508,7 +516,7 @@ impl Daemon {
         entry.pcap_seq += 1;
         let file = File::create(&path)
             .with_context(|| format!("failed to create capture file {}", path.display()))?;
-        let session = match backend.setup_capture(&pci, file) {
+        let session = match backend.setup_capture(pci.as_str(), file) {
             Ok(s) => s,
             Err(e) => {
                 let _ = fs::remove_file(&path);
@@ -796,5 +804,55 @@ impl Daemon {
             backend.reap(entry.rx.handle);
         }
         self.ports.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn port(name: &str, location: &str) -> model::Port {
+        model::Port {
+            name: name.into(),
+            location: location.into(),
+        }
+    }
+
+    #[test]
+    fn ports_sharing_a_pci_address_are_rejected() {
+        let err = validate_ports(&[port("tx", "0000:0a:00.0"), port("rx", "0000:0A:00.0?rxq=2")])
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("duplicate PCI address 0000:0a:00.0"), "{msg}");
+        assert!(msg.contains("ports \"tx\" and \"rx\""), "{msg}");
+    }
+
+    #[test]
+    fn duplicate_port_names_are_rejected() {
+        let err =
+            validate_ports(&[port("p1", "0000:02:00.0"), port("p1", "0000:02:00.1")]).unwrap_err();
+        assert!(err.to_string().contains("duplicate port name"), "{err}");
+    }
+
+    #[test]
+    fn distinct_ports_keep_their_own_settings() {
+        let ports = validate_ports(&[
+            port("tx", "0000:0a:00.0?rxq=2&txq=3&rxd=128"),
+            port("rx", "0000:0a:00.1"),
+        ])
+        .unwrap();
+        assert_eq!(
+            ports,
+            HashMap::from([
+                (
+                    "tx".to_string(),
+                    PortConfig::new("0000:0a:00.0", 2, 3, 128).unwrap()
+                ),
+                (
+                    "rx".to_string(),
+                    PortConfig::new("0000:0a:00.1", 1, 1, 1024).unwrap()
+                ),
+            ])
+        );
     }
 }

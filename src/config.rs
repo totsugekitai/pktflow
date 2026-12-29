@@ -1,4 +1,9 @@
-use std::{fs, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt, fs,
+    path::PathBuf,
+    str::FromStr,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -29,14 +34,115 @@ pub struct DaemonConfig {
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:7878";
 
-#[derive(Debug)]
-pub struct PortConfig {
-    pub pci: String,
-    pub nb_rxq: u16,
-    pub nb_txq: u16,
-    /// Number of descriptors in each rx queue's ring.
-    pub nb_rxd: u16,
+/// PCI address of a port, `DDDD:BB:DD.F`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PciAddr(String);
+
+impl FromStr for PciAddr {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        ensure!(
+            is_full_pci_addr(s),
+            "invalid PCI address {s:?} (expected DDDD:BB:DD.F)"
+        );
+        // DPDK device names are lowercase and compared as strings.
+        Ok(Self(s.to_ascii_lowercase()))
+    }
 }
+
+fn is_full_pci_addr(s: &str) -> bool {
+    let hex = |field: &str, len: usize| {
+        (field.len() == len && field.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u16::from_str_radix(field, 16).ok())
+            .flatten()
+    };
+    let Some((domain, rest)) = s.split_once(':') else {
+        return false;
+    };
+    let Some((bus, rest)) = rest.split_once(':') else {
+        return false;
+    };
+    let Some((device, function)) = rest.split_once('.') else {
+        return false;
+    };
+    hex(domain, 4).is_some()
+        && hex(bus, 2).is_some()
+        && hex(device, 2).is_some_and(|d| d <= 0x1f)
+        && hex(function, 1).is_some_and(|f| f <= 7)
+}
+
+impl PciAddr {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PciAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Finds the first PCI address used by two ports, returning the labels of
+/// both (earlier one first) along with the address.
+pub fn find_duplicate_pci<'a, L: Copy>(
+    ports: impl IntoIterator<Item = (L, &'a PciAddr)>,
+) -> Option<(L, L, &'a PciAddr)> {
+    let mut seen = HashMap::new();
+    ports
+        .into_iter()
+        .find_map(|(label, pci)| seen.insert(pci, label).map(|first| (first, label, pci)))
+}
+
+/// Settings of one port. Fields are private so that [`PortConfig::new`],
+/// which validates them, is the only way to build one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortConfig {
+    pci: PciAddr,
+    nb_rxq: u16,
+    nb_txq: u16,
+    nb_rxd: u16,
+}
+
+impl PortConfig {
+    pub fn new(pci: &str, nb_rxq: u16, nb_txq: u16, nb_rxd: u16) -> Result<Self> {
+        // The workers always use queue 0.
+        ensure!(nb_rxq >= 1, "rxq must be at least 1");
+        ensure!(nb_txq >= 1, "txq must be at least 1");
+        ensure!(
+            nb_rxd >= MIN_RX_DESC,
+            "rxd {nb_rxd} is too small (must be at least {MIN_RX_DESC})"
+        );
+        Ok(Self {
+            pci: pci.parse()?,
+            nb_rxq,
+            nb_txq,
+            nb_rxd,
+        })
+    }
+
+    pub fn pci(&self) -> &PciAddr {
+        &self.pci
+    }
+
+    pub fn nb_rxq(&self) -> u16 {
+        self.nb_rxq
+    }
+
+    pub fn nb_txq(&self) -> u16 {
+        self.nb_txq
+    }
+
+    /// Number of descriptors in each rx queue's ring.
+    pub fn nb_rxd(&self) -> u16 {
+        self.nb_rxd
+    }
+}
+
+/// Smallest rx ring accepted. mlx5's vectorised rx replenishes nothing at 16
+/// descriptors (and underflows below that), and i40e's own minimum is 64.
+const MIN_RX_DESC: u16 = 64;
 
 /// Descriptors per rx queue when the request or config omits `rxd`.
 pub const DEFAULT_RX_DESC: u16 = 1024;
@@ -194,20 +300,33 @@ impl Stream {
 
 impl Config {
     pub fn parse(tomlpath: &str) -> Result<Self> {
-        let toml = Toml::new(tomlpath);
-        let mut eal_args = Vec::new();
-        eal_args.push(String::from("pktflow"));
-        eal_args.push(format!("--lcores={}", toml.dpdk.lcores));
+        Self::from_toml(Toml::new(tomlpath))
+    }
 
-        let mut port_configs = Vec::new();
-        for p in toml.dpdk.ports {
-            let pcfg = PortConfig {
-                pci: p.pci,
-                nb_rxq: p.rxq,
-                nb_txq: p.txq,
-                nb_rxd: p.rxd,
-            };
-            port_configs.push(pcfg);
+    fn from_toml(toml: Toml) -> Result<Self> {
+        let lcores = Self::parse_lcores(&toml.dpdk.lcores)?;
+        // EAL gets the parsed ids, not the user's string: its own list parser
+        // accepts a different syntax (e.g. no blanks after a number).
+        let ids: Vec<String> = lcores.iter().map(u32::to_string).collect();
+        let eal_args = vec![
+            String::from("pktflow"),
+            format!("--lcores={}", ids.join(",")),
+        ];
+
+        let port_configs = toml
+            .dpdk
+            .ports
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                PortConfig::new(&p.pci, p.rxq, p.txq, p.rxd)
+                    .with_context(|| format!("invalid [[dpdk.ports]] entry #{i}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if let Some((i, j, pci)) =
+            find_duplicate_pci(port_configs.iter().map(PortConfig::pci).enumerate())
+        {
+            bail!("duplicate PCI address {pci} in [[dpdk.ports]] entries #{i} and #{j}");
         }
 
         let tx_streams = toml
@@ -240,50 +359,44 @@ impl Config {
         Ok(Self {
             eal_args,
             port_configs,
-            lcores: Self::parse_lcores(&toml.dpdk.lcores)?,
+            lcores,
             tx_streams,
             capture_file: toml.capture.map(|c| c.file),
             daemon,
         })
     }
 
+    /// Parses comma-separated lcore ids and ascending ranges (`"1,3-5"`).
     fn parse_lcores(lcores: &str) -> Result<Vec<u32>> {
+        // Spaces and tabs around numbers are allowed.
+        let id = |s: &str| -> Result<u16> {
+            let s = s.trim_matches([' ', '\t']);
+            // `u16::from_str` alone would also accept a leading `+`.
+            ensure!(
+                !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
+                "{s:?} is not an lcore id"
+            );
+            s.parse()
+                .with_context(|| format!("lcore id {s} is too large"))
+        };
+
         let mut v = Vec::new();
-        let mut s = String::new();
-        let mut prev_n = u32::MAX;
-        let mut n = u32::MAX;
-        let mut is_continue = false;
-        for c in lcores.chars() {
-            match c {
-                '0'..='9' => {
-                    s = s + &c.to_string();
-                }
-                '-' => {
-                    prev_n = s.parse::<u32>().unwrap();
-                    s.clear();
-                    is_continue = true;
-                }
-                ',' => {
-                    if is_continue && prev_n != u32::MAX && n != u32::MAX {
-                        n = s.parse::<u32>().unwrap();
-                        for i in prev_n..=n {
-                            v.push(i);
-                        }
-                        n = u32::MAX;
-                        prev_n = u32::MAX;
-                        is_continue = false;
-                    } else {
-                        v.push(s.parse::<u32>().unwrap());
-                        s.clear();
-                    }
-                }
-                _ => {}
-            }
-        }
-        if is_continue {
-            n = s.parse::<u32>().unwrap();
-            for i in prev_n..=n {
-                v.push(i);
+        let mut seen = HashSet::new();
+        for item in lcores.split(',') {
+            let (first, last) = item.split_once('-').unwrap_or((item, item));
+            let (first, last) = id(first)
+                .and_then(|first| Ok((first, id(last)?)))
+                .with_context(|| format!("invalid lcores {lcores:?}"))?;
+            ensure!(
+                first <= last,
+                "invalid lcores {lcores:?}: range {first}-{last} is not ascending"
+            );
+            for n in u32::from(first)..=u32::from(last) {
+                ensure!(
+                    seen.insert(n),
+                    "invalid lcores {lcores:?}: lcore {n} is listed twice"
+                );
+                v.push(n);
             }
         }
         Ok(v)
@@ -633,5 +746,168 @@ dst_ip = "10.0.0.2"
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn pci_addr_accepts_and_lowercases() {
+        let addr: PciAddr = "0000:02:00.0".parse().unwrap();
+        assert_eq!(addr.to_string(), "0000:02:00.0");
+        let addr: PciAddr = "0000:0A:00.1".parse().unwrap();
+        assert_eq!(addr.to_string(), "0000:0a:00.1");
+    }
+
+    #[test]
+    fn pci_addr_rejects_anything_but_full_form() {
+        for input in [
+            "net_af_packet0,iface=eth0",
+            "0000:02:00.0,x=1",
+            "02:00.0",
+            "",
+            " 0000:02:00.0",
+            "0000:02:00.0 ",
+            "0000:02:20.0",
+            "0000:02:00.8",
+            "000:02:00.0",
+            "0000:002:00.0",
+            "0000:02:0.0",
+            "0000:02:00.00",
+            "0000:0g:00.0",
+            "0000:+2:00.0",
+        ] {
+            let err = input.parse::<PciAddr>().expect_err(input);
+            assert!(err.to_string().contains(&format!("{input:?}")), "{err}");
+        }
+        assert!("ffff:ff:1f.7".parse::<PciAddr>().is_ok());
+    }
+
+    #[test]
+    fn port_config_requires_at_least_one_queue() {
+        let err = PortConfig::new("0000:02:00.0", 0, 1, 1024).unwrap_err();
+        assert!(err.to_string().contains("rxq"), "{err}");
+        let err = PortConfig::new("0000:02:00.0", 1, 0, 1024).unwrap_err();
+        assert!(err.to_string().contains("txq"), "{err}");
+        assert!(PortConfig::new("0000:02:00.0", 1, 1, 1024).is_ok());
+    }
+
+    #[test]
+    fn port_config_requires_minimum_rx_descriptors() {
+        for rxd in [0, 1, 63] {
+            let err = PortConfig::new("0000:02:00.0", 1, 1, rxd).unwrap_err();
+            assert!(err.to_string().contains("at least 64"), "{rxd}: {err}");
+        }
+        assert!(PortConfig::new("0000:02:00.0", 1, 1, 64).is_ok());
+    }
+
+    fn config_with_ports(ports: &[(&str, u16)]) -> Result<Config> {
+        let entries: String = ports
+            .iter()
+            .map(|(pci, rxq)| format!("[[dpdk.ports]]\npci = \"{pci}\"\nrxq = {rxq}\ntxq = 1\n"))
+            .collect();
+        let toml: Toml = toml::from_str(&format!("[dpdk]\nlcores = \"1-2\"\n{entries}")).unwrap();
+        Config::from_toml(toml)
+    }
+
+    #[test]
+    fn invalid_toml_port_is_reported_with_its_index() {
+        let err = config_with_ports(&[("0000:02:00.0", 1), ("0000:02:00.1", 0)]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("invalid [[dpdk.ports]] entry #1"), "{msg}");
+        assert!(msg.contains("rxq"), "{msg}");
+    }
+
+    #[test]
+    fn duplicate_pci_in_toml_is_rejected() {
+        for second in ["0000:0a:00.0", "0000:0A:00.0"] {
+            let err = config_with_ports(&[("0000:0a:00.0", 1), (second, 1)]).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("duplicate PCI address 0000:0a:00.0"), "{msg}");
+            assert!(msg.contains("entries #0 and #1"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn lcores_mixes_lists_and_ranges() {
+        for (input, expected) in [
+            ("1,3", vec![1, 3]),
+            ("1-2,4", vec![1, 2, 4]),
+            ("1,3-5", vec![1, 3, 4, 5]),
+            ("11-17", (11..=17).collect()),
+            ("1, 3", vec![1, 3]),
+            (" 1 - 2 ,\t4 ", vec![1, 2, 4]),
+        ] {
+            assert_eq!(Config::parse_lcores(input).unwrap(), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn lcores_rejects_malformed_input() {
+        for input in [
+            "",
+            "1,",
+            "a",
+            "1-",
+            "1-2-3",
+            "3-1",
+            "1,1",
+            "1-3,2",
+            "(0-3)@1",
+            "+1",
+            "1\n",
+            "65536",
+            "0-4294967295",
+        ] {
+            let err = Config::parse_lcores(input).expect_err(input);
+            let msg = format!("{err:#}");
+            assert!(msg.contains(&format!("invalid lcores {input:?}")), "{msg}");
+        }
+    }
+
+    fn config_with_lcores(lcores: &str) -> Result<Config> {
+        let toml: Toml = toml::from_str(&format!("[dpdk]\nlcores = \"{lcores}\"\n")).unwrap();
+        Config::from_toml(toml)
+    }
+
+    #[test]
+    fn eal_lcores_argument_is_built_from_parsed_ids() {
+        // `\\t` is a TOML escape for a tab.
+        let config = config_with_lcores(" 1 - 2 ,\\t4 ").unwrap();
+        assert_eq!(config.eal_args[1], "--lcores=1,2,4");
+        assert_eq!(config.lcores, vec![1, 2, 4]);
+        assert!(config_with_lcores("1,1").is_err());
+    }
+
+    #[test]
+    fn toml_ports_keep_order_and_values() {
+        let toml: Toml = toml::from_str(
+            r#"
+[dpdk]
+lcores = "1-2"
+
+[[dpdk.ports]]
+pci = "0000:0b:00.1"
+rxq = 2
+txq = 3
+rxd = 128
+
+[[dpdk.ports]]
+pci = "0000:0a:00.0"
+rxq = 4
+txq = 5
+rxd = 256
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Config::from_toml(toml).unwrap().port_configs,
+            vec![
+                PortConfig::new("0000:0b:00.1", 2, 3, 128).unwrap(),
+                PortConfig::new("0000:0a:00.0", 4, 5, 256).unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn lcores_accepts_ids_above_255() {
+        assert_eq!(Config::parse_lcores("256").unwrap(), vec![256]);
     }
 }

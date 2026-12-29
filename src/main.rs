@@ -48,7 +48,7 @@ fn main() -> Result<()> {
     let config = Config::parse(tomlpath)?;
 
     // The TSC timer used by the logger requires an initialized EAL.
-    let builder = DpdkBackend::builder(&config.eal_args)?;
+    let builder = DpdkBackend::builder(&config.eal_args, &config.lcores)?;
 
     // Records are only formatted and queued on the emitting cores; a
     // dedicated worker spawned below drains them onto stdout.
@@ -67,7 +67,7 @@ fn main() -> Result<()> {
     };
     // No lcore is running yet, so an early return here cannot leave
     // rte_eal_cleanup() waiting on a worker (the hazard noted below).
-    let mut backend = builder.build(&config.lcores, port_configs)?;
+    let mut backend = builder.build(port_configs)?;
     info!("Init backend.");
     let log_handle = backend.spawn(LogWorker::new(log_rx, log_shutdown.clone()))?;
 
@@ -97,8 +97,8 @@ fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
         config.port_configs.len() >= 2,
         "one-shot mode requires two [[dpdk.ports]] entries (tx and rx)"
     );
-    let tx_port = backend.port(&config.port_configs[0].pci).unwrap();
-    let rx_port = backend.port(&config.port_configs[1].pci).unwrap();
+    let tx_port = backend.port(config.port_configs[0].pci().as_str()).unwrap();
+    let rx_port = backend.port(config.port_configs[1].pci().as_str()).unwrap();
 
     info!("Init Tx/Rx port.");
     tx_port.write().unwrap().start()?;
@@ -114,7 +114,7 @@ fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
         Some(path) => {
             let file = File::create(path)
                 .with_context(|| format!("Failed to create capture file {path}"))?;
-            let session = backend.setup_capture(&config.port_configs[1].pci, file)?;
+            let session = backend.setup_capture(config.port_configs[1].pci().as_str(), file)?;
             info!("Capture to {path}.");
             Some(backend.spawn(PcapWorker::new(session))?)
         }

@@ -31,6 +31,8 @@ typedef struct dpdk_port_stats {
 
 // DPDK lcore
 unsigned int dpdk_lcore_main_id(void);
+// RTE_MAX_LCORE: lcore ids must be below this. Callable before EAL init.
+unsigned int dpdk_lcore_max(void);
 int dpdk_lcore_launch(unsigned int lcore_id, dpdk_lcore_fn_t fn, void *arg);
 int dpdk_lcore_wait(unsigned int lcore_id);
 

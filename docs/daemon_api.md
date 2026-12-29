@@ -195,8 +195,9 @@ curl -X POST localhost:7878/control/state -d '{
 
 `location` is a PCI address with optional parameters: `<pci>?rxq=N&txq=N&rxd=N`
 
-- rxq, txq: number of Rx/Tx queues (default: 1)
-- rxd: number of descriptors per Rx queue (default: 1024). Increase it if packets are dropped during bursts. Adding the port fails if the NIC does not accept the value
+- pci: full `DDDD:BB:DD.F` form (e.g. `0000:02:00.0`), returned in lowercase. Two ports cannot share an address
+- rxq, txq: number of Rx/Tx queues, at least 1 (default: 1)
+- rxd: number of descriptors per Rx queue, at least 64 (default: 1024). Increase it if packets are dropped during bursts. Adding the port fails if the NIC does not accept the value
 
 ## captures
 

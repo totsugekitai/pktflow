@@ -29,6 +29,7 @@ mod ffi {
 
 use context::{AllInited, Context};
 pub use lcore::Lcore;
+use lcore::check_lcore_ids;
 use runtime::Runtime;
 
 pub struct DpdkBackend {
@@ -38,9 +39,13 @@ pub struct DpdkBackend {
 impl DpdkBackend {
     /// Initializes the DPDK EAL. TSC-based utilities (e.g. [`tsc::Tsc`])
     /// only work after this call.
-    pub fn builder(eal_args: &[String]) -> Result<DpdkBackendBuilder> {
+    pub fn builder(eal_args: &[String], lcores: &[u32]) -> Result<DpdkBackendBuilder> {
+        check_lcore_ids(lcores)?;
         let rt = Runtime::new(eal_args)?;
-        Ok(DpdkBackendBuilder { rt })
+        Ok(DpdkBackendBuilder {
+            rt,
+            lcores: lcores.to_vec(),
+        })
     }
 }
 
@@ -79,11 +84,12 @@ impl DpdkBackend {
 
 pub struct DpdkBackendBuilder {
     rt: Arc<Runtime>,
+    lcores: Vec<u32>,
 }
 
 impl DpdkBackendBuilder {
-    pub fn build(self, lcores: &[u32], port_configs: &[PortConfig]) -> Result<DpdkBackend> {
-        let ctx = Context::new(self.rt, lcores).init_ports(port_configs)?;
+    pub fn build(self, port_configs: &[PortConfig]) -> Result<DpdkBackend> {
+        let ctx = Context::new(self.rt, &self.lcores).init_ports(port_configs)?;
         Ok(DpdkBackend { ctx })
     }
 }

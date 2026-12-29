@@ -46,16 +46,16 @@ impl Context<Uninited> {
         for cfg in port_configs {
             let port = unsafe {
                 PortBuilder::new()
-                    .pci_addr(&cfg.pci)
-                    .rx_queues(cfg.nb_rxq)
-                    .rx_descs(cfg.nb_rxd)
-                    .tx_queues(cfg.nb_txq)
+                    .pci_addr(cfg.pci().as_str())
+                    .rx_queues(cfg.nb_rxq())
+                    .rx_descs(cfg.nb_rxd())
+                    .tx_queues(cfg.nb_txq())
                     .lcores(self.nb_lcores)
                     .build()
-                    .with_context(|| format!("Failed to init port {}", cfg.pci))?
+                    .with_context(|| format!("Failed to init port {}", cfg.pci()))?
             };
             self.ports
-                .insert(cfg.pci.clone(), Arc::new(RwLock::new(port)));
+                .insert(cfg.pci().to_string(), Arc::new(RwLock::new(port)));
         }
         Ok(Context {
             state: PhantomData,
@@ -77,21 +77,21 @@ impl Context<AllInited> {
     /// (the device may not exist or may not be bound to a DPDK driver).
     pub(super) fn add_port(&mut self, cfg: &PortConfig) -> Result<Arc<RwLock<Port>>> {
         ensure!(
-            !self.ports.contains_key(&cfg.pci),
+            !self.ports.contains_key(cfg.pci().as_str()),
             "Port {} already added",
-            cfg.pci
+            cfg.pci()
         );
         let port = unsafe {
             PortBuilder::new()
-                .pci_addr(&cfg.pci)
-                .rx_queues(cfg.nb_rxq)
-                .rx_descs(cfg.nb_rxd)
-                .tx_queues(cfg.nb_txq)
+                .pci_addr(cfg.pci().as_str())
+                .rx_queues(cfg.nb_rxq())
+                .rx_descs(cfg.nb_rxd())
+                .tx_queues(cfg.nb_txq())
                 .lcores(self.nb_lcores)
                 .build()?
         };
         let port = Arc::new(RwLock::new(port));
-        self.ports.insert(cfg.pci.clone(), port.clone());
+        self.ports.insert(cfg.pci().to_string(), port.clone());
         Ok(port)
     }
 
