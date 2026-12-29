@@ -8,7 +8,7 @@ argument-hint: "[what to build or fix]"
 
 Request: $ARGUMENTS
 
-You run the workflow: you own the design conversation, judge the review findings, and talk to the user. `tdd-implementer` writes all the code, and the reviewers only report. Running this skill is the user's permission to spawn these agents.
+You run the workflow: you own the design conversation, judge the review findings, and talk to the user. `tdd-implementer` writes all the code, the reviewers only report, and `investigator` finds things out by running commands when you need it. Running this skill is the user's permission to spawn these agents.
 
 Track these steps with the task tools, or as a checklist in your messages:
 
@@ -17,6 +17,19 @@ Track these steps with the task tools, or as a checklist in your messages:
 - [ ] 3. Reviewed by all `*-reviewer` agents
 - [ ] 4. Findings judged, and required ones fixed and reviewed again
 - [ ] 5. Result reported
+
+## Using `investigator`
+
+Use it at any step when a question needs commands run or long logs read, and only the conclusion matters to you:
+
+- **Design**: reproducing a reported bug, or checking how the program behaves today
+- **Implementation**: finding the cause of a build or test failure that is not obvious from the output
+- **Judging findings**: confirming a finding that reading the code cannot settle
+- **Before reporting**: checking behavior that unit tests do not cover, such as `[no unit test]` items
+
+Skip it when reading a file or running one short command would answer the question. Tell it what you want to know, the symptoms, and the working tree to use. It must not run while `tdd-implementer` is changing code.
+
+It may use `sudo`, `run.sh`, or real NICs only if the user has agreed to that for this task. Ask when it is needed, saying what would be run, and pass the permission and its limits on in the prompt. Without it, leave the item as unverified.
 
 ## 1. Design
 
@@ -89,6 +102,6 @@ Report to the user:
 - The actual results of `cargo test` and `cargo clippy --all-targets`
 - The number of fix rounds and the required findings that were fixed
 - Remaining optional findings, and rejected ones with reasons
-- What is unverified, such as behavior on real NICs
+- What was checked by running the program, and what remains unverified, such as behavior on real NICs
 
 Leave the changes uncommitted, and ask the user whether to commit.
