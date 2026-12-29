@@ -98,6 +98,7 @@ curl -X POST localhost:7878/config -d '{
 - If the request fails, the previous configuration stays in effect. Ports that had already been removed are brought up again, so reception on them is briefly interrupted and a link set `down` is up again. If a port cannot be brought back, the error names it and `GET /config` no longer lists it (flows and captures may still refer to it)
 - Adding a port brings it up and starts receiving immediately. There is no separate operation to start or stop Rx
 - Stop traffic and captures before changing the configuration. Removing a port that is still transmitting or capturing is an error
+- Changing or removing a flow that is transmitting is also an error. To keep it, send it as returned by `GET /config`; writing out some omitted defaults (such as `size`) counts as a change. A flow stays transmitting until all flows on its port have finished or been stopped together
 - To change the `location` of an existing port, remove the port from the configuration first, then add it again
 
 Check the current configuration:
@@ -131,6 +132,8 @@ curl -X POST localhost:7878/control/state -d '{
 - Use `"flow_names": ["ipv4-flow"]` to select flows. If omitted, all flows are started
 - Starting a flow resets its flow metrics
 - Starting a flow on a port that is already transmitting restarts the flows running on that port from the beginning
+- Flows on the same port are sent one after another in the order of `flow_names`, or in no particular order if it is omitted (running flows that are not being started again go first). Flows after a `continuous` one are never sent
+- If a flow cannot be built (for example, its `size` is too small for its headers), the start fails and running flows and flow metrics are left as they were
 
 ## 4. Get metrics
 

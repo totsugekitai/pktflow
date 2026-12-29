@@ -58,11 +58,22 @@ Defects in existing code, as opposed to the intentional gaps above.
 
 ## Daemon
 
-- If a port keeps transmitting while `POST /config` drops one of its
-  running flows, starting another flow on that port panics the daemon
-  (`start_flows` looks the dropped flow up in `self.flows`). Until a
-  flow of the same name is configured on that port again, the dropped
-  flow's Tx also cannot be stopped, so the port cannot be removed.
+Found by code review and not reproduced yet. Any API client can trigger
+them, and the API has no authentication.
+
+- `Flow.size.fixed` has no upper limit. Around 65540 the frame length
+  wraps to a small value in `Mbuf::append`, and about 64 KB are written
+  into a 2 KB mbuf (memory corruption). Larger values (e.g. 70000) panic
+  the daemon when the flow is started. Frames that merely do not fit in
+  an mbuf are accepted, but the Tx worker then gives up.
+- The `count` of a pattern is only checked after all its values have been
+  allocated, so a huge one exhausts the memory.
+- Huge `Flow.rate` values overflow: the daemon panics in debug builds and
+  uses a wrong rate in release builds.
+- A request that never finishes sending its body blocks the whole API,
+  and shutdown as well.
+- Repeating a flow name many times in `flow_names` keeps the daemon busy
+  for a long time, because the flow is parsed again for every repetition.
 
 ## Backend
 

@@ -126,7 +126,7 @@ impl Capture {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Flow {
     pub name: String,
     pub tx_rx: TxRx,
@@ -140,7 +140,7 @@ pub struct Flow {
     pub duration: Option<Duration>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TxRx {
     #[serde(default = "default_choice_port")]
     pub choice: String,
@@ -152,7 +152,7 @@ fn default_choice_port() -> String {
     "port".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowPort {
     pub tx_name: String,
     #[serde(default)]
@@ -184,7 +184,7 @@ fn parse_ipv6(s: String) -> Result<Ipv6Addr> {
         .with_context(|| format!("invalid IPv6 address {s:?}"))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Header {
     #[serde(default = "default_choice_ethernet")]
     pub choice: String,
@@ -204,18 +204,18 @@ fn default_choice_ethernet() -> String {
     "ethernet".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EthernetHeader {
     pub dst: Option<PatternMac>,
     pub src: Option<PatternMac>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VlanHeader {
     pub id: Option<PatternU16>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ipv4Header {
     pub src: Option<PatternIpv4>,
     pub dst: Option<PatternIpv4>,
@@ -223,7 +223,7 @@ pub struct Ipv4Header {
     pub protocol: Option<PatternU8>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ipv6Header {
     pub src: Option<PatternIpv6>,
     pub dst: Option<PatternIpv6>,
@@ -231,7 +231,7 @@ pub struct Ipv6Header {
     pub next_header: Option<PatternU8>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArpHeader {
     pub operation: Option<PatternU16>,
     pub sender_protocol_addr: Option<PatternIpv4>,
@@ -377,7 +377,7 @@ impl TryFrom<Header> for ResolvedHeader {
 // Flow.size / Flow.rate / Flow.duration
 // ---------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Size {
     #[serde(default = "default_choice_fixed")]
     pub choice: String,
@@ -401,7 +401,7 @@ impl Size {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rate {
     #[serde(default = "default_choice_pps")]
     pub choice: String,
@@ -436,7 +436,7 @@ impl TryFrom<Rate> for crate::proto::stream::Rate {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Duration {
     #[serde(default = "default_choice_continuous")]
     pub choice: String,
@@ -450,7 +450,7 @@ fn default_choice_continuous() -> String {
     "continuous".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FixedPackets {
     #[serde(default = "default_packets")]
     pub packets: u64,

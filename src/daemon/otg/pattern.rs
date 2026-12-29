@@ -194,7 +194,7 @@ impl<T: PatternStep> Pattern<T> {
 /// one optional field per choice, exactly mirroring the JSON shape.
 /// `S` is the wire scalar type (`String` for mac/ipv4/ipv6, `u8`/`u16`
 /// for plain integer fields).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RawPattern<S> {
     #[serde(default = "default_choice_value")]
     pub choice: String,
@@ -209,7 +209,7 @@ fn default_choice_value() -> String {
     "value".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RawCounter<S> {
     pub start: S,
     pub step: S,
@@ -217,7 +217,7 @@ pub struct RawCounter<S> {
     pub count: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RawRandom<S> {
     pub min: S,
     pub max: S,

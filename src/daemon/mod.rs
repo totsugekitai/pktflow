@@ -13,6 +13,7 @@
 //! control model.
 
 mod api;
+mod flows;
 mod otg;
 mod ports;
 
@@ -34,6 +35,7 @@ use crate::{
     },
     config::{Config, PortConfig, find_duplicate_pci},
     daemon::{
+        flows::{RunningFlows, check_running_flows, plan_start},
         otg::{flow::FlowConfig, model},
         ports::{CurrentPort, PortOps, apply_plan, plan_ports},
     },
@@ -101,6 +103,13 @@ impl<W: Worker> Worker for Tracked<W> {
     }
 }
 
+struct TxTask {
+    task: Task,
+    /// Names of the flows in the worker's combined stream, in sending
+    /// order.
+    flow_names: Vec<String>,
+}
+
 struct PcapTask {
     handle: Lcore,
     done: StopFlag,
@@ -113,11 +122,7 @@ struct PortEntry {
     /// Always running from the moment the port is added until it is
     /// removed from the config.
     rx: Task,
-    tx: Option<Task>,
-    /// Names of the flows currently included in `tx`'s combined
-    /// stream, so a later `flow_transmit` start/stop can tell which
-    /// of a port's flows are already running.
-    tx_flow_names: Vec<String>,
+    tx: Option<TxTask>,
     pcap: Option<PcapTask>,
     /// Port-wide software counters (aggregate across every flow that
     /// has ever transmitted on this port, plus every received frame).
@@ -129,13 +134,24 @@ struct PortEntry {
 }
 
 impl PortEntry {
+    /// Flows in the running Tx worker; empty if none is running.
+    fn tx_flow_names(&self) -> &[String] {
+        self.tx.as_ref().map_or(&[], |tx| &tx.flow_names)
+    }
+
+    /// Stops and reaps the Tx worker, if any.
+    fn stop_tx(&mut self, backend: &mut DpdkBackend) {
+        if let Some(TxTask { task, .. }) = self.tx.take() {
+            task.stop.signal();
+            backend.reap(task.handle);
+        }
+    }
+
     /// Reclaims lcores of tasks that finished on their own (a Tx worker
     /// that sent all its frames, for instance).
     fn reap_finished(&mut self, backend: &mut DpdkBackend) {
-        if self.tx.as_ref().is_some_and(|t| t.done.is_signaled()) {
-            let t = self.tx.take().unwrap();
-            backend.reap(t.handle);
-            self.tx_flow_names.clear();
+        if self.tx.as_ref().is_some_and(|t| t.task.done.is_signaled()) {
+            self.stop_tx(backend);
         }
         if self.pcap.as_ref().is_some_and(|t| t.done.is_signaled()) {
             let t = self.pcap.take().unwrap();
@@ -219,6 +235,14 @@ pub fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// What each port is transmitting, for the flow planning functions.
+fn running_flows(ports: &HashMap<String, PortEntry>) -> RunningFlows<'_> {
+    ports
+        .iter()
+        .map(|(name, e)| (name.as_str(), e.tx_flow_names()))
+        .collect()
+}
+
 /// Parses and validates the port list of a `POST /config` request, keyed
 /// by port name.
 fn validate_ports(ports: &[model::Port]) -> Result<HashMap<String, PortConfig>> {
@@ -290,7 +314,6 @@ impl DpdkPortOps<'_> {
                     done: StopFlag::new(),
                 },
                 tx: None,
-                tx_flow_names: Vec::new(),
                 pcap: None,
                 counters: saved.counters,
                 last_pcap: saved.last_pcap,
@@ -470,6 +493,7 @@ impl Daemon {
             }),
             &new_ports,
         )?;
+        check_running_flows(&running_flows(&self.ports), &self.flows, &new_flows)?;
         apply_plan(
             &plan,
             &mut DpdkPortOps {
@@ -611,68 +635,43 @@ impl Daemon {
     }
 
     fn start_flows(&mut self, backend: &mut DpdkBackend, target: &[String]) -> Result<Reply> {
-        let mut by_port: HashMap<String, Vec<String>> = HashMap::new();
-        for name in target {
-            let parsed = FlowConfig::try_from(self.flows[name].clone())?;
-            by_port
-                .entry(parsed.tx_name)
-                .or_default()
-                .push(name.clone());
-        }
-        for (port_name, new_flow_names) in by_port {
+        // Everything that can fail on the request is done here, before any
+        // running Tx is stopped.
+        let plan = plan_start(
+            target,
+            &running_flows(&self.ports),
+            &self.flows,
+            &self.flow_counters,
+        )?;
+        for start in plan {
+            let port_name = start.port;
             let entry = self
                 .ports
                 .get_mut(&port_name)
                 .with_context(|| format!("no port {port_name:?}"))?;
-            entry.reap_finished(backend);
-            let mut combined: Vec<String> = entry
-                .tx_flow_names
-                .iter()
-                .filter(|n| !new_flow_names.contains(n))
-                .cloned()
-                .collect();
-            combined.extend(new_flow_names.iter().cloned());
-            if let Some(t) = entry.tx.take() {
-                t.stop.signal();
-                backend.reap(t.handle);
-            }
-            for n in &new_flow_names {
-                self.flow_counters
-                    .insert(n.clone(), Arc::new(PortCounters::new()));
-            }
-            let mut patterns = Vec::new();
-            for n in &combined {
-                let parsed = FlowConfig::try_from(self.flows[n].clone())?;
-                let counters = self
-                    .flow_counters
-                    .entry(n.clone())
-                    .or_insert_with(|| Arc::new(PortCounters::new()))
-                    .clone();
-                patterns.push(
-                    parsed
-                        .expand(counters)
-                        .with_context(|| format!("flow {n:?}"))?,
-                );
-            }
-            let entry = self.ports.get_mut(&port_name).unwrap();
+            entry.stop_tx(backend);
             let stop = StopFlag::new();
             let done = StopFlag::new();
             let worker = Tracked {
                 inner: TxWorker::new(
                     entry.port.clone(),
-                    patterns,
+                    start.patterns,
                     stop.clone(),
                     entry.counters.clone(),
                 ),
                 done: done.clone(),
             };
             let handle = backend.spawn(worker)?;
-            entry.tx = Some(Task { handle, stop, done });
-            entry.tx_flow_names = combined;
+            // Only now, so that a failed spawn does not reset flow metrics.
+            self.flow_counters.extend(start.new_counters);
             info!(
                 "Tx started on port {port_name:?} ({} flows).",
-                entry.tx_flow_names.len()
+                start.flow_names.len()
             );
+            entry.tx = Some(TxTask {
+                task: Task { handle, stop, done },
+                flow_names: start.flow_names,
+            });
         }
         Ok(Reply::Empty)
     }
@@ -695,13 +694,13 @@ impl Daemon {
             if entry.tx.is_none() {
                 continue;
             }
-            let remaining: Vec<String> = entry
-                .tx_flow_names
+            let running = entry.tx_flow_names();
+            let remaining: Vec<String> = running
                 .iter()
                 .filter(|n| !stop_names.contains(n))
                 .cloned()
                 .collect();
-            if remaining.len() == entry.tx_flow_names.len() {
+            if remaining.len() == running.len() {
                 // None of the requested flows were running on this port.
                 continue;
             }
@@ -709,12 +708,9 @@ impl Daemon {
                 remaining.is_empty(),
                 "port {port_name:?}: stopping only some of its running flows ({stop_names:?} of {:?}) \
                  is not supported; stop them all together (see TODO.md)",
-                entry.tx_flow_names
+                running
             );
-            let t = entry.tx.take().unwrap();
-            t.stop.signal();
-            backend.reap(t.handle);
-            entry.tx_flow_names.clear();
+            entry.stop_tx(backend);
             info!("Tx stopped on port {port_name:?}.");
         }
         Ok(Reply::Empty)
@@ -789,7 +785,7 @@ impl Daemon {
                     let running = self
                         .ports
                         .get(&parsed.tx_name)
-                        .is_some_and(|e| e.tx_flow_names.contains(&name));
+                        .is_some_and(|e| e.tx_flow_names().contains(&name));
                     metrics.push(model::FlowMetric {
                         name: name.clone(),
                         port_tx: parsed.tx_name,
@@ -842,10 +838,7 @@ impl Daemon {
     /// Stops and reaps everything so the backend can drop safely.
     fn shutdown(&mut self, backend: &mut DpdkBackend) {
         for (name, entry) in self.ports.iter_mut() {
-            if let Some(t) = entry.tx.take() {
-                t.stop.signal();
-                backend.reap(t.handle);
-            }
+            entry.stop_tx(backend);
             if let Some(t) = entry.pcap.take() {
                 entry.port.write().unwrap().disable_capture();
                 backend.reap(t.handle);
