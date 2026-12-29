@@ -12,9 +12,9 @@ use crate::backend::{
     dpdk::{
         ffi,
         mbuf::MbufBurst,
-        mempool::Mempool,
+        mempool::{self, Mempool},
         pcapng::Capture,
-        queue::{self, RxQueue, TxQueue},
+        queue::{self, RxQueue, TX_DESC, TxQueue},
     },
 };
 
@@ -52,6 +52,8 @@ impl Port {
     /// Makes the drop also remove the device from the EAL (not just stop
     /// and close it), so the same device can be attached again later.
     /// Used when a port is removed at runtime rather than at exit.
+    /// `PortBuilder::build` also starts with this set, so that a failed
+    /// build detaches the device.
     pub(super) fn detach_on_drop(&mut self) {
         self.detach_on_drop = true;
     }
@@ -83,7 +85,7 @@ impl backend::Port for Port {
     fn start(&mut self) -> Result<()> {
         let ret = unsafe { ffi::dpdk_port_start(self.ptr.as_ptr()) };
         if ret != 0 {
-            return Err(Error::msg("Failed to start port"));
+            return Err(Error::msg(format!("Failed to start port ({ret})")));
         }
         Ok(())
     }
@@ -190,6 +192,7 @@ pub(super) struct PortBuilder {
     nb_rxqs: u16,
     nb_txqs: u16,
     nb_rxd: u16,
+    nb_lcores: usize,
 }
 
 impl PortBuilder {
@@ -199,6 +202,7 @@ impl PortBuilder {
             nb_rxqs: 0,
             nb_txqs: 0,
             nb_rxd: 0,
+            nb_lcores: 0,
         }
     }
 
@@ -223,32 +227,56 @@ impl PortBuilder {
         self
     }
 
-    pub(super) unsafe fn build(self, pktmbuf_pool: Arc<Mutex<Mempool>>) -> Result<Port> {
+    /// Number of lcores that may use the port; sizes its mempool.
+    pub(super) fn lcores(mut self, n: usize) -> Self {
+        self.nb_lcores = n;
+        self
+    }
+
+    pub(super) unsafe fn build(self) -> Result<Port> {
+        // Computed before attaching so a bad configuration never touches the device.
+        let pool_size =
+            mempool::port_pool_size(self.nb_rxqs, self.nb_rxd, self.nb_txqs, self.nb_lcores)?;
         let pci_addr =
             CString::new(self.pci_addr.as_str()).context("PCI address contains null byte")?;
         let p = unsafe { ffi::dpdk_port_attach(pci_addr.as_ptr()) };
         let p = NonNull::new(p)
             .context("Failed to find or probe port (is it bound to a DPDK driver?)")?;
         let port_id = unsafe { ffi::dpdk_port_get_id(p.as_ptr()) };
-        let mut rxqs = Vec::new();
-        let mut txqs = Vec::new();
+        let pool = Mempool::new(
+            // Must be unique among live mempools.
+            &format!("port-p{port_id}"),
+            pool_size,
+            mempool::MBUF_CACHE_SIZE,
+            mempool::MBUF_DATA_ROOM,
+        )
+        .inspect_err(|_| {
+            if unsafe { ffi::dpdk_port_detach(p.as_ptr()) } < 0 {
+                tracing::error!("Failed to detach port from the EAL");
+            }
+        })?;
+        // From here on, an early return drops `port`, which detaches the
+        // device before the pool is freed.
+        let mut port = Port {
+            ptr: p,
+            pool,
+            rxqs: Vec::new(),
+            txqs: Vec::new(),
+            capture: None,
+            detach_on_drop: true,
+        };
         unsafe {
             ffi::dpdk_port_configure(p.as_ptr(), self.nb_rxqs, self.nb_txqs);
-            let mut pool = pktmbuf_pool.lock().unwrap();
+            let mut pool = port.pool.lock().unwrap();
             for i in 0..self.nb_rxqs {
-                rxqs.push(RxQueue::new(port_id, i).setup(&mut pool, self.nb_rxd)?);
+                port.rxqs
+                    .push(RxQueue::new(port_id, i).setup(&mut pool, self.nb_rxd)?);
             }
             for i in 0..self.nb_txqs {
-                txqs.push(TxQueue::new(port_id, i).setup());
+                port.txqs.push(TxQueue::new(port_id, i).setup(TX_DESC));
             }
         }
-        Ok(Port {
-            ptr: p,
-            pool: pktmbuf_pool,
-            rxqs,
-            txqs,
-            capture: None,
-            detach_on_drop: false,
-        })
+        port.detach_on_drop = false;
+        Ok(port)
     }
 }

@@ -4,6 +4,9 @@ use anyhow::{Error, Result};
 
 use crate::backend::dpdk::{ffi, mbuf::MbufBurst, mempool::Mempool};
 
+/// Descriptors in each tx queue's ring.
+pub(super) const TX_DESC: u16 = 1024;
+
 pub(super) struct UnSetup;
 pub(super) struct Setup;
 
@@ -78,9 +81,9 @@ impl TxQueue<UnSetup> {
         }
     }
 
-    pub unsafe fn setup(self) -> TxQueue<Setup> {
+    pub unsafe fn setup(self, nb_tx_desc: u16) -> TxQueue<Setup> {
         unsafe {
-            ffi::dpdk_tx_queue_setup(self.ptr.as_ptr());
+            ffi::dpdk_tx_queue_setup(self.ptr.as_ptr(), nb_tx_desc);
         }
         TxQueue {
             ptr: self.ptr,

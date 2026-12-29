@@ -83,9 +83,7 @@ pub struct DpdkBackendBuilder {
 
 impl DpdkBackendBuilder {
     pub fn build(self, lcores: &[u32], port_configs: &[PortConfig]) -> Result<DpdkBackend> {
-        let ctx = Context::new(self.rt, lcores)
-            .init_mempools()?
-            .init_ports(port_configs)?;
+        let ctx = Context::new(self.rt, lcores).init_ports(port_configs)?;
         Ok(DpdkBackend { ctx })
     }
 }

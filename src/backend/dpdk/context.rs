@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     marker::PhantomData,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, RwLock},
 };
 
 use anyhow::{Context as aContext, Result, ensure};
@@ -9,7 +9,6 @@ use anyhow::{Context as aContext, Result, ensure};
 use crate::{
     backend::dpdk::{
         lcore::LcoreManager,
-        mempool::Mempool,
         port::{Port, PortBuilder},
         runtime::Runtime,
     },
@@ -17,14 +16,14 @@ use crate::{
 };
 
 pub(super) struct Uninited;
-pub(super) struct PartInited;
 pub(super) struct AllInited;
 
 pub(super) struct Context<S> {
     state: PhantomData<S>,
 
     ports: HashMap<String, Arc<RwLock<Port>>>,
-    mempools: Vec<Arc<Mutex<Mempool>>>,
+    // Number of configured lcores, for sizing each port's mempool.
+    nb_lcores: usize,
 
     pub(super) lcore_manager: LcoreManager,
 
@@ -38,25 +37,11 @@ impl Context<Uninited> {
             state: PhantomData,
             _rt,
             ports: HashMap::new(),
-            mempools: Vec::new(),
+            nb_lcores: lcores.len(),
             lcore_manager: LcoreManager::new(lcores),
         }
     }
 
-    pub(super) fn init_mempools(mut self) -> Result<Context<PartInited>> {
-        self.mempools
-            .push(Mempool::new("mempool[0]", 8192, 256, 2048)?);
-        Ok(Context {
-            state: PhantomData,
-            _rt: self._rt,
-            ports: self.ports,
-            mempools: self.mempools,
-            lcore_manager: self.lcore_manager,
-        })
-    }
-}
-
-impl Context<PartInited> {
     pub(super) fn init_ports(mut self, port_configs: &[PortConfig]) -> Result<Context<AllInited>> {
         for cfg in port_configs {
             let port = unsafe {
@@ -65,7 +50,8 @@ impl Context<PartInited> {
                     .rx_queues(cfg.nb_rxq)
                     .rx_descs(cfg.nb_rxd)
                     .tx_queues(cfg.nb_txq)
-                    .build(self.mempools[0].clone())
+                    .lcores(self.nb_lcores)
+                    .build()
                     .with_context(|| format!("Failed to init port {}", cfg.pci))?
             };
             self.ports
@@ -75,7 +61,7 @@ impl Context<PartInited> {
             state: PhantomData,
             _rt: self._rt,
             ports: self.ports,
-            mempools: self.mempools,
+            nb_lcores: self.nb_lcores,
             lcore_manager: self.lcore_manager,
         })
     }
@@ -101,7 +87,8 @@ impl Context<AllInited> {
                 .rx_queues(cfg.nb_rxq)
                 .rx_descs(cfg.nb_rxd)
                 .tx_queues(cfg.nb_txq)
-                .build(self.mempools[0].clone())?
+                .lcores(self.nb_lcores)
+                .build()?
         };
         let port = Arc::new(RwLock::new(port));
         self.ports.insert(cfg.pci.clone(), port.clone());

@@ -13,7 +13,7 @@ typedef struct dpdk_tx_queue {
 dpdk_tx_queue_t *dpdk_tx_queue_create(
         const uint16_t port_id,
         const uint16_t queue_id);
-int dpdk_tx_queue_setup(dpdk_tx_queue_t *q);
+int dpdk_tx_queue_setup(dpdk_tx_queue_t *q, const uint16_t nb_tx_desc);
 void dpdk_tx_queue_destroy(dpdk_tx_queue_t *q);
 uint16_t dpdk_tx_queue_burst(
         dpdk_tx_queue_t *q,

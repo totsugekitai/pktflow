@@ -21,9 +21,9 @@ dpdk_tx_queue_t *dpdk_tx_queue_create(
         return q;
 }
 
-int dpdk_tx_queue_setup(dpdk_tx_queue_t *q) {
+int dpdk_tx_queue_setup(dpdk_tx_queue_t *q, const uint16_t nb_tx_desc) {
         return rte_eth_tx_queue_setup(
-                q->port_id, q->queue_id, 1024, rte_socket_id(), nullptr);
+                q->port_id, q->queue_id, nb_tx_desc, rte_socket_id(), nullptr);
 }
 
 void dpdk_tx_queue_destroy(dpdk_tx_queue_t *q) {
