@@ -1,130 +1,253 @@
-# 実機確認用 REST API 例
+# Daemon mode REST API
 
-起動（listenは 0.0.0.0:7878） 
+In daemon mode, `pktflow` is controlled through a subset of the [Open Traffic Generator (OTG)](https://github.com/open-traffic-generator/models) REST API (v1.61.0).
+
+| Method | Path                    | Description                                        |
+|--------|-------------------------|----------------------------------------------------|
+| POST   | `/config`               | Set the whole configuration                        |
+| GET    | `/config`               | Get the current configuration                      |
+| POST   | `/control/state`        | Start/stop traffic and captures, set the link state |
+| POST   | `/monitor/metrics`      | Get port or flow metrics                           |
+| POST   | `/monitor/capture`      | Download a capture (pcapng)                        |
+| GET    | `/capabilities/version` | Get version information                            |
+
+See [TODO.md](/TODO.md) for the parts of the OTG API that are not implemented.
+
+# Start the daemon
 
 ```shell
 bash run.sh --daemon -c sample_daemon.toml
 ```
 
-実機構成（0000:02:00.0 → Tx、0000:02:00.1 → Rx、ループバック）を想定した一連の流れです。
+`sample_daemon.toml` makes the API listen on 0.0.0.0:7878. If `listen` is omitted, it listens on 127.0.0.1:7878.
 
-# 1. ポート追加（mode省略時はtx/rx/pcapすべて許可、rxq/txq省略時は1、rxd省略時は1024）
+# Walkthrough
 
-```shell
-curl -X POST localhost:7878/ports -d '{"pci": "0000:02:00.0"}'
-curl -X POST localhost:7878/ports \
-  -d '{"pci": "0000:02:00.1", "rxq": 1, "txq": 1, "rxd": 2048, "mode": {"rx": true, "pcap": true}}'
-```
+The steps below assume a loopback setup: `p1` (0000:02:00.0) transmits and `p2` (0000:02:00.1) receives.
 
-- rxd: Rxキュー1本あたりのdescriptor数（リングサイズ）。バースト受信での取りこぼし（hw統計のrx_missed）が出る場合に増やす
-- NICが受け付けない値（範囲外・アライメント違反など）はポート追加自体がエラーになる
-- ポート追加時にのみ指定可能。変更する場合はDELETE後に再POSTする
-- `[[dpdk.ports]]`（TOML設定）でも同じフィールド名で指定可能
-
-# 2. 状態確認
+## 1. Set the configuration
 
 ```shell
-curl localhost:7878/ports
-# → {"ports":[{"pci":"0000:02:00.0","link_up":true,"mode":{...},"running":{...},"pcap_ready":false}, ...]}
-```
-
-- link_up: NICのリンク状態（Link upならtrue）。リンク状態を読み取れなかった場合はnull
-
-# 3. キャプチャ開始 → Rx開始（この順だと取りこぼしなし）
-
-```shell
-curl -X POST localhost:7878/ports/0000:02:00.1/pcap/start
-curl -X POST localhost:7878/ports/0000:02:00.1/rx/start
-```
-
-# 4. Tx開始（ボディのstreamsは sample_oneshot.toml の [[tx.streams]] と同じフィールド）
-
-```shell
-curl -X POST localhost:7878/ports/0000:02:00.0/tx/start -d '{
-  "streams": [
+curl -X POST localhost:7878/config -d '{
+  "ports": [
+    {"name": "p1", "location": "0000:02:00.0"},
+    {"name": "p2", "location": "0000:02:00.1?rxq=1&txq=1&rxd=2048"}
+  ],
+  "captures": [
+    {"name": "cap1", "port_names": ["p2"]}
+  ],
+  "flows": [
     {
-      "protocol": "ipv4",
-      "src_mac": "00:11:22:33:44:55",
-      "dst_mac": "66:77:88:99:aa:bb",
-      "src_ip": "10.0.0.1",
-      "dst_ip": "10.0.0.2",
-      "count": 1000
+      "name": "ipv4-flow",
+      "tx_rx": {"choice": "port", "port": {"tx_name": "p1", "rx_names": ["p2"]}},
+      "packet": [
+        {"choice": "ethernet", "ethernet": {
+          "src": {"choice": "value", "value": "00:11:22:33:44:55"},
+          "dst": {"choice": "value", "value": "66:77:88:99:aa:bb"}
+        }},
+        {"choice": "ipv4", "ipv4": {
+          "src": {"choice": "increment", "increment": {"start": "10.0.0.1", "step": "0.0.0.1", "count": 10}},
+          "dst": {"choice": "value", "value": "10.0.1.1"}
+        }}
+      ],
+      "size": {"choice": "fixed", "fixed": 128},
+      "rate": {"choice": "pps", "pps": 1000},
+      "duration": {"choice": "fixed_packets", "fixed_packets": {"packets": 1000}}
     },
     {
-      "protocol": "arp",
-      "arp_op": "request",
-      "src_mac": "00:11:22:33:44:55",
-      "dst_mac": "ff:ff:ff:ff:ff:ff",
-      "src_ip": "10.0.0.1",
-      "dst_ip": "10.0.0.2"
+      "name": "arp-flow",
+      "tx_rx": {"choice": "port", "port": {"tx_name": "p1", "rx_names": ["p2"]}},
+      "packet": [
+        {"choice": "ethernet", "ethernet": {
+          "src": {"choice": "value", "value": "00:11:22:33:44:55"},
+          "dst": {"choice": "value", "value": "ff:ff:ff:ff:ff:ff"}
+        }},
+        {"choice": "arp", "arp": {
+          "operation": {"choice": "value", "value": 1},
+          "sender_protocol_addr": {"choice": "value", "value": "10.0.0.1"},
+          "target_protocol_addr": {"choice": "value", "value": "10.0.1.1"}
+        }}
+      ],
+      "duration": {"choice": "fixed_packets", "fixed_packets": {"packets": 1}}
     },
     {
-      "protocol": "ipv6",
-      "vlan": 100,
-      "src_mac": "00:11:22:33:44:55",
-      "dst_mac": "66:77:88:99:aa:bb",
-      "src_ip": "2001:db8::1",
-      "dst_ip": "2001:db8::2",
-      "payload_len": 128,
-      "hop_limit": 32
+      "name": "ipv6-vlan-flow",
+      "tx_rx": {"choice": "port", "port": {"tx_name": "p1", "rx_names": ["p2"]}},
+      "packet": [
+        {"choice": "ethernet", "ethernet": {
+          "src": {"choice": "value", "value": "00:11:22:33:44:55"},
+          "dst": {"choice": "value", "value": "66:77:88:99:aa:bb"}
+        }},
+        {"choice": "vlan", "vlan": {"id": {"choice": "value", "value": 100}}},
+        {"choice": "ipv6", "ipv6": {
+          "src": {"choice": "value", "value": "2001:db8::1"},
+          "dst": {"choice": "value", "value": "2001:db8::2"},
+          "hop_limit": {"choice": "value", "value": 32}
+        }}
+      ],
+      "size": {"choice": "fixed", "fixed": 256},
+      "rate": {"choice": "mbps", "mbps": 100},
+      "duration": {"choice": "fixed_packets", "fixed_packets": {"packets": 100}}
     }
   ]
 }'
+# → {"warnings":[]}
 ```
 
-# 5. 統計取得（タスク実行中でも可）
+- `POST /config` replaces the whole configuration. Always send every port, capture, and flow you want to keep; `{}` removes everything
+- Adding a port brings it up and starts receiving immediately. There is no separate operation to start or stop Rx
+- Stop traffic and captures before changing the configuration. Removing a port that is still transmitting or capturing is an error
+- To change the `location` of an existing port, remove the port from the configuration first, then add it again
+
+Check the current configuration:
 
 ```shell
-curl localhost:7878/ports/0000:02:00.1/stats
-# → {"pci":"0000:02:00.1",
-#    "hw":{"rx_packets":1002,"tx_packets":0,"rx_bytes":76280,"tx_bytes":0,
-#          "rx_missed":0,"rx_errors":0,"tx_errors":0,"rx_nombuf":0},
-#    "sw":{"tx_frames":0,"tx_bytes":0,"rx_frames":1002,"rx_bytes":76280}}
+curl localhost:7878/config
 ```
 
-- hw: NICのカウンタ（rte_eth_stats）。ポートstart以降の累積
-- sw: ワーカーが数えたカウンタ。ポート追加以降の累積で、tx/rxのstart/stopをまたいで保持される
-- hwはNICが受けたすべてを数えるのに対し、swはワーカーが処理したframeのみ（rxワーカー停止中の受信はhwにしか現れない）
+## 2. Start the capture
 
-# 6. 停止（Txは全frame送信後に自動完了するので、stopは完了後の回収も兼ねる）
+Start the capture before the traffic to avoid missing packets. The port must be listed in `captures`.
 
 ```shell
-curl -X POST localhost:7878/ports/0000:02:00.0/tx/stop
-curl -X POST localhost:7878/ports/0000:02:00.1/rx/stop
-curl -X POST localhost:7878/ports/0000:02:00.1/pcap/stop
+curl -X POST localhost:7878/control/state -d '{
+  "choice": "port",
+  "port": {"choice": "capture", "capture": {"port_names": ["p2"], "state": "start"}}
+}'
 ```
 
-# 7. pcapダウンロード（stop後のみ取得可能）
+If `port_names` is omitted, the operation applies to all ports, and starting fails if any port is not listed in `captures`.
+
+## 3. Start the traffic
 
 ```shell
-curl -o rx.pcapng localhost:7878/ports/0000:02:00.1/pcap
+curl -X POST localhost:7878/control/state -d '{
+  "choice": "traffic",
+  "traffic": {"choice": "flow_transmit", "flow_transmit": {"state": "start"}}
+}'
 ```
 
-# 8. モード変更（全タスク停止中のみ。省略したキーはfalse扱い）
+- Use `"flow_names": ["ipv4-flow"]` to select flows. If omitted, all flows are started
+- Starting a flow resets its flow metrics
+- Starting a flow on a port that is already transmitting restarts the flows running on that port from the beginning
+
+## 4. Get metrics
+
+Metrics are also available while traffic is running.
 
 ```shell
-curl -X PUT localhost:7878/ports/0000:02:00.1/mode -d '{"tx": true, "rx": true}'
+curl -X POST localhost:7878/monitor/metrics -d '{"choice": "port"}'
+curl -X POST localhost:7878/monitor/metrics -d '{"choice": "flow", "flow": {"flow_names": ["ipv4-flow"]}}'
+# → {"choice":"flow_metrics","flow_metrics":[
+#     {"name":"ipv4-flow","port_tx":"p1","port_rx":"p2","transmit":"stopped",
+#      "frames_tx":1000,"frames_rx":0,"bytes_tx":124000,"bytes_rx":0,
+#      "frames_tx_rate":0.0,"frames_rx_rate":0.0,"loss":0.0}]}
 ```
 
-# 9. ポート削除（全タスク停止中のみ。削除後の再POSTでrte_dev_probeによる再attach）
+Port metrics (`port_metrics`) have these fields:
+
+- link: `up` or `down`. Also `down` if the link status could not be read
+- capture, transmit: `started` or `stopped`. `transmit` returns to `stopped` by itself once every flow on the port has finished
+- frames_tx, frames_rx, bytes_tx, bytes_rx: totals since the port was added
+- frames_tx_rate, frames_rx_rate, bytes_tx_rate, bytes_rx_rate: average per second since the previous metrics request (0 on the first request)
+
+Notes:
+
+- `port_names` / `flow_names` select the targets. If omitted, all ports or flows are returned
+- These are software counters and do not include the FCS (a 128-byte frame counts as 124 bytes)
+- In flow metrics, `frames_rx`, `bytes_rx`, `frames_rx_rate`, and `loss` are always 0 because received frames are not matched to flows. Use the port metrics of the receiving port instead
+
+## 5. Stop the traffic
+
+Flows with `fixed_packets` stop by themselves. Use this to stop `continuous` flows or to stop early.
 
 ```shell
-curl -X DELETE localhost:7878/ports/0000:02:00.1
+curl -X POST localhost:7878/control/state -d '{
+  "choice": "traffic",
+  "traffic": {"choice": "flow_transmit", "flow_transmit": {"state": "stop"}}
+}'
 ```
 
-streamsの省略可能フィールド:
-- count(既定1)
-- payload_len(既定64、最大1500)
-- vlan
-- ttl/hop_limit(既定64)
-- l4_protocol(既定253)
-- arp_op(既定"request")
-- rate_pps / rate_mbps(排他、省略時は全力送信)。
+All flows running on the same port must be stopped together. Stopping only some of them is an error.
 
-送信レートについて:
-- rate_pps: 1秒あたりの送信フレーム数。例 `"rate_pps": 10000`
-- rate_mbps: L2フレーム換算のMbps（FCS・プリアンブル・IFGは含まない）。小数可。例 `"rate_mbps": 100.5`
-- swカウンタと同じ数え方なので、tx_bytes×8/経過秒 ≈ rate_mbps×1e6 で実測確認できる
-- `[[tx.streams]]`（TOML設定）でも同じフィールド名で指定可能
+## 6. Download the capture
 
-エラーはすべて {"error": "..."} で返ります（不正リクエスト400、未知のパス404、シャットダウン中503）。
+```shell
+curl -X POST localhost:7878/monitor/capture -d '{"port_name": "p2"}' -o rx.pcapng
+```
+
+This stops the capture if it is still running. To stop it without downloading, set the capture state to `"stop"` as in step 2. On error, the error JSON is written to the output file; add `--fail-with-body` to make `curl` report it.
+
+## 7. Set the link state
+
+```shell
+curl -X POST localhost:7878/control/state -d '{
+  "choice": "port",
+  "port": {"choice": "link", "link": {"port_names": ["p1"], "state": "down"}}
+}'
+```
+
+`state` is `up` or `down`. If `port_names` is omitted, the operation applies to all ports.
+
+# Configuration reference
+
+## ports
+
+`location` is a PCI address with optional parameters: `<pci>?rxq=N&txq=N&rxd=N`
+
+- rxq, txq: number of Rx/Tx queues (default: 1)
+- rxd: number of descriptors per Rx queue (default: 1024). Increase it if packets are dropped during bursts. Adding the port fails if the NIC does not accept the value
+
+## captures
+
+- port_names: ports to capture on
+- format: only `pcapng` (default)
+- filters: accepted but ignored
+
+## flows
+
+- tx_rx: only `port`. `tx_name` is the transmitting port. `rx_names` is optional; its first entry is reported as `port_rx`
+- packet: one `ethernet` header, an optional `vlan` header, and exactly one of `ipv4`, `ipv6`, or `arp`
+- size: only `fixed`. Frame length in bytes including the FCS (default: 64). Ignored for ARP
+- rate: `pps`, `bps`, `kbps`, `mbps`, or `gbps` (integers). Sends at full speed if omitted. Bit rates count L2 frames without the FCS, preamble, and IFG
+- duration: `continuous` (default) or `fixed_packets`
+
+Header fields (all optional):
+
+| Header   | Field                                        | Default             |
+|----------|----------------------------------------------|---------------------|
+| ethernet | src, dst                                     | 00:00:00:00:00:00   |
+| vlan     | id                                           | 0                   |
+| ipv4     | src, dst                                     | 0.0.0.0             |
+| ipv4     | time_to_live                                 | 64                  |
+| ipv4     | protocol                                     | 253                 |
+| ipv6     | src, dst                                     | ::                  |
+| ipv6     | hop_limit                                    | 64                  |
+| ipv6     | next_header                                  | 253                 |
+| arp      | operation (1: request, 2: reply)             | 1                   |
+| arp      | sender_protocol_addr, target_protocol_addr   | 0.0.0.0             |
+
+Each field takes one of these patterns:
+
+```json
+{"choice": "value", "value": "10.0.0.1"}
+{"choice": "values", "values": ["10.0.0.1", "10.0.0.5"]}
+{"choice": "increment", "increment": {"start": "10.0.0.1", "step": "0.0.0.1", "count": 10}}
+{"choice": "decrement", "decrement": {"start": "10.0.0.10", "step": "0.0.0.1", "count": 10}}
+{"choice": "random", "random": {"min": "10.0.0.1", "max": "10.0.0.254", "seed": 1, "count": 100}}
+```
+
+- The values repeat after `count` packets (default: 1)
+- `random` is not available for MAC addresses. A `seed` of 0 (default) gives a different sequence each time
+- The combined cycle of all fields in a flow (the least common multiple of their lengths) must not exceed 65536
+- Some errors, such as a `size` too small for the headers or a cycle that is too long, are only reported when the flow is started
+
+# Errors
+
+```json
+{"code": 400, "kind": "validation", "errors": ["no such port \"p3\""]}
+```
+
+- 400: invalid request, or the operation failed
+- 404: unknown endpoint
+- 503: the daemon is shutting down
