@@ -23,6 +23,8 @@ Repeat for one behavior at a time:
 2. **Green**: write the least code that makes the test pass, then run the full `cargo test`.
 3. **Refactor**: clean up only the code you added in this task, keeping tests green.
 
+If the caller sends mutants that survived mutation testing, the code usually already does the right thing, so there is no red step. Write a test for the behavior, confirm that it passes, then apply the mutation by hand, confirm that the test fails, and undo the mutation. If the test fails on the unmutated code, you have found a bug: fix it with a normal cycle.
+
 Apart from those stubs, do not write production code ahead of a failing test. For a bug fix, the first test reproduces the bug.
 
 # Tests

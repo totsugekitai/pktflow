@@ -13,7 +13,7 @@ You run the workflow: you own the design conversation, judge the review findings
 Track these steps with the task tools, or as a checklist in your messages:
 
 - [ ] 1. Design and implementation checklist agreed with the user
-- [ ] 2. Implemented by `tdd-implementer`
+- [ ] 2. Implemented by `tdd-implementer`, and checked with mutation testing
 - [ ] 3. Reviewed by all `*-reviewer` agents
 - [ ] 4. Findings judged, and required ones fixed and reviewed again
 - [ ] 5. Result reported
@@ -64,12 +64,37 @@ Start `tdd-implementer` with the approved design. It does not see this conversat
 
 When it returns, run `cargo test` yourself and go through the checklist against the diff. Tick an item only when you have seen its code and its test (or the stated check for `[no unit test]` items); the agent's report alone is not enough. Send unfinished items back to it. Show the user the updated checklist. Also check `git status` for changes that no item accounts for. If it stopped with a question, resolve it, asking the user if it affects the approved design, and then have it continue. This is still part of the initial implementation, not a fix round.
 
+### Mutation testing
+
+Once `cargo test` passes and every item is ticked, run `cargo mutants` yourself on the lines changed since the starting commit. It breaks the code in small ways and reports the changes that no test noticed. Skip it only if no Rust code changed; it does not mutate C.
+
+```bash
+start=<starting commit>
+out=$(mktemp -d)
+# A temporary index makes untracked files show up in the diff without staging them.
+cp "$(git rev-parse --git-path index)" "$out/index"
+GIT_INDEX_FILE="$out/index" git add -A -N
+GIT_INDEX_FILE="$out/index" git diff "$start" -- '*.rs' > "$out/change.diff"
+cargo mutants -j4 --in-diff "$out/change.diff" -o "$out" > "$out/log" 2>&1
+echo "exit $?"; cat "$out/log"
+```
+
+It works on copies of the tree, so never add `--in-place`, and do not let code change while it runs. Run it in the background if there are many mutants. Exit code 0 means that nothing survived, 2 that some mutants were missed, and 3 that some timed out. With any other code the check did not run: find out why and fix that. If `cargo mutants` is not installed, ask the user to install it instead of skipping the check.
+
+Look at each `MISSED` and `TIMEOUT` line in code that this change added or altered:
+
+- **Kill**: a test that needs no EAL or NIC could tell the mutant from the real code. This includes decision logic that sits next to DPDK calls and could move into a pure function.
+- **Accept**: the mutant behaves the same as the original, it only affects thin FFI or worker-loop code that needs DPDK to run, or a timeout shows that the mutant was in fact noticed, such as an endless loop. Note the reason for each.
+
+Send the mutants to kill back to `tdd-implementer` once, with the location, the mutation, and the behavior a test should pin down. The code is already right, so there is no red step: the test must pass now and fail with the mutation. If killing a mutant shows that the code is wrong, that is a bug to fix with a normal TDD cycle. Then run `cargo test` and `cargo mutants` again. Do not write tests that only restate the code to kill a mutant, add `#[mutants::skip]`, or exclude files to get a clean result. Mutants that still survive go to the review.
+
 ## 3. Review
 
 List the reviewers with `ls .claude/agents/*-reviewer.md` and start all of them in parallel, so that reviewers added later are included. Give each one:
 
 - The approved design and implementation checklist
 - What to review: the changes since the starting commit, including uncommitted and untracked files, and excluding changes that were already present
+- For `test-reviewer`, the mutants that survived, and the reason for each one you accepted
 - From the second review on, the findings that were fixed, and those you rejected with the reason
 
 Wait for every reviewer to finish before going on. Do not change code while they are running. If a reviewer fails, run it again; never treat a missing review as a pass.
@@ -78,7 +103,7 @@ Wait for every reviewer to finish before going on. Do not change code while they
 
 Check each finding against the code yourself; reviewers can be wrong. Merge duplicates and sort them:
 
-- **Required**: a real defect that this change introduces or exposes. That means a vulnerability, incorrect behavior or a departure from the design, a test that would miss a plausible bug in important behavior or a missing test for it, a weakened test, or an SSoT or structural violation that will cause concrete trouble. Findings rated critical or high belong here unless you can show they are wrong.
+- **Required**: a real defect that this change introduces or exposes. That means a vulnerability, incorrect behavior or a departure from the design, a test that would miss a plausible bug in important behavior or a missing test for it (including a surviving mutant that should have been killed), a weakened test, or an SSoT or structural violation that will cause concrete trouble. Findings rated critical or high belong here unless you can show they are wrong.
 - **Optional**: a valid improvement that can wait, or a problem that existed before this change.
 - **Rejected**: incorrect or not applicable. Note the reason.
 
@@ -88,7 +113,7 @@ Otherwise run a fix round:
 
 1. Tell the user in a line or two which round this is and what is being fixed.
 2. Add each required finding to the checklist as a new numbered item, with its location and the behavior expected after the fix. Start `tdd-implementer` with the design and these new items.
-3. Check the result as in step 2, then repeat step 3 with all reviewers, since a fix can break something another reviewer had passed.
+3. Check the result as in step 2, including mutation testing over all changes since the starting commit, then repeat step 3 with all reviewers, since a fix can break something another reviewer had passed.
 
 **Limit**: run at most 3 fix rounds on your own. The initial implementation does not count. If required findings remain after the review of round 3, stop and show the user what remains, why it has not converged, and what you recommend. Start another round only if the user agrees, and ask again before each one after that.
 
@@ -100,6 +125,7 @@ Report to the user:
 
 - The final implementation checklist, and the changed files
 - The actual results of `cargo test` and `cargo clippy --all-targets`
+- The mutation testing result: how many mutants were caught, missed, and timed out in the last run, and the reason for each survivor
 - The number of fix rounds and the required findings that were fixed
 - Remaining optional findings, and rejected ones with reasons
 - What was checked by running the program, and what remains unverified, such as behavior on real NICs

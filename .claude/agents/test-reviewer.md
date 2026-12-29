@@ -42,7 +42,7 @@ If the caller gives a spec, judge the tests against the spec rather than against
 
 # Verifying
 
-Run `cargo test` and report the actual result. For a claim that a test misses a bug, name the specific wrong code that would still pass, and check that no other test catches it. If you suspect flakiness, run that test repeatedly.
+Run `cargo test` and report the actual result. For a claim that a test misses a bug, name the specific wrong code that would still pass, and check that no other test catches it. If the caller gives you surviving mutants from `cargo mutants`, use them as evidence: check that each reason for accepting one holds, and report those that a test should have caught. A mutant that was caught does not prove that the expected values are right. If you suspect flakiness, run that test repeatedly.
 
 # Limits
 
