@@ -86,22 +86,24 @@ Look at each `MISSED` and `TIMEOUT` line in code that this change added or alter
 - **Kill**: a test that needs no EAL or NIC could tell the mutant from the real code. This includes decision logic that sits next to DPDK calls and could move into a pure function.
 - **Accept**: the mutant behaves the same as the original, it only affects thin FFI or worker-loop code that needs DPDK to run, or a timeout shows that the mutant was in fact noticed, such as an endless loop. Note the reason for each.
 
-Send the mutants to kill back to `tdd-implementer` once, with the location, the mutation, and the behavior a test should pin down. The code is already right, so there is no red step: the test must pass now and fail with the mutation. If killing a mutant shows that the code is wrong, that is a bug to fix with a normal TDD cycle. Then run `cargo test` and `cargo mutants` again. Do not write tests that only restate the code to kill a mutant, add `#[mutants::skip]`, or exclude files to get a clean result. Mutants that still survive go to the review.
+Send the mutants to kill back to `tdd-implementer` once, with the location, the mutation, and the behavior a test should pin down. The code is already right, so there is no red step: the test must pass now and fail with the mutation. If killing a mutant shows that the code is wrong, that is a bug to fix with a normal TDD cycle. Then run `cargo test` and `cargo mutants` again. Do not write tests that only restate the code to kill a mutant, add `#[mutants::skip]`, or exclude files to get a clean result. Note the mutants that still survive, with reasons, for the report; do not pass them to the reviewers.
 
 ## 3. Review
 
-List the reviewers with `ls .claude/agents/*-reviewer.md` and start all of them in parallel, so that reviewers added later are included. Give each one:
+List the reviewers with `ls .claude/agents/*-reviewer.md` and start all of them in parallel, so that reviewers added later are included.
 
-- The approved design and implementation checklist
-- What to review: the changes since the starting commit, including uncommitted and untracked files, and excluding changes that were already present
-- For `test-reviewer`, the mutants that survived, and the reason for each one you accepted
-- From the second review on, the findings that were fixed, and those you rejected with the reason
+Reviewers must judge the code as third parties who know nothing about how it came to be. Start a new agent for every review, including later rounds: never a fork, and never a continued earlier reviewer. The prompt contains only what is needed to locate the change:
+
+- The working tree and the starting commit
+- What to review: the changes since that commit, including uncommitted and untracked files, and excluding changes that were already present (list their paths)
+
+Leave out everything else: the purpose or design of the change, the implementation checklist, surviving mutants, earlier findings and how they were judged, which round this is, and any opinion about the code or hint about where to look. Send all reviewers the same prompt.
 
 Wait for every reviewer to finish before going on. Do not change code while they are running. If a reviewer fails, run it again; never treat a missing review as a pass.
 
 ## 4. Judge and fix
 
-Check each finding against the code yourself; reviewers can be wrong. Merge duplicates and sort them:
+Check each finding against the code yourself; reviewers can be wrong. They have not seen the design, so checking the change against it is your job, and a finding may object to something the user approved, or repeat one you already rejected. Judge those on their merits too: reject them only with a reason that still holds. Merge duplicates and sort them:
 
 - **Required**: a real defect that this change introduces or exposes. That means a vulnerability, incorrect behavior or a departure from the design, a test that would miss a plausible bug in important behavior or a missing test for it (including a surviving mutant that should have been killed), a weakened test, or an SSoT or structural violation that will cause concrete trouble. Findings rated critical or high belong here unless you can show they are wrong.
 - **Optional**: a valid improvement that can wait, or a problem that existed before this change.
