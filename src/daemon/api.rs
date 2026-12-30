@@ -234,7 +234,7 @@ fn error_response(status: StatusCode, kind: &'static str, message: &str) -> Http
 mod tests {
     use std::{
         io::{BufRead, BufReader, Read, Write},
-        net::{SocketAddr, TcpStream},
+        net::{Ipv4Addr, SocketAddr, TcpStream},
         time::Duration,
     };
 
@@ -302,6 +302,22 @@ mod tests {
 
     fn get_config(addr: SocketAddr) -> TcpStream {
         send(addr, GET_CONFIG)
+    }
+
+    /// [`get_config`] from `source`, a loopback address.
+    fn get_config_from(source: Ipv4Addr, addr: SocketAddr) -> TcpStream {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let mut stream = runtime.block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind((source, 0).into()).unwrap();
+            socket.connect(addr).await.unwrap().into_std().unwrap()
+        });
+        stream.set_nonblocking(false).unwrap();
+        stream.write_all(GET_CONFIG.as_bytes()).unwrap();
+        stream
     }
 
     fn status_line(stream: &TcpStream) -> String {
@@ -599,7 +615,10 @@ mod tests {
             "HTTP/1.1 431 Request Header Fields Too Large"
         );
 
-        let _clients: Vec<TcpStream> = (0..70).map(|_| get_config(addr)).collect();
+        // From several clients, none of which reaches its own limit.
+        let _clients: Vec<TcpStream> = (0..70)
+            .map(|i| get_config_from(Ipv4Addr::new(127, 0, 0, 1 + i % 5), addr))
+            .collect();
         let _waiting = receive_exactly(&cmd_rx, 64);
         stop.signal();
     }

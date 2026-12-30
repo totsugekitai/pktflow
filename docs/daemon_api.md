@@ -13,7 +13,11 @@ In daemon mode, `pktflow` is controlled through a subset of the [Open Traffic Ge
 
 See [Unsupported OTG features](#unsupported-otg-features) for the parts of the OTG API that are not implemented.
 
-The API has no authentication ([#5](https://github.com/totsugekitai/pktflow/issues/5)). Make it reachable only from networks you trust.
+The API has no authentication or encryption, by design. Anyone who can reach it can control the daemon and download captures, so make it reachable only from trusted networks. For remote access, listen on 127.0.0.1 and use an SSH tunnel:
+
+```shell
+ssh -L 7878:127.0.0.1:7878 <host>
+```
 
 # Start the daemon
 
@@ -277,6 +281,7 @@ Requests whose request line or headers are not valid HTTP (400) or are too large
 - Request body: 1 MiB
 - Request line and headers: 64 KiB in total, at most 100 headers
 - Connections: 64 at a time. Further ones wait until one is closed. A connection counts until its response has been delivered to the client
+- Connections per client address: 16 at a time. Further ones are closed without a response: at once, or, while all 64 connections are taken, when one of those becomes free. Clients behind the same NAT, proxy, or SSH tunnel share one address, and so this limit
 - A connection is closed if no complete request header arrives within 30 seconds, which includes idle keep-alive connections
 - The whole request body must arrive within 30 seconds
 - A connection is closed if the client stops reading the response for 30 to 60 seconds, for example when a download is paused. A slow download is not interrupted, unless it is so slow (a few KiB/s or less) that it looks stopped. All this also applies to a response the daemon has finished sending
