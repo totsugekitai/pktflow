@@ -5,7 +5,7 @@ use crate::proto::{
     ether::{EtherHdr, EtherType, MacAddr},
     ipv4::Ipv4Hdr,
     ipv6::Ipv6Hdr,
-    vlan::VlanTag,
+    vlan::{VlanId, VlanTag},
 };
 
 /// L3 part of a transmit stream. The L4 part is a zero-filled dummy payload.
@@ -58,7 +58,7 @@ pub struct StreamSpec {
     pub src_mac: MacAddr,
     pub dst_mac: MacAddr,
     /// 802.1Q VID; when set, a VLAN tag is inserted after the Ethernet header.
-    pub vlan: Option<u16>,
+    pub vlan: Option<VlanId>,
     pub l3: L3Spec,
     /// Dummy payload length appended after the L3 header (ignored for ARP).
     pub payload_len: usize,
@@ -255,7 +255,7 @@ mod tests {
         let spec = StreamSpec {
             src_mac: SRC_MAC,
             dst_mac: DST_MAC,
-            vlan: Some(100),
+            vlan: Some(VlanId::try_from(100).unwrap()),
             l3: L3Spec::Ipv6 {
                 src,
                 dst,
@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(ether.ether_type, EtherType::VLAN);
 
         let tag = VlanTag::parse(ether.payload).unwrap();
-        assert_eq!(tag.vid, 100);
+        assert_eq!(tag.vid.value(), 100);
         assert_eq!(tag.inner_ether_type, EtherType::IPV6);
 
         let ip = Ipv6Hdr::parse(&ether.payload[VlanTag::LEN..]).unwrap();

@@ -12,15 +12,15 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::{
     daemon::otg::{
         model::{self, ResolvedHeader},
-        pattern::{self, MAX_PATTERN_PERIOD, Resolved},
+        pattern::{self, MAX_PATTERN_PERIOD, Pattern, PatternStep, Resolved},
     },
     proto::{
-        arp::ArpOp,
+        arp::{ArpHdr, ArpOp},
         ether::{EtherHdr, FCS_LEN, MacAddr},
         ipv4::Ipv4Hdr,
         ipv6::Ipv6Hdr,
         stream::{L3Spec, Rate, StreamSpec},
-        vlan::VlanTag,
+        vlan::{VlanId, VlanTag},
     },
     worker::{
         stats::PortCounters,
@@ -37,7 +37,7 @@ pub struct FlowConfig {
     pub rx_names: Vec<String>,
     headers: Vec<ResolvedHeader>,
     /// On-wire frame length, FCS included.
-    frame_len: u32,
+    size_with_fcs: u32,
     rate: Option<Rate>,
     count: TxCount,
 }
@@ -76,7 +76,7 @@ impl TryFrom<model::Flow> for FlowConfig {
             .map(TxCount::try_from)
             .transpose()?
             .unwrap_or(TxCount::Continuous);
-        let frame_len = f
+        let size_with_fcs = f
             .size
             .unwrap_or(model::Size {
                 choice: "fixed".into(),
@@ -88,15 +88,34 @@ impl TryFrom<model::Flow> for FlowConfig {
             tx_name: port.tx_name,
             rx_names: port.rx_names,
             headers,
-            frame_len,
+            size_with_fcs,
             rate,
             count,
         })
     }
 }
 
-fn combine_period(period: u64, resolved_len: usize, name: &str) -> Result<u64> {
-    let combined = pattern::lcm(period, resolved_len as u64)
+/// What a flow's frame table looks like, known without building it.
+struct Shape<'a> {
+    dst: &'a Pattern<MacAddr>,
+    src: &'a Pattern<MacAddr>,
+    vlan_id: Option<&'a Pattern<VlanId>>,
+    /// The ipv4, ipv6 or arp header.
+    l3: &'a ResolvedHeader,
+    /// Number of frames: the combined cycle of every field.
+    period: u64,
+    /// Length of each frame, FCS excluded.
+    frame_len: usize,
+    /// Dummy payload after the IP header (0 for ARP).
+    payload_len: usize,
+}
+
+/// Memory a frame of the table takes beyond its bytes: the `Vec` header
+/// (24), plus the allocator's chunk header and rounding (under 24).
+const FRAME_OVERHEAD: u64 = 48;
+
+fn combine_period(period: u64, field_period: u64, name: &str) -> Result<u64> {
+    let combined = pattern::lcm(period, field_period)
         .with_context(|| format!("flow {name:?}: combined pattern period overflowed"))?;
     ensure!(
         combined <= MAX_PATTERN_PERIOD,
@@ -106,30 +125,43 @@ fn combine_period(period: u64, resolved_len: usize, name: &str) -> Result<u64> {
 }
 
 impl FlowConfig {
-    /// Builds the precomputed frame cycle and wraps it, together with
-    /// this flow's rate/duration, into a [`TxPattern`] ready to hand to
-    /// a `TxWorker`.
-    pub fn expand(&self, flow_counters: Arc<PortCounters>) -> Result<TxPattern> {
+    /// Resolves one field, naming the flow if that fails.
+    fn resolve<T: PatternStep>(&self, pattern: &Pattern<T>) -> Result<Resolved<T>> {
+        pattern
+            .resolve()
+            .with_context(|| format!("flow {:?}", self.name))
+    }
+
+    /// Estimated memory of the frame table [`Self::expand`] builds.
+    pub fn table_bytes(&self) -> Result<u64> {
+        let shape = self.shape()?;
+        // Cannot overflow: both the cycle and the frame length are limited.
+        Ok(shape.period * (shape.frame_len as u64 + FRAME_OVERHEAD))
+    }
+
+    /// Checks the combination of headers and sizes, and computes the cycle
+    /// and frame lengths.
+    fn shape(&self) -> Result<Shape<'_>> {
         let mut ethernet = None;
-        let mut vlan = None;
+        let mut vlan_id = None;
         let mut l3 = None;
         for h in &self.headers {
             match h {
-                ResolvedHeader::Ethernet { .. } => {
+                ResolvedHeader::Ethernet { dst, src } => {
                     ensure!(
                         ethernet.is_none(),
                         "flow {:?}: more than one ethernet header",
                         self.name
                     );
-                    ethernet = Some(h);
+                    ethernet = Some((dst, src));
                 }
-                ResolvedHeader::Vlan { .. } => {
+                ResolvedHeader::Vlan { id } => {
                     ensure!(
-                        vlan.is_none(),
+                        vlan_id.is_none(),
                         "flow {:?}: more than one vlan header",
                         self.name
                     );
-                    vlan = Some(h);
+                    vlan_id = Some(id);
                 }
                 ResolvedHeader::Ipv4 { .. }
                 | ResolvedHeader::Ipv6 { .. }
@@ -143,7 +175,7 @@ impl FlowConfig {
                 }
             }
         }
-        let Some(ResolvedHeader::Ethernet { dst, src }) = ethernet else {
+        let Some((dst, src)) = ethernet else {
             bail!(
                 "flow {:?}: \"packet\" must include an ethernet header",
                 self.name
@@ -156,25 +188,97 @@ impl FlowConfig {
             )
         })?;
 
-        let dst_r = dst.resolve()?;
-        let src_r = src.resolve()?;
-        let mut period = combine_period(dst_r.period() as u64, src_r.period(), &self.name)?;
-
-        let vlan_id_r: Option<Resolved<u16>> = match vlan {
-            Some(ResolvedHeader::Vlan { id }) => {
-                let r = id.resolve()?;
-                period = combine_period(period, r.period(), &self.name)?;
-                Some(r)
-            }
-            _ => None,
+        let l3_periods = match l3 {
+            ResolvedHeader::Ipv4 {
+                src,
+                dst,
+                ttl,
+                protocol,
+            } => vec![src.period(), dst.period(), ttl.period(), protocol.period()],
+            ResolvedHeader::Ipv6 {
+                src,
+                dst,
+                hop_limit,
+                next_header,
+            } => vec![
+                src.period(),
+                dst.period(),
+                hop_limit.period(),
+                next_header.period(),
+            ],
+            ResolvedHeader::Arp {
+                operation,
+                sender_protocol_addr,
+                target_protocol_addr,
+            } => vec![
+                operation.period(),
+                sender_protocol_addr.period(),
+                target_protocol_addr.period(),
+            ],
+            ResolvedHeader::Ethernet { .. } | ResolvedHeader::Vlan { .. } => unreachable!(
+                "ethernet/vlan headers are consumed above, never seen as the l3 header"
+            ),
         };
-        let vlan_len = if vlan_id_r.is_some() { VlanTag::LEN } else { 0 };
+        let period = [dst.period(), src.period()]
+            .into_iter()
+            .chain(vlan_id.map(Pattern::period))
+            .chain(l3_periods)
+            .try_fold(1, |period, p| combine_period(period, p, &self.name))?;
 
-        let frame_len = self.frame_len;
-        let l2_len = EtherHdr::LEN + vlan_len;
+        let l2_len = EtherHdr::LEN + vlan_id.map_or(0, |_| VlanTag::LEN);
+        // Flow.size does not apply to ARP, whose length is fixed (matching
+        // the one-shot [[tx.streams]] behavior, where payload_len is likewise
+        // ignored).
+        let (l3_len, payload_len) = match l3 {
+            ResolvedHeader::Arp { .. } => (ArpHdr::LEN, 0),
+            _ => {
+                let hdr_len = match l3 {
+                    ResolvedHeader::Ipv4 { .. } => Ipv4Hdr::LEN,
+                    _ => Ipv6Hdr::LEN,
+                };
+                let payload_len = (self.size_with_fcs as usize)
+                    .checked_sub(FCS_LEN + l2_len + hdr_len)
+                    .with_context(|| {
+                        format!(
+                            "flow {:?}: size.fixed ({}) is too small for its headers",
+                            self.name, self.size_with_fcs
+                        )
+                    })?;
+                (hdr_len + payload_len, payload_len)
+            }
+        };
+
+        Ok(Shape {
+            dst,
+            src,
+            vlan_id,
+            l3,
+            period,
+            frame_len: l2_len + l3_len,
+            payload_len,
+        })
+    }
+
+    /// Builds the precomputed frame cycle and wraps it, together with
+    /// this flow's rate/duration, into a [`TxPattern`] ready to hand to
+    /// a `TxWorker`.
+    pub fn expand(&self, flow_counters: Arc<PortCounters>) -> Result<TxPattern> {
+        let Shape {
+            dst,
+            src,
+            vlan_id,
+            l3,
+            period,
+            payload_len,
+            ..
+        } = self.shape()?;
+        let dst_r = self.resolve(dst)?;
+        let src_r = self.resolve(src)?;
+        let vlan_id_r = vlan_id.map(|id| self.resolve(id)).transpose()?;
+
         let build = |src_mac: MacAddr,
                      dst_mac: MacAddr,
-                     vlan_vid: Option<u16>,
+                     vlan_vid: Option<VlanId>,
                      l3: L3Spec,
                      payload_len: usize| {
             StreamSpec {
@@ -196,26 +300,10 @@ impl FlowConfig {
                 ttl,
                 protocol,
             } => {
-                let ip_src_r = src.resolve()?;
-                let ip_dst_r = dst.resolve()?;
-                let ttl_r = ttl.resolve()?;
-                let proto_r = protocol.resolve()?;
-                for p in [
-                    ip_src_r.period(),
-                    ip_dst_r.period(),
-                    ttl_r.period(),
-                    proto_r.period(),
-                ] {
-                    period = combine_period(period, p, &self.name)?;
-                }
-                let payload_len = (frame_len as usize)
-                    .checked_sub(FCS_LEN + l2_len + Ipv4Hdr::LEN)
-                    .with_context(|| {
-                        format!(
-                            "flow {:?}: size.fixed ({frame_len}) is too small for its headers",
-                            self.name
-                        )
-                    })?;
+                let ip_src_r = self.resolve(src)?;
+                let ip_dst_r = self.resolve(dst)?;
+                let ttl_r = self.resolve(ttl)?;
+                let proto_r = self.resolve(protocol)?;
                 (0..period)
                     .map(|i| {
                         let i = i as usize;
@@ -240,26 +328,10 @@ impl FlowConfig {
                 hop_limit,
                 next_header,
             } => {
-                let ip_src_r = src.resolve()?;
-                let ip_dst_r = dst.resolve()?;
-                let hop_r = hop_limit.resolve()?;
-                let next_r = next_header.resolve()?;
-                for p in [
-                    ip_src_r.period(),
-                    ip_dst_r.period(),
-                    hop_r.period(),
-                    next_r.period(),
-                ] {
-                    period = combine_period(period, p, &self.name)?;
-                }
-                let payload_len = (frame_len as usize)
-                    .checked_sub(FCS_LEN + l2_len + Ipv6Hdr::LEN)
-                    .with_context(|| {
-                        format!(
-                            "flow {:?}: size.fixed ({frame_len}) is too small for its headers",
-                            self.name
-                        )
-                    })?;
+                let ip_src_r = self.resolve(src)?;
+                let ip_dst_r = self.resolve(dst)?;
+                let hop_r = self.resolve(hop_limit)?;
+                let next_r = self.resolve(next_header)?;
                 (0..period)
                     .map(|i| {
                         let i = i as usize;
@@ -283,15 +355,9 @@ impl FlowConfig {
                 sender_protocol_addr,
                 target_protocol_addr,
             } => {
-                let op_r = operation.resolve()?;
-                let sender_r = sender_protocol_addr.resolve()?;
-                let target_r = target_protocol_addr.resolve()?;
-                for p in [op_r.period(), sender_r.period(), target_r.period()] {
-                    period = combine_period(period, p, &self.name)?;
-                }
-                // ArpHdr's on-wire length is fixed; Flow.size does not
-                // apply to ARP (matching the one-shot [[tx.streams]]
-                // behavior, where payload_len is likewise ignored).
+                let op_r = self.resolve(operation)?;
+                let sender_r = self.resolve(sender_protocol_addr)?;
+                let target_r = self.resolve(target_protocol_addr)?;
                 (0..period)
                     .map(|i| -> Result<Vec<u8>> {
                         let i = i as usize;
@@ -312,7 +378,7 @@ impl FlowConfig {
                                 sender_ip: sender_r.at(i),
                                 target_ip: target_r.at(i),
                             },
-                            0,
+                            payload_len,
                         ))
                     })
                     .collect::<Result<Vec<_>>>()?
@@ -338,7 +404,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::daemon::otg::pattern::Pattern;
 
     fn ethernet(src: [u8; 6], dst: [u8; 6]) -> ResolvedHeader {
         ResolvedHeader::Ethernet {
@@ -353,7 +418,7 @@ mod tests {
             tx_name: "p1".into(),
             rx_names: vec![],
             headers,
-            frame_len: 64,
+            size_with_fcs: 64,
             rate: None,
             count: TxCount::Fixed(1),
         }
@@ -431,7 +496,7 @@ mod tests {
                 protocol: Pattern::Value(17),
             },
         ]);
-        flow.frame_len = 1;
+        flow.size_with_fcs = 1;
         let err = flow.expand(Arc::new(PortCounters::new())).unwrap_err();
         assert!(err.to_string().contains("too small"));
     }
@@ -532,6 +597,177 @@ mod tests {
             .and_then(|c| c.expand(Arc::new(PortCounters::new())))
             .unwrap();
         assert_eq!(pattern.frame_count(), 65536);
+    }
+
+    fn vlan_flow(id: serde_json::Value) -> serde_json::Value {
+        json!({"packet": [
+            {"choice": "ethernet"},
+            {"choice": "vlan", "vlan": {"id": id}},
+            {"choice": "ipv4", "ipv4": {}},
+        ]})
+    }
+
+    #[test]
+    fn parsing_rejects_a_vlan_id_of_4096_or_more() {
+        let counter = |choice: &str, start: u16, step: u16| json!({"choice": choice, choice: {"start": start, "step": step}});
+        let random =
+            |min: u16, max: u16| json!({"choice": "random", "random": {"min": min, "max": max}});
+        let patterns = |v: u16| {
+            [
+                json!({"choice": "value", "value": v}),
+                json!({"choice": "values", "values": [1, v]}),
+                counter("increment", v, 1),
+                counter("increment", 1, v),
+                counter("decrement", v, 1),
+                counter("decrement", 1, v),
+                random(v, 4095),
+                random(0, v),
+            ]
+        };
+        for id in patterns(4095) {
+            FlowConfig::try_from(otg_flow(vlan_flow(id))).unwrap();
+        }
+        for id in patterns(4096) {
+            let msg = parse_error(vlan_flow(id));
+            assert!(msg.contains("VLAN id 4096"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn vlan_id_counters_wrap_at_12_bits() {
+        for (choice, start, expected) in [
+            ("increment", 4095, [4095, 0, 1]),
+            ("decrement", 0, [0, 4095, 4094]),
+        ] {
+            let id = json!({"choice": choice, choice: {"start": start, "step": 1, "count": 3}});
+            let pattern = FlowConfig::try_from(otg_flow(vlan_flow(id)))
+                .and_then(|c| c.expand(Arc::new(PortCounters::new())))
+                .unwrap();
+            let vids = [0, 1, 2].map(|i| {
+                let tag = VlanTag::parse(&pattern.frame_at(i)[EtherHdr::LEN..]).unwrap();
+                tag.vid.value()
+            });
+            assert_eq!(vids, expected, "{choice}");
+        }
+    }
+
+    #[test]
+    fn table_size_agrees_with_the_expanded_frames() {
+        let counter = |start: serde_json::Value, step: serde_json::Value, count: u32| {
+            json!({"choice": "increment",
+                   "increment": {"start": start, "step": step, "count": count}})
+        };
+        let number = |count| counter(json!(1), json!(0), count);
+        let ip = |count| counter(json!("10.0.0.1"), json!("0.0.0.1"), count);
+        let ip6 = |count| counter(json!("2001:db8::1"), json!("::1"), count);
+        let mac = |count| {
+            counter(
+                json!("00:00:00:00:00:00"),
+                json!("00:00:00:00:00:01"),
+                count,
+            )
+        };
+
+        // (L3 header, its fields, untagged frame length). ARP has a length of
+        // its own, whatever size.fixed says.
+        type Field<'a> = (&'a str, &'a dyn Fn(u32) -> serde_json::Value);
+        let cases: [(&str, &[Field], usize); 3] = [
+            (
+                "ipv4",
+                &[
+                    ("src", &ip),
+                    ("dst", &ip),
+                    ("time_to_live", &number),
+                    ("protocol", &number),
+                ],
+                96,
+            ),
+            (
+                "ipv6",
+                &[
+                    ("src", &ip6),
+                    ("dst", &ip6),
+                    ("hop_limit", &number),
+                    ("next_header", &number),
+                ],
+                96,
+            ),
+            (
+                "arp",
+                &[
+                    ("operation", &number),
+                    ("sender_protocol_addr", &ip),
+                    ("target_protocol_addr", &ip),
+                ],
+                14 + 28,
+            ),
+        ];
+
+        for (l3, fields, untagged_len) in cases {
+            for vlan in [false, true] {
+                // Only the fixed-length ARP frame grows with a tag.
+                let frame_len = untagged_len + if vlan && l3 == "arp" { 4 } else { 0 };
+                let check = |ethernet: serde_json::Value,
+                             vlan_id: serde_json::Value,
+                             l3_fields: serde_json::Value,
+                             period: u64| {
+                    let mut packet = vec![json!({"choice": "ethernet", "ethernet": ethernet})];
+                    if vlan {
+                        packet.push(json!({"choice": "vlan", "vlan": {"id": vlan_id}}));
+                    }
+                    packet.push(json!({"choice": l3, l3: l3_fields}));
+                    let case = format!("{packet:?}");
+                    let flow = otg_flow(json!({"packet": packet, "size": {"fixed": 100}}));
+                    let flow = FlowConfig::try_from(flow).unwrap();
+
+                    let bytes = flow.table_bytes().unwrap();
+                    let pattern = flow.expand(Arc::new(PortCounters::new())).unwrap();
+
+                    assert_eq!(pattern.frame_count() as u64, period, "{case}");
+                    assert_eq!(pattern.frame_at(0).len(), frame_len, "{case}");
+                    assert_eq!(
+                        bytes,
+                        period * (frame_len as u64 + FRAME_OVERHEAD),
+                        "{case}"
+                    );
+                };
+
+                // One varying field at a time, so none can be left out.
+                check(json!({"src": mac(5)}), number(1), json!({}), 5);
+                check(json!({"dst": mac(5)}), number(1), json!({}), 5);
+                if vlan {
+                    check(json!({}), number(5), json!({}), 5);
+                }
+                for (name, pattern) in fields {
+                    check(json!({}), number(1), json!({*name: pattern(5)}), 5);
+                }
+                // The cycle is the least common multiple, not the product.
+                check(
+                    json!({"src": mac(4), "dst": mac(6)}),
+                    number(1),
+                    json!({}),
+                    12,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn table_size_counts_the_overhead_of_every_frame() {
+        let flow = otg_flow(json!({
+            "packet": [
+                {"choice": "ethernet", "ethernet": {"src": {"choice": "increment", "increment": {
+                    "start": "00:00:00:00:00:00", "step": "00:00:00:00:00:01", "count": 5,
+                }}}},
+                {"choice": "ipv4", "ipv4": {}},
+            ],
+            "size": {"fixed": 100},
+        }));
+        // 5 frames of 96 bytes, each with 48 bytes of overhead.
+        assert_eq!(
+            FlowConfig::try_from(flow).unwrap().table_bytes().unwrap(),
+            720
+        );
     }
 
     #[test]

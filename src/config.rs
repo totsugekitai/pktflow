@@ -11,6 +11,7 @@ use serde::Deserialize;
 use crate::proto::{
     arp::ArpOp,
     stream::{L3Spec, Rate, StreamSpec},
+    vlan::VlanId,
 };
 
 #[derive(Debug)]
@@ -235,9 +236,11 @@ impl Stream {
     pub fn to_spec(&self) -> Result<StreamSpec> {
         let src_mac = self.src_mac.parse().context("invalid src_mac")?;
         let dst_mac = self.dst_mac.parse().context("invalid dst_mac")?;
-        if let Some(vid) = self.vlan {
-            ensure!(vid < 4096, "vlan VID {vid} must be less than 4096");
-        }
+        let vlan = self
+            .vlan
+            .map(VlanId::try_from)
+            .transpose()
+            .context("invalid vlan")?;
         let payload_len = self.payload_len.unwrap_or(DEFAULT_PAYLOAD_LEN);
         ensure!(
             payload_len <= MAX_PAYLOAD_LEN,
@@ -289,7 +292,7 @@ impl Stream {
         Ok(StreamSpec {
             src_mac,
             dst_mac,
-            vlan: self.vlan,
+            vlan,
             l3,
             payload_len,
             count,
@@ -535,7 +538,7 @@ dst_ip = "10.0.0.2"
         ))
         .unwrap();
 
-        assert_eq!(spec.vlan, Some(100));
+        assert_eq!(spec.vlan.map(VlanId::value), Some(100));
         assert_eq!(
             spec.l3,
             L3Spec::Arp {

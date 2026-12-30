@@ -20,7 +20,10 @@ use crate::{
     backend::MAX_FRAME_LEN,
     config::{DEFAULT_RX_DESC, PortConfig},
     daemon::otg::pattern::{self, Pattern, RawPattern},
-    proto::ether::{FCS_LEN, MacAddr},
+    proto::{
+        ether::{FCS_LEN, MacAddr},
+        vlan::VlanId,
+    },
 };
 
 // ---------------------------------------------------------------------
@@ -246,7 +249,7 @@ pub enum ResolvedHeader {
         src: Pattern<MacAddr>,
     },
     Vlan {
-        id: Pattern<u16>,
+        id: Pattern<VlanId>,
     },
     Ipv4 {
         src: Pattern<Ipv4Addr>,
@@ -297,8 +300,8 @@ impl TryFrom<Header> for ResolvedHeader {
                     .vlan
                     .context("header choice \"vlan\" requires a \"vlan\" field")?;
                 let id = match v.id {
-                    Some(p) => pattern::from_raw(p, |v: u16| Ok(v), true)?,
-                    None => Pattern::Value(0),
+                    Some(p) => pattern::from_raw(p, VlanId::try_from, true)?,
+                    None => Pattern::Value(VlanId::from_low_bits(0)),
                 };
                 Self::Vlan { id }
             }

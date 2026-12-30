@@ -244,7 +244,8 @@ mod tests {
             "2001:db8::2".parse::<Ipv6Addr>().unwrap(),
         );
         let mut l3 = vec![0u8; VlanTag::LEN + Ipv6Hdr::LEN];
-        VlanTag::new(5, false, 100, EtherType::IPV6).write_to(&mut l3[..VlanTag::LEN]);
+        VlanTag::new(5, false, 100.try_into().unwrap(), EtherType::IPV6)
+            .write_to(&mut l3[..VlanTag::LEN]);
         ip.write_to(&mut l3[VlanTag::LEN..]);
         let dump = format_frame(&ether_frame(EtherType::VLAN, &l3));
 

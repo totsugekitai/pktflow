@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 
-use crate::proto::ether::MacAddr;
+use crate::proto::{ether::MacAddr, vlan::VlanId};
 
 /// A fixed-width field value that can be stepped and randomized modulo
 /// its own bit width (48 for MAC, 32 for IPv4, 128 for IPv6, ...).
@@ -91,6 +91,18 @@ impl PatternStep for u16 {
     }
 }
 
+impl PatternStep for VlanId {
+    const BITS: u32 = VlanId::BITS;
+
+    fn to_u128(self) -> u128 {
+        u128::from(self.value())
+    }
+
+    fn from_u128(v: u128) -> Self {
+        VlanId::from_low_bits(u16::from_u128(v))
+    }
+}
+
 /// Longest supported cycle of values: of one field, and of all fields of
 /// a flow combined. Bounds the size and build time of the frame table.
 pub const MAX_PATTERN_PERIOD: u64 = 65536;
@@ -145,6 +157,7 @@ pub struct Resolved<T> {
 
 impl<T: Copy> Resolved<T> {
     /// Length of the repeating cycle.
+    #[cfg(test)]
     pub fn period(&self) -> usize {
         self.values.len()
     }
@@ -156,6 +169,17 @@ impl<T: Copy> Resolved<T> {
 }
 
 impl<T: PatternStep> Pattern<T> {
+    /// Length of the cycle [`Self::resolve`] returns, without building it.
+    pub fn period(&self) -> u64 {
+        match self {
+            Pattern::Value(_) => 1,
+            Pattern::Values(vs) => vs.len() as u64,
+            Pattern::Increment { count, .. }
+            | Pattern::Decrement { count, .. }
+            | Pattern::Random { count, .. } => u64::from(count.0),
+        }
+    }
+
     pub fn resolve(&self) -> Result<Resolved<T>> {
         let values = match self {
             Pattern::Value(v) => vec![*v],
@@ -357,6 +381,34 @@ mod tests {
         let p = Pattern::Values(vec![1u8, 2, 3]).resolve().unwrap();
         assert_eq!(p.period(), 3);
         assert_eq!((0..5).map(|i| p.at(i)).collect::<Vec<_>>(), [1, 2, 3, 1, 2]);
+    }
+
+    #[test]
+    fn period_is_known_without_resolving() {
+        let patterns = [
+            Pattern::Value(7u8),
+            Pattern::Values(vec![1, 2, 3]),
+            Pattern::Increment {
+                start: 0,
+                step: 1,
+                count: count(4),
+            },
+            Pattern::Decrement {
+                start: 0,
+                step: 1,
+                count: count(5),
+            },
+            Pattern::Random {
+                min: 0,
+                max: 1,
+                seed: 1,
+                count: count(6),
+            },
+        ];
+        for (pattern, expected) in patterns.iter().zip([1, 3, 4, 5, 6]) {
+            assert_eq!(pattern.period(), expected, "{pattern:?}");
+            assert_eq!(pattern.resolve().unwrap().period() as u64, expected);
+        }
     }
 
     #[test]

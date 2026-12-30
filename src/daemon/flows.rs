@@ -1,8 +1,9 @@
-//! Decisions about flows that depend on what is currently transmitting.
-//! Nothing here touches DPDK or changes the daemon's state.
+//! Decisions about flows that depend on what is currently transmitting, and
+//! the resolution of requested names (used for ports too). Nothing here
+//! touches DPDK or changes the daemon's state.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
     sync::Arc,
 };
 
@@ -16,6 +17,28 @@ use crate::{
 /// Every existing port, with the flows in its running Tx worker (empty if
 /// none is running).
 pub type RunningFlows<'a> = BTreeMap<&'a str, &'a [String]>;
+
+/// Resolves the names of a request against the `existing` ones: an empty
+/// request means all of them, otherwise each requested name once, in first
+/// occurrence order. `kind` names the things in the error message.
+pub fn resolve_names<V>(
+    kind: &str,
+    requested: &[String],
+    existing: &HashMap<String, V>,
+) -> Result<Vec<String>> {
+    if requested.is_empty() {
+        return Ok(existing.keys().cloned().collect());
+    }
+    let mut seen = HashSet::new();
+    requested
+        .iter()
+        .filter(|name| seen.insert(name.as_str()))
+        .map(|name| {
+            ensure!(existing.contains_key(name), "no such {kind} {name:?}");
+            Ok(name.clone())
+        })
+        .collect()
+}
 
 /// Rejects a new flow configuration that would pull a running flow out
 /// from under its Tx worker.
@@ -49,18 +72,29 @@ pub struct PortStart {
 }
 
 /// Plans the Tx workers, in port name order, that transmit the `target`
-/// flows in addition to the ones already running on the same ports.
+/// flows in addition to the ones already running on the same ports. Fails,
+/// before expanding any flow, if the frame tables of all flows then running
+/// on any port would take more than `limit` bytes.
 pub fn plan_start(
     target: &[String],
     running: &RunningFlows,
     flows: &HashMap<String, model::Flow>,
     counters: &HashMap<String, Arc<PortCounters>>,
+    limit: u64,
 ) -> Result<Vec<PortStart>> {
     // The Tx worker sends its flows one after another, so keep the order of
     // the request (first occurrence of each name).
-    let mut started: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+    let mut started: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+    // Every flow that will be running after the start, each once.
+    let mut parsed: BTreeMap<&str, FlowConfig> = BTreeMap::new();
+    for name in target.iter().chain(running.values().copied().flatten()) {
+        if let Entry::Vacant(entry) = parsed.entry(name) {
+            entry.insert(parse_flow(flows, name)?);
+        }
+    }
+    check_table_size(&parsed, limit)?;
     for name in target {
-        let tx_name = parse_flow(flows, name)?.tx_name;
+        let tx_name = parsed[name.as_str()].tx_name.as_str();
         let port_flows = started.entry(tx_name).or_default();
         if !port_flows.contains(&name) {
             port_flows.push(name);
@@ -68,7 +102,7 @@ pub fn plan_start(
     }
     started
         .into_iter()
-        .map(|(port, started)| plan_port(port, &started, running, flows, counters))
+        .map(|(port, started)| plan_port(port, &started, running, &parsed, counters))
         .collect()
 }
 
@@ -79,15 +113,29 @@ fn parse_flow(flows: &HashMap<String, model::Flow>, name: &str) -> Result<FlowCo
     FlowConfig::try_from(flow.clone())
 }
 
+/// Rejects flows whose frame tables together exceed `limit` bytes.
+fn check_table_size(flows: &BTreeMap<&str, FlowConfig>, limit: u64) -> Result<()> {
+    let needed = flows.values().try_fold(0u64, |sum, flow| {
+        sum.checked_add(flow.table_bytes()?)
+            .context("the size of the frame tables does not fit in u64")
+    })?;
+    ensure!(
+        needed <= limit,
+        "the frame tables of the running flows would need {needed} bytes, more than the \
+         limit of {limit} bytes; stop flows or reduce their pattern counts or sizes"
+    );
+    Ok(())
+}
+
 fn plan_port(
-    port: String,
+    port: &str,
     started: &[&String],
     running: &RunningFlows,
-    flows: &HashMap<String, model::Flow>,
+    parsed: &BTreeMap<&str, FlowConfig>,
     counters: &HashMap<String, Arc<PortCounters>>,
 ) -> Result<PortStart> {
     let flow_names: Vec<String> = running
-        .get(port.as_str())
+        .get(port)
         .with_context(|| format!("no port {port:?}"))?
         .iter()
         .filter(|n| !started.contains(n))
@@ -106,13 +154,10 @@ fn plan_port(
                 fresh
             }
         };
-        let pattern = parse_flow(flows, name)?
-            .expand(flow_counters)
-            .with_context(|| format!("flow {name:?}"))?;
-        patterns.push(pattern);
+        patterns.push(parsed[name.as_str()].expand(flow_counters)?);
     }
     Ok(PortStart {
-        port,
+        port: port.to_string(),
         flow_names,
         patterns,
         new_counters,
@@ -141,6 +186,142 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn repeated_names_resolve_once_in_first_occurrence_order() {
+        let existing = HashMap::from([("a".to_string(), ()), ("b".to_string(), ())]);
+        for (requested, expected) in [
+            (&["a", "b", "a"][..], ["a", "b"]),
+            (&["b", "a", "b", "b"][..], ["b", "a"]),
+        ] {
+            let resolved = resolve_names("flow", &names(requested), &existing).unwrap();
+            assert_eq!(resolved, names(&expected));
+        }
+    }
+
+    #[test]
+    fn an_empty_request_resolves_to_every_name() {
+        let existing = HashMap::from([("a".to_string(), ()), ("b".to_string(), ())]);
+        let mut resolved = resolve_names("flow", &[], &existing).unwrap();
+        resolved.sort();
+        assert_eq!(resolved, names(&["a", "b"]));
+    }
+
+    #[test]
+    fn an_unknown_name_is_an_error() {
+        let existing = HashMap::from([("a".to_string(), ())]);
+        for kind in ["flow", "port"] {
+            let err = resolve_names(kind, &names(&["a", "x"]), &existing).unwrap_err();
+            assert_eq!(err.to_string(), format!("no such {kind} \"x\""));
+        }
+    }
+
+    fn table_bytes(flow: &model::Flow) -> u64 {
+        FlowConfig::try_from(flow.clone())
+            .unwrap()
+            .table_bytes()
+            .unwrap()
+    }
+
+    fn sized(name: &str, tx: &str, size: u32) -> model::Flow {
+        model::Flow {
+            size: Some(model::Size {
+                choice: "fixed".into(),
+                fixed: Some(size),
+            }),
+            ..flow(name, tx, 10)
+        }
+    }
+
+    #[test]
+    fn started_flows_are_limited_to_a_total_table_size_across_ports() {
+        let on_p2 = names(&["f1"]);
+        let idle = names(&[]);
+        // f1 runs on p2, which this start does not touch.
+        let running = RunningFlows::from([("p1", idle.as_slice()), ("p2", on_p2.as_slice())]);
+        let (f1, f2) = (sized("f1", "p2", 1000), sized("f2", "p1", 100));
+        let needed = table_bytes(&f1) + table_bytes(&f2);
+        let current = flows(&[f1, f2]);
+        let start = |limit| plan_start(&names(&["f2"]), &running, &current, &HashMap::new(), limit);
+
+        assert_eq!(start(needed).unwrap().len(), 1);
+        let Err(err) = start(needed - 1) else {
+            panic!("expected an error");
+        };
+        let msg = err.to_string();
+        assert!(msg.contains(&format!("{needed} bytes")), "{msg}");
+        assert!(
+            msg.contains(&format!("limit of {} bytes", needed - 1)),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn the_limit_counts_a_restarted_flow_once() {
+        let f1 = names(&["f1"]);
+        let running = RunningFlows::from([("p1", f1.as_slice())]);
+        let flow = sized("f1", "p1", 100);
+        let needed = table_bytes(&flow);
+        let current = flows(&[flow]);
+
+        plan_start(&f1, &running, &current, &HashMap::new(), needed).unwrap();
+    }
+
+    #[test]
+    fn the_limit_is_checked_before_any_flow_is_expanded() {
+        let idle = names(&[]);
+        let running = RunningFlows::from([("p1", idle.as_slice())]);
+        // Expanding this flow fails on its arp operation.
+        let mut bad = flow("f1", "p1", 10);
+        bad.packet[1] =
+            serde_json::from_value(json!({"choice": "arp", "arp": {"operation": {"value": 3}}}))
+                .unwrap();
+        let current = flows(&[bad]);
+        let start = |limit| {
+            let f1 = names(&["f1"]);
+            match plan_start(&f1, &running, &current, &HashMap::new(), limit) {
+                Ok(_) => panic!("expected an error"),
+                Err(e) => format!("{e:#}"),
+            }
+        };
+
+        assert!(start(u64::MAX).contains("unsupported arp operation"));
+        let msg = start(0);
+        assert!(msg.contains("limit of 0 bytes"), "{msg}");
+    }
+
+    #[test]
+    fn a_start_error_names_the_flow_exactly_once() {
+        let idle = names(&[]);
+        let running = RunningFlows::from([("p1", idle.as_slice())]);
+        let too_small = sized("f1", "p1", 1);
+        let with_header = |header: serde_json::Value| {
+            let mut flow = flow("f1", "p1", 10);
+            flow.packet[1] = serde_json::from_value(header).unwrap();
+            flow
+        };
+        let bad_operation =
+            with_header(json!({"choice": "arp", "arp": {"operation": {"value": 3}}}));
+        // The cause of this one says nothing about the flow.
+        let bad_range = with_header(json!({"choice": "ipv4", "ipv4": {
+            "time_to_live": {"choice": "random", "random": {"min": 2, "max": 1}},
+        }}));
+
+        for (bad, cause) in [
+            (too_small, "too small"),
+            (bad_operation, "unsupported arp operation"),
+            (bad_range, "must not exceed"),
+        ] {
+            let current = flows(&[bad]);
+            let f1 = names(&["f1"]);
+            let Err(err) = plan_start(&f1, &running, &current, &HashMap::new(), u64::MAX) else {
+                panic!("{cause}: expected an error");
+            };
+            let msg = format!("{err:#}");
+            assert!(msg.contains(cause), "{msg}");
+            assert_eq!(msg.matches("flow \"f1\"").count(), 1, "{msg}");
+        }
     }
 
     #[test]
@@ -214,7 +395,7 @@ mod tests {
         ]);
         let old = counters(&["f1", "f2"]);
 
-        let plan = plan_start(&names(&["f3", "f2"]), &running, &current, &old).unwrap();
+        let plan = plan_start(&names(&["f3", "f2"]), &running, &current, &old, u64::MAX).unwrap();
 
         assert_eq!(
             summary(&plan),
@@ -242,6 +423,7 @@ mod tests {
             &running,
             &current,
             &counters(&["f1"]),
+            u64::MAX,
         )
         .unwrap();
 
@@ -257,6 +439,7 @@ mod tests {
             &RunningFlows::new(),
             &current,
             &HashMap::new(),
+            u64::MAX,
         ) else {
             panic!("expected an error");
         };
@@ -277,7 +460,7 @@ mod tests {
         let old = counters(&["f1", "f2", "f3"]);
 
         // p1 expands before p2 fails; nothing of it may survive.
-        let Err(err) = plan_start(&names(&["f2", "f3"]), &running, &current, &old) else {
+        let Err(err) = plan_start(&names(&["f2", "f3"]), &running, &current, &old, u64::MAX) else {
             panic!("expected an error");
         };
 
@@ -299,6 +482,7 @@ mod tests {
             &running,
             &flows(&[ranged]),
             &HashMap::new(),
+            u64::MAX,
         ) else {
             panic!("expected an error");
         };
@@ -318,6 +502,7 @@ mod tests {
             &running,
             &current,
             &HashMap::new(),
+            u64::MAX,
         )
         .unwrap();
 
@@ -331,7 +516,14 @@ mod tests {
         let running = RunningFlows::from([("p1", idle.as_slice())]);
         let current = flows(&[flow("a", "p1", 10), flow("z", "p1", 10)]);
 
-        let plan = plan_start(&names(&["z", "a"]), &running, &current, &HashMap::new()).unwrap();
+        let plan = plan_start(
+            &names(&["z", "a"]),
+            &running,
+            &current,
+            &HashMap::new(),
+            u64::MAX,
+        )
+        .unwrap();
 
         assert_eq!(
             summary(&plan),
@@ -350,7 +542,14 @@ mod tests {
             flow("z", "p1", 10),
         ]);
 
-        let plan = plan_start(&names(&["a"]), &running, &current, &counters(&["z", "m"])).unwrap();
+        let plan = plan_start(
+            &names(&["a"]),
+            &running,
+            &current,
+            &counters(&["z", "m"]),
+            u64::MAX,
+        )
+        .unwrap();
 
         assert_eq!(
             summary(&plan),
@@ -366,7 +565,7 @@ mod tests {
         let current = flows(&[flow("m", "p1", 10), flow("z", "p1", 10)]);
         let old = counters(&["z", "m"]);
 
-        let plan = plan_start(&names(&["z"]), &running, &current, &old).unwrap();
+        let plan = plan_start(&names(&["z"]), &running, &current, &old, u64::MAX).unwrap();
 
         assert_eq!(summary(&plan), [("p1", names(&["m", "z"]), names(&["z"]))]);
         assert_eq!(plan[0].patterns.len(), 2);

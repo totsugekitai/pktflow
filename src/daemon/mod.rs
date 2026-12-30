@@ -14,13 +14,15 @@
 
 mod api;
 mod flows;
+mod memory;
 mod otg;
 mod ports;
 
 use std::{
     collections::HashMap,
     fs::{self, File},
-    path::PathBuf,
+    io,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock, mpsc},
     time::{Duration, Instant},
 };
@@ -35,7 +37,7 @@ use crate::{
     },
     config::{Config, PortConfig, find_duplicate_pci},
     daemon::{
-        flows::{RunningFlows, check_running_flows, plan_start},
+        flows::{RunningFlows, check_running_flows, plan_start, resolve_names},
         otg::{flow::FlowConfig, model},
         ports::{CurrentPort, PortOps, apply_plan, plan_ports},
     },
@@ -74,7 +76,7 @@ enum Reply {
     Empty,
     Config(model::Config),
     Metrics(model::MetricsResponse),
-    Pcap(Vec<u8>),
+    Pcap(File),
     Version(model::Version),
 }
 
@@ -193,6 +195,9 @@ impl RateHistory {
 /// Runs the daemon until SIGINT. Ports and workers only come into being
 /// through API commands; at startup nothing but the API server runs.
 pub fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
+    let meminfo = fs::read_to_string("/proc/meminfo").context("Failed to read /proc/meminfo")?;
+    let flow_table_limit = memory::flow_table_limit(&meminfo)?;
+    info!("Frame tables of running flows are limited to {flow_table_limit} bytes.");
     let (cmd_tx, cmd_rx) = mpsc::channel::<Request>();
     let http_stop = StopFlag::new();
     let server = api::spawn(&config.daemon.listen, cmd_tx, http_stop.clone())?;
@@ -205,6 +210,7 @@ pub fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
         flow_counters: HashMap::new(),
         port_rates: RateHistory::default(),
         flow_rates: RateHistory::default(),
+        flow_table_limit,
         pcap_dir: config.daemon.pcap_dir.clone(),
     };
     while !signal::sigint_received() {
@@ -223,8 +229,9 @@ pub fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
     }
     info!("Shutting down daemon.");
     http_stop.signal();
-    // Dropping the receiver fails any request the API thread is still
-    // waiting on (it answers 503); otherwise join below could hang.
+    // Dropping the receiver fails any request still waiting on the daemon
+    // loop (its thread answers 503), so that it does not sit out the API
+    // server's shutdown grace period.
     drop(cmd_rx);
     // Every lcore worker must be reaped before the backend drops,
     // otherwise rte_eal_cleanup() spins forever.
@@ -241,6 +248,19 @@ fn running_flows(ports: &HashMap<String, PortEntry>) -> RunningFlows<'_> {
         .iter()
         .map(|(name, e)| (name.as_str(), e.tx_flow_names()))
         .collect()
+}
+
+/// Creates the file of a new capture. An existing file of that name is
+/// unlinked rather than truncated: a download may still be streaming it.
+fn create_capture_file(path: &Path) -> Result<File> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(e)
+                .with_context(|| format!("failed to replace capture file {}", path.display()));
+        }
+        _ => {}
+    }
+    File::create(path).with_context(|| format!("failed to create capture file {}", path.display()))
 }
 
 /// Parses and validates the port list of a `POST /config` request, keyed
@@ -387,6 +407,10 @@ struct Daemon {
     flow_counters: HashMap<String, Arc<PortCounters>>,
     port_rates: RateHistory,
     flow_rates: RateHistory,
+    /// Most bytes the frame tables of all running flows may take. While a
+    /// port's flows are being restarted the old and new tables coexist, so up
+    /// to twice this may be used briefly.
+    flow_table_limit: u64,
     pcap_dir: PathBuf,
 }
 
@@ -549,23 +573,11 @@ impl Daemon {
     }
 
     fn resolve_port_names(&self, names: &[String]) -> Result<Vec<String>> {
-        if names.is_empty() {
-            return Ok(self.ports.keys().cloned().collect());
-        }
-        for n in names {
-            ensure!(self.ports.contains_key(n), "no such port {n:?}");
-        }
-        Ok(names.to_vec())
+        resolve_names("port", names, &self.ports)
     }
 
     fn resolve_flow_names(&self, names: &[String]) -> Result<Vec<String>> {
-        if names.is_empty() {
-            return Ok(self.flows.keys().cloned().collect());
-        }
-        for n in names {
-            ensure!(self.flows.contains_key(n), "no such flow {n:?}");
-        }
-        Ok(names.to_vec())
+        resolve_names("flow", names, &self.flows)
     }
 
     fn start_pcap(&mut self, backend: &mut DpdkBackend, name: &str) -> Result<()> {
@@ -589,8 +601,7 @@ impl Daemon {
             entry.pcap_seq
         ));
         entry.pcap_seq += 1;
-        let file = File::create(&path)
-            .with_context(|| format!("failed to create capture file {}", path.display()))?;
+        let file = create_capture_file(&path)?;
         let session = match backend.setup_capture(pci.as_str(), file) {
             Ok(s) => s,
             Err(e) => {
@@ -642,6 +653,7 @@ impl Daemon {
             &running_flows(&self.ports),
             &self.flows,
             &self.flow_counters,
+            self.flow_table_limit,
         )?;
         for start in plan {
             let port_name = start.port;
@@ -830,9 +842,9 @@ impl Daemon {
             .last_pcap
             .as_ref()
             .with_context(|| format!("no finished capture for port {:?}", req.port_name))?;
-        let data = fs::read(path)
-            .with_context(|| format!("failed to read capture file {}", path.display()))?;
-        Ok(Reply::Pcap(data))
+        let file = File::open(path)
+            .with_context(|| format!("failed to open capture file {}", path.display()))?;
+        Ok(Reply::Pcap(file))
     }
 
     /// Stops and reaps everything so the backend can drop safely.
@@ -853,6 +865,8 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use super::*;
 
     fn port(name: &str, location: &str) -> model::Port {
@@ -860,6 +874,56 @@ mod tests {
             name: name.into(),
             location: location.into(),
         }
+    }
+
+    #[test]
+    fn a_new_capture_leaves_an_open_one_of_the_same_name_intact() {
+        let path = std::env::temp_dir().join(format!(
+            "pktflow-test-{}-recreate.pcapng",
+            std::process::id()
+        ));
+        fs::write(&path, b"first capture").unwrap();
+        // As held by a download in progress.
+        let mut open = File::open(&path).unwrap();
+
+        create_capture_file(&path).unwrap();
+        let new_content = fs::read(&path);
+        fs::remove_file(&path).unwrap();
+
+        let mut content = String::new();
+        open.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "first capture");
+        assert_eq!(new_content.unwrap(), b"");
+    }
+
+    #[test]
+    fn a_capture_file_is_created_when_none_exists() {
+        let path =
+            std::env::temp_dir().join(format!("pktflow-test-{}-create.pcapng", std::process::id()));
+
+        let created = create_capture_file(&path);
+        let content = fs::read(&path);
+        let _ = fs::remove_file(&path);
+
+        created.unwrap();
+        assert_eq!(content.unwrap(), b"");
+    }
+
+    #[test]
+    fn a_capture_file_that_cannot_be_replaced_is_reported_with_its_path() {
+        // Removing a directory as a file fails, even for root.
+        let path = std::env::temp_dir().join(format!(
+            "pktflow-test-{}-directory.pcapng",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+
+        let result = create_capture_file(&path);
+        fs::remove_dir(&path).unwrap();
+
+        let msg = format!("{:#}", result.unwrap_err());
+        assert!(msg.contains("failed to replace capture file"), "{msg}");
+        assert!(msg.contains(&path.display().to_string()), "{msg}");
     }
 
     #[test]
