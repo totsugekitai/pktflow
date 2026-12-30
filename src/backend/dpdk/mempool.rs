@@ -13,8 +13,8 @@ use crate::backend::{
 
 /// Mbufs each lcore keeps in its local cache of a port pool.
 pub(super) const MBUF_CACHE_SIZE: u32 = 256;
-/// Data room of each mbuf in a port pool, headroom included. Rx buffers and
-/// one-shot frames need more than the `MAX_FRAME_LEN` checked below.
+/// Data room of each mbuf in a port pool, headroom included. Rx buffers need
+/// more than the `MAX_FRAME_LEN` checked below.
 pub(super) const MBUF_DATA_ROOM: u16 = 2048;
 const _: () = assert!(
     ffi::DPDK_MBUF_HEADROOM as usize + MAX_FRAME_LEN <= MBUF_DATA_ROOM as usize,

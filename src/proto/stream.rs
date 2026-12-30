@@ -69,6 +69,18 @@ pub struct StreamSpec {
 }
 
 impl StreamSpec {
+    /// Length of the frame [`Self::build_frame`] returns (FCS excluded),
+    /// computed without building it. Saturates for an absurd `payload_len`.
+    pub fn frame_len(&self) -> usize {
+        let vlan_len = self.vlan.map_or(0, |_| VlanTag::LEN);
+        let l3_len = match self.l3 {
+            L3Spec::Arp { .. } => ArpHdr::LEN,
+            L3Spec::Ipv4 { .. } => Ipv4Hdr::LEN.saturating_add(self.payload_len),
+            L3Spec::Ipv6 { .. } => Ipv6Hdr::LEN.saturating_add(self.payload_len),
+        };
+        (EtherHdr::LEN + vlan_len).saturating_add(l3_len)
+    }
+
     /// Builds the on-wire frame. Intended to be called once at worker startup,
     /// not in the transmit hot path.
     pub fn build_frame(&self) -> Vec<u8> {
@@ -161,6 +173,43 @@ mod tests {
         assert_eq!(Rate::Pps(100).to_pps(1000), 100.0);
         // 8000 bits/s over 100-byte (800-bit) frames = 10 frames/s.
         assert_eq!(Rate::Bps(8_000).to_pps(100), 10.0);
+    }
+
+    #[test]
+    fn frame_len_is_the_length_of_the_built_frame() {
+        let ipv4 = L3Spec::Ipv4 {
+            src: Ipv4Addr::new(10, 0, 0, 1),
+            dst: Ipv4Addr::new(10, 0, 0, 2),
+            ttl: 64,
+            protocol: 17,
+        };
+        let ipv6 = L3Spec::Ipv6 {
+            src: "2001:db8::1".parse().unwrap(),
+            dst: "2001:db8::2".parse().unwrap(),
+            hop_limit: 64,
+            next_header: 17,
+        };
+        let arp = L3Spec::Arp {
+            op: ArpOp::REQUEST,
+            sender_ip: Ipv4Addr::new(10, 0, 0, 1),
+            target_ip: Ipv4Addr::new(10, 0, 0, 2),
+        };
+        for l3 in [ipv4, ipv6, arp] {
+            for vlan in [None, Some(VlanId::from_low_bits(100))] {
+                for payload_len in [0, 1, 100] {
+                    let spec = StreamSpec {
+                        src_mac: SRC_MAC,
+                        dst_mac: DST_MAC,
+                        vlan,
+                        l3,
+                        payload_len,
+                        count: 1,
+                        rate: None,
+                    };
+                    assert_eq!(spec.frame_len(), spec.build_frame().len(), "{spec:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -8,10 +8,13 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::proto::{
-    arp::ArpOp,
-    stream::{L3Spec, Rate, StreamSpec},
-    vlan::VlanId,
+use crate::{
+    backend::MAX_FRAME_LEN,
+    proto::{
+        arp::ArpOp,
+        stream::{L3Spec, Rate, StreamSpec},
+        vlan::VlanId,
+    },
 };
 
 #[derive(Debug)]
@@ -226,7 +229,6 @@ impl Toml {
 }
 
 const DEFAULT_PAYLOAD_LEN: usize = 64;
-const MAX_PAYLOAD_LEN: usize = 1500;
 const DEFAULT_TTL: u8 = 64;
 const DEFAULT_COUNT: u64 = 1;
 /// RFC 3692 experimentation protocol number, used when no L4 header follows.
@@ -242,10 +244,6 @@ impl Stream {
             .transpose()
             .context("invalid vlan")?;
         let payload_len = self.payload_len.unwrap_or(DEFAULT_PAYLOAD_LEN);
-        ensure!(
-            payload_len <= MAX_PAYLOAD_LEN,
-            "payload_len {payload_len} exceeds the maximum of {MAX_PAYLOAD_LEN}"
-        );
         let count = self.count.unwrap_or(DEFAULT_COUNT);
         ensure!(count >= 1, "count must be at least 1");
         let rate = match (self.rate_pps, self.rate_mbps) {
@@ -289,7 +287,7 @@ impl Stream {
             p => bail!("unknown protocol {p:?} (expected \"arp\", \"ipv4\" or \"ipv6\")"),
         };
 
-        Ok(StreamSpec {
+        let spec = StreamSpec {
             src_mac,
             dst_mac,
             vlan,
@@ -297,7 +295,20 @@ impl Stream {
             payload_len,
             count,
             rate,
-        })
+        };
+        // Only payload_len can push a frame over the limit: ARP ignores it.
+        ensure!(
+            spec.frame_len() <= MAX_FRAME_LEN,
+            "payload_len {payload_len} exceeds the maximum of {} for this stream \
+             (frames are limited to {MAX_FRAME_LEN} bytes without FCS)",
+            MAX_FRAME_LEN
+                - StreamSpec {
+                    payload_len: 0,
+                    ..spec
+                }
+                .frame_len()
+        );
+        Ok(spec)
     }
 }
 
@@ -627,6 +638,55 @@ payload_len = 1501
         ))
         .unwrap_err();
         assert!(err.to_string().contains("payload_len"));
+    }
+
+    fn stream_with(protocol: &str, vlan: bool, payload_len: i64) -> Result<StreamSpec> {
+        let (src, dst) = match protocol {
+            "ipv6" => ("2001:db8::1", "2001:db8::2"),
+            _ => ("10.0.0.1", "10.0.0.2"),
+        };
+        let vlan = if vlan { "vlan = 100" } else { "" };
+        parse_stream(&format!(
+            r#"{BASE}
+[[tx.streams]]
+protocol = "{protocol}"
+src_mac = "00:11:22:33:44:55"
+dst_mac = "66:77:88:99:aa:bb"
+src_ip = "{src}"
+dst_ip = "{dst}"
+payload_len = {payload_len}
+{vlan}
+"#
+        ))
+    }
+
+    #[test]
+    fn frames_are_limited_to_1518_bytes() {
+        for (protocol, vlan, max) in [
+            ("ipv4", false, 1484),
+            ("ipv4", true, 1480),
+            ("ipv6", false, 1464),
+            ("ipv6", true, 1460),
+        ] {
+            let spec = stream_with(protocol, vlan, max).unwrap();
+            assert_eq!(spec.build_frame().len(), 1518, "{protocol}, vlan: {vlan}");
+            for payload_len in [max + 1, 65536, i64::MAX] {
+                let msg = stream_with(protocol, vlan, payload_len)
+                    .expect_err("oversized frame")
+                    .to_string();
+                assert!(msg.contains(&format!("payload_len {payload_len}")), "{msg}");
+                assert!(msg.contains(&format!("maximum of {max}")), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn arp_ignores_payload_len() {
+        for vlan in [false, true] {
+            for payload_len in [1501, i64::MAX] {
+                stream_with("arp", vlan, payload_len).unwrap();
+            }
+        }
     }
 
     #[test]
