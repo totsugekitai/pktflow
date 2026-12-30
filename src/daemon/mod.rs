@@ -7,10 +7,9 @@
 //!
 //! Ports are configured declaratively (`POST /config`): once added, a
 //! port immediately starts its link and an Rx worker that runs for as
-//! long as the port exists (needed for capture and future Rx metrics;
-//! see `TODO.md`). Only Tx (`traffic.flow_transmit`) and capture
-//! (`port.capture`) are separately start/stoppable, matching the OTG
-//! control model.
+//! long as the port exists (needed for capture and future Rx metrics).
+//! Only Tx (`traffic.flow_transmit`) and capture (`port.capture`) are
+//! separately start/stoppable, matching the OTG control model.
 
 mod api;
 mod flows;
@@ -565,9 +564,7 @@ impl Daemon {
                     model::TransmitState::Start => self.start_flows(backend, &target),
                     model::TransmitState::Stop => self.stop_flows(backend, &target),
                     model::TransmitState::Pause | model::TransmitState::Resume => {
-                        anyhow::bail!(
-                            "transmit state \"pause\"/\"resume\" is not supported yet (see TODO.md)"
-                        )
+                        anyhow::bail!("transmit state \"pause\"/\"resume\" is not supported yet")
                     }
                 }
             }
@@ -721,7 +718,7 @@ impl Daemon {
             ensure!(
                 remaining.is_empty(),
                 "port {port_name:?}: stopping only some of its running flows ({stop_names:?} of {:?}) \
-                 is not supported; stop them all together (see TODO.md)",
+                 is not supported; stop them all together",
                 running
             );
             entry.stop_tx(backend);
@@ -805,7 +802,7 @@ impl Daemon {
                         port_tx: parsed.tx_name,
                         port_rx: parsed.rx_names.first().cloned().unwrap_or_default(),
                         transmit: if running { "started" } else { "stopped" },
-                        // Rx-side flow classification is not implemented; see TODO.md.
+                        // Rx-side flow classification is not implemented (issue #8).
                         frames_tx: snap.tx_frames,
                         frames_rx: 0,
                         bytes_tx: snap.tx_bytes,

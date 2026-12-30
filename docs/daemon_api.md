@@ -11,7 +11,9 @@ In daemon mode, `pktflow` is controlled through a subset of the [Open Traffic Ge
 | POST   | `/monitor/capture`      | Download a capture (pcapng)                        |
 | GET    | `/capabilities/version` | Get version information                            |
 
-See [TODO.md](/TODO.md) for the parts of the OTG API that are not implemented.
+See [Unsupported OTG features](#unsupported-otg-features) for the parts of the OTG API that are not implemented.
+
+The API has no authentication ([#5](https://github.com/totsugekitai/pktflow/issues/5)). Make it reachable only from networks you trust.
 
 # Start the daemon
 
@@ -278,3 +280,24 @@ Requests whose request line or headers are not valid HTTP (400) or are too large
 - A connection is closed if no complete request header arrives within 30 seconds, which includes idle keep-alive connections
 - The whole request body must arrive within 30 seconds
 - A connection is closed if the client stops reading the response for 30 to 60 seconds, for example when a download is paused. A slow download is not interrupted, unless it is so slow (a few KiB/s or less) that it looks stopped
+
+# Unsupported OTG features
+
+Not implemented yet:
+
+| Feature | Issue |
+|---------|-------|
+| Rx side of flow metrics (`frames_rx`, `bytes_rx`, `frames_rx_rate`, `loss`) | [#8](https://github.com/totsugekitai/pktflow/issues/8) |
+| `traffic.flow_transmit` states `pause` and `resume` | [#9](https://github.com/totsugekitai/pktflow/issues/9) |
+| Stopping only some of the flows running on a port | [#10](https://github.com/totsugekitai/pktflow/issues/10) |
+| `PATCH /config`, `PATCH /config/append`, `PATCH /config/delete` | [#11](https://github.com/totsugekitai/pktflow/issues/11) |
+| Flow `size` other than `fixed` or above 1522, `duration` `fixed_seconds` and `burst`, `rate` `percentage`, pattern `metric_tags` | [#12](https://github.com/totsugekitai/pktflow/issues/12) |
+| Capture `filters`, `format` `pcap`, downloading a `slice` of the packets | [#13](https://github.com/totsugekitai/pktflow/issues/13) |
+
+Not planned, because pktflow does not emulate protocols:
+
+- `POST /control/action`
+- `POST /monitor/states`
+- `POST /control/state` with the choice `protocol`
+
+Known problems are listed in the [issues labeled `bug`](https://github.com/totsugekitai/pktflow/issues?q=is%3Aissue+is%3Aopen+label%3Abug).
