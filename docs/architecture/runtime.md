@@ -9,7 +9,7 @@ The `lcores` setting lists the cores DPDK may use. One of them becomes the EAL m
 | Main lcore | Startup, then waiting for the workers | The daemon loop |
 | Log worker | 1 | 1 |
 | Rx worker | 1 | 1 per configured port |
-| Tx worker | 1 | 1 per transmitting or paused port |
+| Tx worker | 1 | 1 per port with a transmitting or paused flow |
 | Capture worker | 1 if `[capture]` is set | 1 per running capture |
 
 One-shot mode therefore needs 4 lcores, or 5 with a capture. In daemon mode, the lcore of a finished worker is reclaimed before the next command runs. If no lcore is free, starting a worker fails with `No available lcore`.
@@ -18,7 +18,7 @@ The API server runs on its own OS thread, not on a worker lcore.
 
 ## Data flow
 
-**Tx**: the frames of a stream or flow are built before the worker starts. The Tx worker takes as many as the pacer allows, up to 16, and passes them to `Port::send_frames`, which copies them into mbufs and polls until the NIC has accepted all of them. Streams or flows of one port are sent one after another.
+**Tx**: the frames of a stream or flow are built before the worker starts. The Tx worker takes as many as the pacer allows, up to 16, and passes them to `Port::send_frames`, which copies them into mbufs and polls until the NIC has accepted all of them. Streams or flows of one port are sent one after another: the worker is always on the first one that is neither finished, stopped, nor paused.
 
 **Rx**: the Rx worker polls `Port::recv_frames` without pause and counts what arrives. Payloads are not kept.
 
@@ -41,8 +41,10 @@ The daemon loop executes commands one at a time, which keeps every control call 
 
 - A port is an `Arc<RwLock<Port>>`. Sending and receiving both take the write lock for one burst, so the Tx and Rx workers of the same port take turns.
 - Workers are stopped through a `StopFlag`, which they check between bursts. SIGINT sets a process-wide flag that Tx and Rx workers and the daemon loop also check.
-- One flow of a running Tx worker is stopped through a `PatternStop`, checked at the same point. The worker goes on with its next flow and is not restarted, so the position of the others is kept. The worker holds the lock of a flow's frames while it is on that flow. The daemon loop takes that lock to wait until the worker has left the flow, then frees the frames, which no longer count toward the memory limit.
-- A Tx worker is paused through a `PauseFlag`, checked at the same point. It stays on its lcore and spins, which keeps its position in the flow, and its pacer accrues no credit meanwhile. The daemon loop does not reap a paused worker, even if it has just finished: its flows would then count as stopped, and a resume would send them again.
+- The flows of a running Tx worker are controlled through a `PatternQueue`. The daemon loop stops, pauses, resumes, and adds flows while it holds the lock of the queue, so that the worker sees all changes of one request at once. It then sets a flag, which the worker checks between bursts. Only when the flag is set, or when it is done with a flow, does the worker take the lock and choose the flow to send again. It is not restarted, and it keeps the position of every flow. While it is not on a flow, the pacer of that flow accrues no credit.
+- The worker holds the lock of a flow's frames while it is on that flow. To stop a flow, the daemon loop takes that lock to wait until the worker has left the flow, then frees the frames, which no longer count toward the memory limit.
+- While all unfinished flows are paused, the worker stays on its lcore and spins. It does not end while any flow is paused, even one that has just finished: that flow would then count as stopped, and a resume would send it again. A failure to send is the exception: it ends the worker with all its flows.
+- A Tx worker closes its queue in the same step in which it decides that all flows are done. Flows can no longer be added then, so the daemon loop starts a new worker for them.
 - The capture worker has no flag. It finishes once the capture is detached from the port and the queue is empty.
 
 ## Startup

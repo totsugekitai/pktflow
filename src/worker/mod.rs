@@ -30,9 +30,9 @@ impl StopFlag {
     }
 }
 
-/// Holds back the Tx worker that shares it through a clone for as long as it
-/// is set. Unlike a [`StopFlag`] it can be cleared again.
-#[derive(Clone, Default)]
+/// Holds back one pattern of the Tx worker that shares it through a clone for
+/// as long as it is set. Unlike a [`StopFlag`] it can be cleared again.
+#[derive(Debug, Clone, Default)]
 pub struct PauseFlag(Arc<AtomicBool>);
 
 impl PauseFlag {
