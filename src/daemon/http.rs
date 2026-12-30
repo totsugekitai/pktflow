@@ -1415,7 +1415,7 @@ mod tests {
     /// Returns how much of the body came.
     fn read_slowly_at_first(mut client: &TcpStream, reading: SlowReading) -> u64 {
         assert_eq!(status(client), "HTTP/1.1 200 OK");
-        let mut chunk = vec![0; 128 * 1024];
+        let mut chunk = vec![0; reading.slow_chunk.max(128 * 1024)];
         let mut received = 0;
         let started_at = Instant::now();
         while received < reading.len {
@@ -1463,17 +1463,31 @@ mod tests {
             write_stall_timeout: stall,
             ..Limits::PRODUCTION
         };
-        // Slow enough that the socket is not writable again within `stall`, and
-        // long enough to outlast it: much less than the server's send buffer is
-        // read meanwhile. The small receive buffer makes each read shorten the
-        // send queue. The body is well beyond what the kernel buffers plus what
-        // is read meanwhile.
+        // Long enough to outlast `stall`, and slow enough that less than a
+        // third of the server's send buffer, which is at least `UNREAD_LEN`,
+        // is read within any `stall`: the socket does not become writable
+        // again, and the write stays pending. The small receive buffer makes
+        // each read shorten the send queue. The body is well beyond what the
+        // kernel buffers plus what is read slowly.
         let reading = SlowReading {
             len: 24 << 20,
             pause: stall / 5,
             slow_for: stall * 3 / 2,
             slow_chunk: 4 * 1024,
         };
+        let reads_per_stall = (stall.as_nanos() / reading.pause.as_nanos()) as usize + 1;
+        let read_per_stall = reads_per_stall * reading.slow_chunk;
+        assert!(
+            read_per_stall < UNREAD_LEN / 3,
+            "up to {read_per_stall} bytes are read within {stall:?}, which must be less than \
+             {} for the server's write to stay pending",
+            UNREAD_LEN / 3
+        );
+        assert!(
+            reading.slow_for > stall,
+            "slow reading for {:?} must outlast the stall timeout of {stall:?}",
+            reading.slow_for
+        );
         let reply = file_reply(huge_file("slow"), reading.len);
         assert_not_cut_off_while_reading(limits, connect_with_small_buffer, reply, reading);
     }
