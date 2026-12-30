@@ -6,7 +6,7 @@ use std::{
     convert::Infallible,
     fs::File,
     future::Future,
-    io::{self, IoSlice},
+    io::{self, IoSlice, Read},
     net::{IpAddr, TcpListener},
     os::fd::AsRawFd,
     pin::Pin,
@@ -53,6 +53,10 @@ const READ_CAP: usize = 4 * 1024;
 /// `tcpi_state` of a connection that is gone, one the peer has reset for
 /// instance (`TCP_CLOSE` in `linux/tcp_states.h`).
 const TCP_STATE_CLOSE: u8 = 7;
+/// The most input discarded when a connection is left to the kernel, so that a
+/// client that keeps sending cannot hold up stopping. Far more than a receive
+/// buffer usually holds.
+const MAX_DISCARDED_INPUT: usize = 8 * 1024 * 1024;
 /// Why a client is given up on.
 const UNREAD_RESPONSE: &str = "the client does not read the response";
 /// How much of a file is read at once.
@@ -581,7 +585,12 @@ fn next_pause(pause: Duration) -> Duration {
 
 /// Shuts down the sending side and waits until what was sent has been
 /// delivered, so that the connection counts for as long as the kernel holds
-/// data for it. If the server is stopping, the kernel is left to deliver it.
+/// data for it.
+///
+/// If the server is stopping, the kernel is left to deliver it. The exception
+/// is a client whose input arrives after that: the kernel answers it with a
+/// reset, and the rest of the response is lost. Only waiting for the client
+/// would avoid this, and stopping does not wait for clients.
 async fn deliver(mut stream: GuardedStream, shutdown: &mut watch::Receiver<bool>) {
     if stream.gave_up {
         return;
@@ -618,9 +627,34 @@ async fn deliver(mut stream: GuardedStream, shutdown: &mut watch::Receiver<bool>
         }
         tokio::select! {
             () = sleep(pause) => {}
-            () = stopping(shutdown) => return,
+            () = stopping(shutdown) => return leave_to_kernel(stream.stream),
         }
         pause = next_pause(pause);
+    }
+}
+
+/// Closes `stream`, with the kernel left to deliver what has not been sent yet.
+///
+/// Closing a socket with unread input would reset the connection and discard
+/// the unsent data, so the input received so far is discarded first.
+fn leave_to_kernel(stream: TcpStream) {
+    // Tokio's own reads may report that there is no input until its driver has
+    // run again. The socket stays non-blocking.
+    let discarded = stream
+        .into_std()
+        .and_then(|stream| discard_input(stream, MAX_DISCARDED_INPUT));
+    if let Err(e) = discarded {
+        // A client that has reset the connection causes this.
+        debug!("Failed to discard the unread input of an API connection: {e}");
+    }
+}
+
+/// Reads from a non-blocking `input` until there is nothing left for now, or
+/// `limit` bytes have been read.
+fn discard_input(input: impl Read, limit: usize) -> io::Result<()> {
+    match io::copy(&mut input.take(limit as u64), &mut io::sink()) {
+        Err(e) if e.kind() != io::ErrorKind::WouldBlock => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -2321,6 +2355,61 @@ mod tests {
         server.ended.recv_timeout(TIMEOUT).unwrap();
 
         assert!(stopped_at.elapsed() < shutdown_grace / 2);
+        let response = read_to_close(&client);
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
+    }
+
+    #[test]
+    fn discarding_input_ends_at_the_limit_or_when_there_is_none_for_now() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = connect(listener.local_addr().unwrap());
+        let (mut stream, _) = listener.accept().unwrap();
+        peer.write_all(b"0123456789").unwrap();
+        // Until all of it has arrived.
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        while stream.peek(&mut [0; 10]).unwrap() < 10 {}
+        stream.set_nonblocking(true).unwrap();
+
+        discard_input(&stream, 4).unwrap();
+        let mut next = [0];
+        stream.read_exact(&mut next).unwrap();
+        assert_eq!(&next, b"4");
+
+        discard_input(&stream, 100).unwrap();
+        let left = stream.read(&mut next).map_err(|e| e.kind());
+        assert_eq!(left, Err(io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn discarding_input_reports_a_reset() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = connect(listener.local_addr().unwrap());
+        let (stream, _) = listener.accept().unwrap();
+        reset(peer);
+
+        let discarded = discard_input(&stream, 100).map_err(|e| e.kind());
+
+        assert_eq!(discarded, Err(io::ErrorKind::ConnectionReset));
+    }
+
+    /// Closing a socket with unread input resets the connection, which
+    /// discards what the kernel has not sent yet.
+    #[test]
+    fn stopping_leaves_an_unread_response_to_the_kernel_despite_unread_input() {
+        // More than one read takes, but little enough for all of it to have
+        // arrived when the server stops.
+        let pipelined = |mut client: &TcpStream| client.write_all(&[b'x'; 32 * 1024]).unwrap();
+        let (server, calls) = start(Limits {
+            max_connections: 1,
+            ..Limits::PRODUCTION
+        });
+        let client = leave_response_unread_after(&server, &calls, CLOSING_GET, pipelined);
+        // So that the response is being waited for when stop is signaled.
+        let _next = assert_next_waits(&server, &calls);
+
+        server.stop.signal();
+        server.ended.recv_timeout(TIMEOUT).unwrap();
+
         let response = read_to_close(&client);
         assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
     }
