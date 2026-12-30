@@ -646,7 +646,7 @@ impl TryFrom<ControlState> for ControlAction {
                 }
             }
             "protocol" => {
-                bail!("control state choice \"protocol\" is not supported (no protocol emulation)")
+                bail!("control state choice \"protocol\" is not supported yet")
             }
             other => bail!("unsupported control state choice {other:?}"),
         })

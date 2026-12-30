@@ -298,11 +298,10 @@ Not implemented yet:
 | `PATCH /config`, `PATCH /config/append`, `PATCH /config/delete` | [#11](https://github.com/totsugekitai/pktflow/issues/11) |
 | Flow `size` other than `fixed` or above 1522, `duration` `fixed_seconds` and `burst`, `rate` `percentage`, pattern `metric_tags` | [#12](https://github.com/totsugekitai/pktflow/issues/12) |
 | Capture `filters`, `format` `pcap`, downloading a `slice` of the packets | [#13](https://github.com/totsugekitai/pktflow/issues/13) |
+| `POST /control/state` with the choice `protocol`, `devices` in the configuration | [#51](https://github.com/totsugekitai/pktflow/issues/51) |
+| `POST /monitor/states` | [#52](https://github.com/totsugekitai/pktflow/issues/52) |
+| `POST /control/action` | [#53](https://github.com/totsugekitai/pktflow/issues/53) |
 
-Not planned, because pktflow does not emulate protocols:
-
-- `POST /control/action`
-- `POST /monitor/states`
-- `POST /control/state` with the choice `protocol`
+Emulated protocols will be added over time. The first ones planned are ARP, IPv6 neighbor discovery, and ping (ICMP and ICMPv6 echo), in the last three issues above.
 
 Known problems are listed in the [issues labeled `bug`](https://github.com/totsugekitai/pktflow/issues?q=is%3Aissue+is%3Aopen+label%3Abug).
