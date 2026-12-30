@@ -2,14 +2,15 @@
 //! shutdown. What a request means is the [`Handler`]'s business.
 
 use std::{
+    collections::{HashMap, hash_map::Entry},
     convert::Infallible,
     fs::File,
     future::Future,
     io::{self, IoSlice},
-    net::TcpListener,
+    net::{IpAddr, TcpListener},
     os::fd::AsRawFd,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, ready},
     thread,
     time::{Duration, Instant},
@@ -66,6 +67,9 @@ pub(super) struct Limits {
     /// Connections served at once; further ones are not accepted until one of
     /// these is done with.
     pub(super) max_connections: u32,
+    /// Connections served at once for one client (see [`client_of`]); further
+    /// ones are closed without a response.
+    pub(super) max_connections_per_client: u32,
     /// Time to receive a whole request head, counted from the start of the
     /// connection or the previous response, so it also ends idle connections.
     pub(super) header_timeout: Duration,
@@ -87,6 +91,7 @@ pub(super) struct Limits {
 impl Limits {
     pub(super) const PRODUCTION: Self = Self {
         max_connections: 64,
+        max_connections_per_client: 16,
         header_timeout: Duration::from_secs(30),
         body_timeout: Duration::from_secs(30),
         write_stall_timeout: Duration::from_secs(30),
@@ -186,9 +191,75 @@ fn run(
     runtime.shutdown_background();
 }
 
-/// A connection's share of [`Limits::max_connections`], held until the
-/// connection and whatever is handling its requests are all done with.
-type Slot = Arc<OwnedSemaphorePermit>;
+/// The client a connection from `peer` counts against.
+fn client_of(peer: IpAddr) -> IpAddr {
+    peer.to_canonical()
+}
+
+/// How many connections each client holds a place for.
+struct Clients {
+    limit: u32,
+    held: Mutex<HashMap<IpAddr, u32>>,
+}
+
+/// One connection's place among those of its client, given back when dropped.
+struct ClientPlace {
+    clients: Arc<Clients>,
+    client: IpAddr,
+}
+
+impl Clients {
+    fn new(limit: u32) -> Self {
+        Self {
+            limit,
+            held: Mutex::default(),
+        }
+    }
+
+    /// A place for a connection from `peer`, unless its client holds as many
+    /// as it may.
+    fn admit(self: &Arc<Self>, peer: IpAddr) -> Option<ClientPlace> {
+        let client = client_of(peer);
+        let mut held = self.held();
+        let count = held.entry(client).or_default();
+        (*count < self.limit).then(|| {
+            *count += 1;
+            ClientPlace {
+                clients: Arc::clone(self),
+                client,
+            }
+        })
+    }
+
+    fn held(&self) -> MutexGuard<'_, HashMap<IpAddr, u32>> {
+        // Nothing panics while holding the lock, so the counts stay right.
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for ClientPlace {
+    fn drop(&mut self) {
+        // An idle client is removed, so that the table does not grow for good.
+        if let Entry::Occupied(mut count) = self.clients.held().entry(self.client) {
+            *count.get_mut() -= 1;
+            if *count.get() == 0 {
+                count.remove();
+            }
+        }
+    }
+}
+
+/// A connection's share of [`Limits::max_connections`] and of its client's
+/// [`Limits::max_connections_per_client`], held until the connection and
+/// whatever is handling its requests are all done with.
+type Slot = Arc<Share>;
+
+struct Share {
+    // Declared first to be dropped first: once the permit is free, the next
+    // connection is accepted, and it must find this place given back.
+    _place: ClientPlace,
+    _permit: OwnedSemaphorePermit,
+}
 
 /// Accepts connections until `stop` is signaled. Idle connections are then
 /// closed, and requests in progress get [`Limits::shutdown_grace`] to finish.
@@ -202,6 +273,7 @@ async fn serve(
     // nothing is in progress.
     let permits = Arc::new(Semaphore::new(limits.max_connections as usize));
     let (shutdown, _) = watch::channel(false);
+    let clients = Arc::new(Clients::new(limits.max_connections_per_client));
 
     let accept = async {
         // So that a run of failures is reported once.
@@ -210,9 +282,17 @@ async fn serve(
             let Ok(permit) = permits.clone().acquire_owned().await else {
                 return;
             };
-            let stream = loop {
+            let (stream, place) = loop {
                 match listener.accept().await {
-                    Ok((stream, _)) => break stream,
+                    Ok((stream, peer)) => {
+                        failing = false;
+                        if let Some(place) = clients.admit(peer.ip()) {
+                            break (stream, place);
+                        }
+                        // Dropping the stream closes it. The permit is kept for
+                        // the next connection.
+                        debug!("API connection refused, too many of its client: {peer}");
+                    }
                     Err(e) => {
                         if !failing {
                             warn!("Failed to accept an API connection, will keep trying: {e}");
@@ -222,12 +302,15 @@ async fn serve(
                     }
                 }
             };
-            failing = false;
+            let slot = Arc::new(Share {
+                _place: place,
+                _permit: permit,
+            });
             tokio::spawn(connection(
                 stream,
                 handler.clone(),
                 limits,
-                Arc::new(permit),
+                slot,
                 shutdown.subscribe(),
             ));
         }
@@ -791,6 +874,20 @@ mod tests {
         stream
     }
 
+    /// A connection from `source`, a loopback address, to stand for another
+    /// client.
+    fn connect_from(source: &str, addr: SocketAddr) -> TcpStream {
+        let stream = new_runtime().unwrap().block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(SocketAddr::new(ip(source), 0)).unwrap();
+            socket.connect(addr).await.unwrap().into_std().unwrap()
+        });
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        stream
+    }
+
     fn send(addr: SocketAddr, data: &[u8]) -> TcpStream {
         let mut stream = connect(addr);
         stream.write_all(data).unwrap();
@@ -836,6 +933,48 @@ mod tests {
             content_type: "application/octet-stream",
             body: Body::File { file, len },
         }
+    }
+
+    fn ip(addr: &str) -> IpAddr {
+        addr.parse().unwrap()
+    }
+
+    #[test]
+    fn a_client_is_its_address_with_ipv4_mapped_ones_as_ipv4() {
+        assert_eq!(
+            client_of(ip("::ffff:192.0.2.1")),
+            client_of(ip("192.0.2.1"))
+        );
+        // Hosts of one LAN share a /64.
+        assert_ne!(client_of(ip("2001:db8::1")), client_of(ip("2001:db8::2")));
+    }
+
+    #[test]
+    fn a_client_is_refused_places_above_its_limit_but_others_are_not() {
+        let clients = Arc::new(Clients::new(2));
+        let _first = clients.admit(ip("192.0.2.1")).unwrap();
+        // The same client.
+        let _second = clients.admit(ip("::ffff:192.0.2.1")).unwrap();
+
+        assert!(clients.admit(ip("192.0.2.1")).is_none());
+        assert!(clients.admit(ip("192.0.2.2")).is_some());
+    }
+
+    #[test]
+    fn a_place_given_back_can_be_taken_again_and_an_idle_client_is_forgotten() {
+        let clients = Arc::new(Clients::new(2));
+        let held = || clients.held.lock().unwrap().clone();
+        let first = clients.admit(ip("192.0.2.1")).unwrap();
+        let second = clients.admit(ip("192.0.2.1")).unwrap();
+
+        drop(first);
+        let third = clients.admit(ip("192.0.2.1")).expect("not given back");
+        assert!(clients.admit(ip("192.0.2.1")).is_none());
+
+        drop(second);
+        assert_eq!(held(), HashMap::from([(ip("192.0.2.1"), 1)]));
+        drop(third);
+        assert_eq!(held(), HashMap::new());
     }
 
     #[test]
@@ -1093,6 +1232,43 @@ mod tests {
     const QUIET: Duration = Duration::from_millis(200);
 
     #[test]
+    fn a_connection_above_the_limit_of_its_client_is_closed_without_a_response() {
+        let server = start_echo(Limits::PRODUCTION);
+        // A literal, so that changing the limit does not pass unnoticed.
+        let mut held: Vec<TcpStream> = (0..16).map(|_| connect(server.addr)).collect();
+        // Accepted in the order of connecting, so an answer on the last one
+        // shows that all of them count by now.
+        held[15].write_all(GET.as_bytes()).unwrap();
+        assert_eq!(status(&held[15]), "HTTP/1.1 200 OK");
+
+        assert_eq!(read_to_close(&connect(server.addr)), "");
+
+        let mut other = connect_from("127.0.0.2", server.addr);
+        other.write_all(GET.as_bytes()).unwrap();
+        assert_eq!(status(&other), "HTTP/1.1 200 OK");
+        for client in &mut held[..15] {
+            client.write_all(GET.as_bytes()).unwrap();
+            assert_eq!(status(client), "HTTP/1.1 200 OK");
+        }
+    }
+
+    #[test]
+    fn a_connection_refused_for_its_client_takes_no_slot() {
+        let server = start_echo(Limits {
+            max_connections: 2,
+            max_connections_per_client: 1,
+            ..Limits::PRODUCTION
+        });
+        let _held = connect(server.addr);
+        assert_eq!(read_to_close(&connect(server.addr)), "");
+
+        let mut other = connect_from("127.0.0.2", server.addr);
+        other.write_all(GET.as_bytes()).unwrap();
+
+        assert_eq!(status(&other), "HTTP/1.1 200 OK");
+    }
+
+    #[test]
     fn a_connection_above_the_limit_waits_for_a_free_slot() {
         let (server, calls) = start(Limits {
             max_connections: 2,
@@ -1261,13 +1437,21 @@ mod tests {
         assert_eq!(status(&next), "HTTP/1.1 200 OK");
     }
 
+    fn slot_of(clients: &Arc<Clients>, permit: OwnedSemaphorePermit) -> Slot {
+        Arc::new(Share {
+            _place: clients.admit(ip("192.0.2.1")).unwrap(),
+            _permit: permit,
+        })
+    }
+
     /// hyper drops a request being handled if, say, its connection fails to
     /// take the `100 Continue`. The command may still wait for the daemon.
     #[test]
     fn a_request_dropped_by_its_connection_keeps_the_slot_until_handled() {
         let (calls_tx, calls) = mpsc::channel();
         let permits = Arc::new(Semaphore::new(1));
-        let slot = Arc::new(Arc::clone(&permits).try_acquire_owned().unwrap());
+        let clients = Arc::new(Clients::new(1));
+        let slot = slot_of(&clients, Arc::clone(&permits).try_acquire_owned().unwrap());
         let uri = Uri::from_static("/a");
         let runtime = new_runtime().unwrap();
         runtime.block_on(async {
@@ -1276,11 +1460,17 @@ mod tests {
             assert!(tokio::time::timeout(QUIET, request).await.is_err());
 
             assert_eq!(permits.available_permits(), 0, "freed while handling");
+            let client = ip("192.0.2.1");
+            assert!(
+                clients.admit(client).is_none(),
+                "place freed while handling"
+            );
 
             let call = calls.try_recv().unwrap();
             assert!(call.reply.send(text("")).is_ok());
             let freed = tokio::time::timeout(TIMEOUT, permits.acquire()).await;
             assert!(freed.is_ok(), "not freed after handling");
+            assert!(clients.admit(client).is_some(), "place not freed");
         });
     }
 
@@ -1460,7 +1650,8 @@ mod tests {
     fn the_body_timeout_fires_without_any_cooperative_budget_left() {
         let (calls_tx, _calls) = mpsc::channel();
         let permits = Arc::new(Semaphore::new(1));
-        let slot = Arc::new(permits.try_acquire_owned().unwrap());
+        let clients = Arc::new(Clients::new(1));
+        let slot = slot_of(&clients, permits.try_acquire_owned().unwrap());
         let limits = Limits {
             body_timeout: SHORT,
             ..Limits::PRODUCTION
@@ -1879,6 +2070,74 @@ mod tests {
 
         assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
         assert_served(&calls, &next);
+    }
+
+    /// Whether a new connection gets its request answered, rather than being
+    /// closed.
+    fn is_answered(addr: SocketAddr) -> bool {
+        let mut client = connect(addr);
+        // Fails if the connection has been closed already.
+        let _ = client.write_all(GET.as_bytes());
+        let mut start = [0; 15];
+        client.read_exact(&mut start).is_ok() && &start == b"HTTP/1.1 200 OK"
+    }
+
+    /// Waits for a client at its limit to be served again.
+    fn assert_answered_again(addr: SocketAddr) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !is_answered(addr) {
+            assert!(Instant::now() < deadline, "the place was not given back");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_connection_counts_for_its_client_until_the_response_is_delivered() {
+        let (server, calls) = start(Limits {
+            max_connections_per_client: 1,
+            ..Limits::PRODUCTION
+        });
+        let client = leave_response_unread(&server, &calls, CLOSING_GET);
+        thread::spawn(move || {
+            for call in calls {
+                let _ = call.reply.send(text(""));
+            }
+        });
+        // Time for the server to finish writing and to wait for the delivery.
+        thread::sleep(QUIET);
+        assert_eq!(read_to_close(&connect(server.addr)), "");
+
+        let response = read_to_close(&client);
+
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
+        // The server notices the delivery a little later than the client.
+        assert_answered_again(server.addr);
+    }
+
+    /// With `half_close(true)`, hyper reads nothing while a request is handled,
+    /// so the server does not see the reset before the call is answered. This
+    /// fails if it comes to see it and gives the place back with the connection.
+    #[test]
+    fn a_reset_connection_counts_for_its_client_until_its_handler_ends() {
+        let (server, calls) = start(Limits {
+            max_connections_per_client: 1,
+            ..Limits::PRODUCTION
+        });
+        let client = send(server.addr, GET.as_bytes());
+        let call = calls.recv_timeout(TIMEOUT).unwrap();
+        reset(client);
+        // Time for the reset to arrive.
+        thread::sleep(QUIET);
+        assert_eq!(read_to_close(&connect(server.addr)), "");
+
+        assert!(call.reply.send(text("")).is_ok());
+        thread::spawn(move || {
+            for call in calls {
+                let _ = call.reply.send(text(""));
+            }
+        });
+
+        assert_answered_again(server.addr);
     }
 
     /// The connection was given up on: a reset, with the response incomplete.
