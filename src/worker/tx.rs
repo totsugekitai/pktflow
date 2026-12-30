@@ -461,3 +461,37 @@ mod tests {
         assert_eq!(pacer.grant(16), 16);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // One step from any state a fixed count can be in, so by induction these
+    // hold for a whole run. `Pacer::grant` never returns more than `want`.
+
+    #[kani::proof]
+    fn a_fixed_count_is_never_overrun() {
+        let count: u64 = kani::any();
+        let handed_over: u64 = kani::any_where(|h| *h <= count);
+        let mut progress = Progress {
+            handed_over,
+            remaining: Some(count - handed_over),
+        };
+        let want = progress.want();
+        assert!(want <= BURST_LEN as u64);
+        // A pattern that is not complete always asks for more frames.
+        assert_eq!(want == 0, handed_over == count);
+
+        progress.advance(kani::any_where(|n| *n <= want));
+        assert!(progress.handed_over <= count);
+        assert_eq!(progress.remaining, Some(count - progress.handed_over));
+    }
+
+    #[kani::proof]
+    fn a_new_fixed_count_starts_with_everything_remaining() {
+        let count: u64 = kani::any();
+        let progress = Progress::new(TxCount::Fixed(count));
+        assert_eq!(progress.handed_over, 0);
+        assert_eq!(progress.remaining, Some(count));
+    }
+}
