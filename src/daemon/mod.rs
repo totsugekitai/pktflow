@@ -40,8 +40,8 @@ use crate::{
     config::{Config, PortConfig, find_duplicate_pci},
     daemon::{
         flows::{
-            PortOperation, PortStart, RunningFlows, check_running_flows, flow_transmit,
-            plan_resume, plan_start, resolve_names, whole_ports,
+            PortOperation, PortStart, RunningFlows, WorkerFlows, check_running_flows,
+            flow_transmit, plan_resume, plan_start, plan_stop, resolve_names, whole_ports,
         },
         otg::{flow::FlowConfig, model},
         ports::{CurrentPort, PortOps, apply_plan, plan_ports},
@@ -112,9 +112,8 @@ impl<W: Worker> Worker for Tracked<W> {
 
 struct TxTask {
     task: Task,
-    /// Names of the flows in the worker's combined stream, in sending
-    /// order.
-    flow_names: Vec<String>,
+    /// The flows in the worker's combined stream.
+    flows: WorkerFlows,
     pause: PauseFlag,
 }
 
@@ -144,7 +143,7 @@ struct PortEntry {
 impl PortEntry {
     /// Flows in the running Tx worker; empty if none is running.
     fn tx_flow_names(&self) -> &[String] {
-        self.tx.as_ref().map_or(&[], |tx| &tx.flow_names)
+        self.tx.as_ref().map_or(&[], |tx| tx.flows.names())
     }
 
     fn tx_paused(&self) -> bool {
@@ -697,6 +696,7 @@ impl Daemon {
             let stop = StopFlag::new();
             let pause = PauseFlag::new();
             let done = StopFlag::new();
+            let flows = WorkerFlows::new(start.flow_names, &start.patterns);
             let worker = Tracked {
                 inner: TxWorker::new(
                     entry.port.clone(),
@@ -712,41 +712,49 @@ impl Daemon {
             self.flow_counters.extend(start.new_counters);
             info!(
                 "Tx started on port {port_name:?} ({} flows).",
-                start.flow_names.len()
+                flows.names().len()
             );
             entry.tx = Some(TxTask {
                 task: Task { handle, stop, done },
-                flow_names: start.flow_names,
+                flows,
                 pause,
             });
         }
         Ok(())
     }
 
-    /// The ports whose running flows `operation` on `target` applies to.
-    fn ports_of(&self, target: &[String], operation: PortOperation) -> Result<Vec<String>> {
-        let running = running_flows(&self.ports);
-        let ports = whole_ports(target, &running, operation)?;
-        Ok(ports.into_iter().map(str::to_string).collect())
-    }
-
     fn stop_flows(&mut self, backend: &mut DpdkBackend, target: &[String]) -> Result<Reply> {
-        for port_name in self.ports_of(target, PortOperation::Stop)? {
+        for stop in plan_stop(target, &running_flows(&self.ports)) {
+            let port_name = stop.port;
             let entry = self
                 .ports
                 .get_mut(&port_name)
                 .with_context(|| format!("no port {port_name:?}"))?;
-            entry.stop_tx(backend);
-            info!("Tx stopped on port {port_name:?}.");
+            if stop.whole_worker {
+                entry.stop_tx(backend);
+                info!("Tx stopped on port {port_name:?}.");
+            } else {
+                let tx = entry
+                    .tx
+                    .as_mut()
+                    .with_context(|| format!("no Tx worker on port {port_name:?}"))?;
+                // The worker goes on with its other flows.
+                tx.flows.stop(&stop.flows);
+                info!(
+                    "Tx stopped on port {port_name:?} for flows {:?}.",
+                    stop.flows
+                );
+            }
         }
         Ok(Reply::Empty)
     }
 
     fn pause_flows(&mut self, target: &[String]) -> Result<Reply> {
-        for port_name in self.ports_of(target, PortOperation::Pause)? {
+        let running = running_flows(&self.ports);
+        for port_name in whole_ports(target, &running, PortOperation::Pause)? {
             let tx = self
                 .ports
-                .get(&port_name)
+                .get(port_name)
                 .and_then(|e| e.tx.as_ref())
                 .with_context(|| format!("no Tx worker on port {port_name:?}"))?;
             if tx.pause.pause() {

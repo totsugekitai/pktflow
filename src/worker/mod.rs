@@ -9,11 +9,11 @@ pub mod rx;
 pub mod stats;
 pub mod tx;
 
-/// Requests a graceful stop of every worker that shares it through a clone,
-/// in contrast to the process-wide SIGINT flag, which Tx and Rx workers also
-/// check. Workers poll it between bursts, so a stop is observed within one
-/// iteration of their loop.
-#[derive(Clone, Default)]
+/// Requests a graceful stop of whatever shares it through a clone (workers, or
+/// one pattern of a Tx worker), in contrast to the process-wide SIGINT flag,
+/// which Tx and Rx workers also check. Workers poll it between bursts, so a
+/// stop is observed within one iteration of their loop.
+#[derive(Debug, Clone, Default)]
 pub struct StopFlag(Arc<AtomicBool>);
 
 impl StopFlag {

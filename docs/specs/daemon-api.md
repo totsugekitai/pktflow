@@ -104,7 +104,7 @@ curl -X POST localhost:7878/config -d '{
 - If the request fails, the previous configuration stays in effect. Ports that had already been removed are brought up again, so reception on them is briefly interrupted and a link set `down` is up again. If a port cannot be brought back, the error names it and `GET /config` no longer lists it (flows and captures may still refer to it)
 - Adding a port brings it up and starts receiving immediately. There is no separate operation to start or stop Rx
 - Stop traffic and captures before changing the configuration. Removing a port that is still transmitting, paused, or capturing is an error
-- Changing or removing a flow that is transmitting or paused is also an error. To keep it, send it as returned by `GET /config`; writing out some omitted defaults (such as `size`) counts as a change. A flow counts as transmitting until all flows on its port have finished or been stopped together
+- Changing or removing a flow that is transmitting or paused is also an error. To keep it, send it as returned by `GET /config`; writing out some omitted defaults (such as `size`) counts as a change. A flow that has not been stopped counts as transmitting until all flows running on its port have finished
 - To change the `location` of an existing port, remove the port from the configuration first, then add it again
 
 Check the current configuration:
@@ -138,7 +138,7 @@ curl -X POST localhost:7878/control/state -d '{
 - Use `"flow_names": ["ipv4-flow"]` to select flows. If omitted, all flows are started
 - Starting a flow resets its flow metrics
 - Starting a flow on a port that is already transmitting restarts the flows running on that port from the beginning. If they are paused, the request must include all of them, otherwise it is an error
-- Flows on the same port are sent one after another in the order of `flow_names`, or in no particular order if it is omitted (running flows that are not being started again go first). Flows after a `continuous` one are never sent
+- Flows on the same port are sent one after another in the order of `flow_names`, or in no particular order if it is omitted (running flows that are not being started again go first). Flows after a `continuous` one are not sent until that one is stopped
 - The frames of all running flows are kept in memory. If they would need more than a quarter of the memory that was available when the daemon started (`MemAvailable` in `/proc/meminfo`), the start fails. The limit is logged at startup. A flow with 65536 frames of the maximum size takes about 100 MB
 - If a flow cannot be built (for example, its `size` is too small for its headers), the start fails and running flows and flow metrics are left as they were
 
@@ -181,7 +181,10 @@ curl -X POST localhost:7878/control/state -d '{
 }'
 ```
 
-All flows running on the same port must be stopped together. Stopping only some of them is an error, and then nothing is stopped.
+- Use `"flow_names": ["ipv4-flow"]` to select flows. If omitted, all flows are stopped
+- The other flows running on the same port continue where they are, and their metrics are kept. As they are sent one after another, stopping the flow being sent lets the next one begin
+- Once the response arrives, no more frames of the stopped flows are sent
+- A stopped flow keeps its metrics until it is started again
 
 ### Pause and resume
 
@@ -196,10 +199,10 @@ curl -X POST localhost:7878/control/state -d '{
 
 - A resumed flow continues with the next frame of its pattern and at its configured rate. Frames sent before the pause count toward `fixed_packets`, and the time spent paused is not caught up on
 - Neither operation resets flow metrics
-- As with `stop`, all flows running on the same port must be paused and resumed together. Beyond that, pausing flows that are not running, or all flows of a port that is already paused, has no effect
+- All flows running on the same port must be paused and resumed together. Beyond that, pausing flows that are not running, or all flows of a port that is already paused, has no effect
 - A burst that is being sent when the pause arrives is still completed
 - As OTG specifies, resuming a stopped flow, which includes one that has finished, starts it from the beginning without resetting its flow metrics. This is an error while other flows on its port are running or paused. In that case, list only the paused flows in `flow_names`: omitting it also requests the stopped ones
-- Paused flows keep their lcore and count toward the memory limit. They can also be stopped
+- Paused flows keep their lcore and count toward the memory limit. They can also be stopped, all together or only some of them; the others stay paused
 
 ## 6. Download the capture
 
@@ -313,7 +316,6 @@ Not implemented yet:
 | Feature | Issue |
 |---------|-------|
 | Rx side of flow metrics (`frames_rx`, `bytes_rx`, `frames_rx_rate`, `loss`) | [#8](https://github.com/totsugekitai/pktflow/issues/8) |
-| Stopping only some of the flows running on a port | [#10](https://github.com/totsugekitai/pktflow/issues/10) |
 | Pausing or resuming only some of the flows running on a port, or resuming a stopped flow while others on its port are running or paused | [#65](https://github.com/totsugekitai/pktflow/issues/65) |
 | `PATCH /config`, `PATCH /config/append`, `PATCH /config/delete` | [#11](https://github.com/totsugekitai/pktflow/issues/11) |
 | Flow `size` other than `fixed` or above 1522, `duration` `fixed_seconds` and `burst`, `rate` `percentage`, pattern `metric_tags` | [#12](https://github.com/totsugekitai/pktflow/issues/12) |

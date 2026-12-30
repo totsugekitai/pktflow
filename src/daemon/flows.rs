@@ -1,6 +1,8 @@
 //! Decisions about flows that depend on what is currently transmitting, and
 //! the resolution of requested names (used for ports too). Nothing here
-//! touches DPDK or changes the daemon's state.
+//! touches DPDK. The functions only decide, while [`WorkerFlows`] is the part
+//! of a Tx task that stops single flows and may block until the worker leaves
+//! them.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
@@ -11,13 +13,59 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     daemon::otg::{flow::FlowConfig, model},
-    worker::{stats::PortCounters, tx::TxPattern},
+    worker::{
+        stats::PortCounters,
+        tx::{PatternStop, SignaledStop, TxPattern},
+    },
 };
 
 /// Every existing port, with the flows in its running Tx worker (empty if
 /// none is running). A paused worker counts as running, so its flows are
-/// included.
+/// included; flows stopped on their own are not.
 pub type RunningFlows<'a> = BTreeMap<&'a str, &'a [String]>;
+
+/// The flows in a Tx worker, in sending order, each with the handle that stops
+/// its pattern.
+pub struct WorkerFlows {
+    names: Vec<String>,
+    stops: Vec<PatternStop>,
+}
+
+impl WorkerFlows {
+    /// `patterns` are those of the flows `names`, in the same order.
+    pub fn new(names: Vec<String>, patterns: &[TxPattern]) -> Self {
+        Self {
+            names,
+            stops: patterns.iter().map(TxPattern::stop_handle).collect(),
+        }
+    }
+
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Stops the flows `names` and removes them. Other names are ignored.
+    pub fn stop(&mut self, names: &[String]) {
+        let (stopped, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.names)
+            .into_iter()
+            .zip(std::mem::take(&mut self.stops))
+            .partition(|(name, _)| names.contains(name));
+        (self.names, self.stops) = kept.into_iter().unzip();
+        // All are signaled before any is waited for, or the worker could leave
+        // one and send some of the next, which is being stopped too. Last
+        // first, so that whichever it sees signaled, the later ones are too.
+        let signaled: Vec<SignaledStop> = stopped
+            .iter()
+            .rev()
+            .map(|(_, stop)| stop.signal())
+            .collect();
+        // In sending order, the one the worker is on comes first.
+        signaled
+            .into_iter()
+            .rev()
+            .for_each(SignaledStop::wait_and_free);
+    }
+}
 
 /// Resolves the names of a request against the `existing` ones: an empty
 /// request means all of them, otherwise each requested name once, in first
@@ -54,7 +102,7 @@ pub fn check_running_flows(
                 new.get(name)
                     .is_some_and(|flow| current.get(name) == Some(flow)),
                 "flow {name:?} is transmitting or paused on port {port:?}; \
-                 stop the flows of that port before changing or removing it"
+                 stop it before changing or removing it"
             );
         }
     }
@@ -64,7 +112,6 @@ pub fn check_running_flows(
 /// An operation that applies to the whole Tx worker of a port.
 #[derive(Debug, Clone, Copy)]
 pub enum PortOperation {
-    Stop,
     Pause,
     Resume,
 }
@@ -73,7 +120,6 @@ impl PortOperation {
     /// The imperative and the "-ing" form, for messages.
     fn words(self) -> (&'static str, &'static str) {
         match self {
-            Self::Stop => ("stop", "stopping"),
             Self::Pause => ("pause", "pausing"),
             Self::Resume => ("resume", "resuming"),
         }
@@ -103,6 +149,36 @@ pub fn whole_ports<'a>(
         ports.push(port);
     }
     Ok(ports)
+}
+
+/// What a stop does to the Tx worker of one port.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PortStop {
+    pub port: String,
+    /// The running flows to stop, in sending order.
+    pub flows: Vec<String>,
+    /// Whether these are all running flows of the port.
+    pub whole_worker: bool,
+}
+
+/// Plans a stop of the `target` flows, in port name order. Ports without a
+/// running targeted flow are left out.
+pub fn plan_stop(target: &[String], running: &RunningFlows) -> Vec<PortStop> {
+    running
+        .iter()
+        .filter_map(|(&port, &running_flows)| {
+            let flows: Vec<String> = running_flows
+                .iter()
+                .filter(|n| target.contains(n))
+                .cloned()
+                .collect();
+            (!flows.is_empty()).then(|| PortStop {
+                port: port.to_string(),
+                whole_worker: flows.len() == running_flows.len(),
+                flows,
+            })
+        })
+        .collect()
 }
 
 /// The Tx worker to (re)start on one port.
@@ -328,9 +404,12 @@ fn plan_port(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use serde_json::json;
 
     use super::*;
+    use crate::worker::tx::TxCount;
 
     fn flow(name: &str, tx: &str, pps: u64) -> model::Flow {
         serde_json::from_value(json!({
@@ -348,6 +427,70 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The worker flows "a", "b" and "c", with their patterns.
+    fn abc() -> (WorkerFlows, Vec<TxPattern>) {
+        let patterns: Vec<TxPattern> = (0..3)
+            .map(|i| TxPattern::single(vec![i; 60], TxCount::Continuous, None))
+            .collect();
+        (
+            WorkerFlows::new(names(&["a", "b", "c"]), &patterns),
+            patterns,
+        )
+    }
+
+    #[test]
+    fn stopping_some_flows_of_a_worker_stops_and_removes_exactly_those() {
+        for (target, left, stopped) in [
+            (&["b"][..], &["a", "c"][..], [false, true, false]),
+            // Not in sending order.
+            (&["c", "a"][..], &["b"][..], [true, false, true]),
+            (&["x", "c"][..], &["a", "b"][..], [false, false, true]),
+            (&["x"][..], &["a", "b", "c"][..], [false, false, false]),
+            (&[][..], &["a", "b", "c"][..], [false, false, false]),
+        ] {
+            let (mut worker_flows, patterns) = abc();
+
+            worker_flows.stop(&names(target));
+
+            assert_eq!(worker_flows.names(), names(left), "{target:?}");
+            for (pattern, stopped) in patterns.iter().zip(stopped) {
+                assert_eq!(pattern.stop_handle().is_signaled(), stopped, "{target:?}");
+                assert_eq!(pattern.frame_count() == 0, stopped, "{target:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn flows_left_after_a_stop_can_be_stopped_later() {
+        let (mut worker_flows, patterns) = abc();
+
+        worker_flows.stop(&names(&["a"]));
+        worker_flows.stop(&names(&["c"]));
+
+        assert_eq!(worker_flows.names(), names(&["b"]));
+        assert_eq!(patterns[1].frame_count(), 1);
+        assert_eq!(patterns[2].frame_count(), 0);
+    }
+
+    #[test]
+    fn every_stopped_flow_is_signaled_before_any_is_waited_for() {
+        let (mut worker_flows, patterns) = abc();
+        let handles: Vec<PatternStop> = patterns.iter().map(TxPattern::stop_handle).collect();
+        // As a worker on the first pattern does, so that waiting for it blocks.
+        let on_a = handles[0].hold();
+
+        let stopping = std::thread::spawn(move || worker_flows.stop(&names(&["a", "b", "c"])));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handles.iter().all(PatternStop::is_signaled) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let signaled: Vec<bool> = handles.iter().map(PatternStop::is_signaled).collect();
+        drop(on_a);
+        stopping.join().unwrap();
+
+        assert_eq!(signaled, [true, true, true]);
     }
 
     #[test]
@@ -526,7 +669,9 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("flow \"f1\""), "{msg}");
         assert!(
-            msg.contains("is transmitting or paused on port \"p1\""),
+            msg.contains(
+                "is transmitting or paused on port \"p1\"; stop it before changing or removing it"
+            ),
             "{msg}"
         );
     }
@@ -561,6 +706,28 @@ mod tests {
             flow("f4", "p1", 10),
         ]);
         check_running_flows(&running, &current, &new).unwrap();
+    }
+
+    #[test]
+    fn a_flow_stopped_on_its_own_can_be_changed_while_the_others_run() {
+        let (mut worker_flows, _patterns) = abc();
+        worker_flows.stop(&names(&["b"]));
+        let running = RunningFlows::from([("p1", worker_flows.names())]);
+        let current = flows(&[
+            flow("a", "p1", 10),
+            flow("b", "p1", 10),
+            flow("c", "p1", 10),
+        ]);
+        let with_changed = |changed| {
+            let mut new = current.clone();
+            new.extend(flows(&[flow(changed, "p1", 20)]));
+            check_running_flows(&running, &current, &new)
+        };
+
+        with_changed("b").unwrap();
+        for still_running in ["a", "c"] {
+            with_changed(still_running).unwrap_err();
+        }
     }
 
     fn counters(list: &[&str]) -> HashMap<String, Arc<PortCounters>> {
@@ -821,8 +988,8 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("flow \"f3\""), "{msg}");
         assert!(msg.contains("port \"p2\""), "{msg}");
-        // One flow of a port cannot be stopped on its own.
-        assert!(msg.contains("stop the flows of that port"), "{msg}");
+        // The flow can be stopped on its own, the others may go on.
+        assert!(msg.contains("stop it before"), "{msg}");
     }
 
     #[test]
@@ -900,7 +1067,7 @@ mod tests {
             // Only a later port.
             (&["c"][..], &["p2"][..]),
         ] {
-            let ports = whole_ports(&names(target), &running, PortOperation::Stop).unwrap();
+            let ports = whole_ports(&names(target), &running, PortOperation::Pause).unwrap();
             assert_eq!(ports, expected, "{target:?}");
         }
     }
@@ -911,7 +1078,6 @@ mod tests {
         // p1 is fine, so the error comes from a later port.
         let running = RunningFlows::from([("p1", on_p1.as_slice()), ("p2", on_p2.as_slice())]);
         for (operation, doing, verb) in [
-            (PortOperation::Stop, "stopping", "stop"),
             (PortOperation::Pause, "pausing", "pause"),
             (PortOperation::Resume, "resuming", "resume"),
         ] {
@@ -923,6 +1089,45 @@ mod tests {
                      [\"b\", \"c\"]) is not supported; {verb} them all together"
                 )
             );
+        }
+    }
+
+    fn port_stop(port: &str, list: &[&str], whole_worker: bool) -> PortStop {
+        PortStop {
+            port: port.to_string(),
+            flows: names(list),
+            whole_worker,
+        }
+    }
+
+    #[test]
+    fn a_stop_tells_which_flows_of_which_ports_to_stop_and_whether_that_is_all() {
+        let (on_p1, on_p2, on_p3) = (names(&["a", "b"]), names(&["c", "d", "e"]), names(&[]));
+        let running = RunningFlows::from([
+            ("p3", on_p3.as_slice()),
+            ("p2", on_p2.as_slice()),
+            ("p1", on_p1.as_slice()),
+        ]);
+        for (target, expected) in [
+            // All flows of a port, in another order than they are sent.
+            (&["b", "a"][..], vec![port_stop("p1", &["a", "b"], true)]),
+            // A part of them.
+            (&["e", "c"][..], vec![port_stop("p2", &["c", "e"], false)]),
+            // Several ports at once, one whole and one part.
+            (
+                &["d", "a", "b"][..],
+                vec![
+                    port_stop("p1", &["a", "b"], true),
+                    port_stop("p2", &["d"], false),
+                ],
+            ),
+            // Targets that are not running.
+            (&["x", "b"][..], vec![port_stop("p1", &["b"], false)]),
+            // No target running.
+            (&["x"][..], vec![]),
+            (&[][..], vec![]),
+        ] {
+            assert_eq!(plan_stop(&names(target), &running), expected, "{target:?}");
         }
     }
 
