@@ -277,6 +277,7 @@ fn cause_without_value(message: &str) -> Cow<'_, str> {
 const DEFAULT_PAYLOAD_LEN: usize = 64;
 const DEFAULT_TTL: u8 = 64;
 const DEFAULT_COUNT: u64 = 1;
+const BITS_PER_MEGABIT: f64 = 1_000_000.0;
 /// RFC 3692 experimentation protocol number, used when no L4 header follows.
 const DEFAULT_L4_PROTOCOL: u8 = 253;
 
@@ -299,11 +300,14 @@ impl Stream {
                 Some(Rate::Pps(pps))
             }
             (None, Some(mbps)) => {
+                let bps = mbps * BITS_PER_MEGABIT;
+                // Rate::Bps holds whole bits, and a rate of 0 never sends.
                 ensure!(
-                    mbps.is_finite() && mbps > 0.0,
-                    "rate_mbps must be a positive number"
+                    mbps.is_finite() && bps >= 1.0,
+                    "rate_mbps must be a finite number of at least {} (1 bit per second), got {mbps}",
+                    1.0 / BITS_PER_MEGABIT
                 );
-                Some(Rate::Bps((mbps * 1_000_000.0) as u64))
+                Some(Rate::Bps(bps as u64))
             }
             (None, None) => None,
         };
@@ -917,6 +921,34 @@ dst_ip = "10.0.0.2"
             ))
             .unwrap_err();
             assert!(err.to_string().contains("rate"), "{rate}: {err}");
+        }
+    }
+
+    fn stream_with_rate_mbps(mbps: &str) -> Result<StreamSpec> {
+        parse_stream(&format!(
+            r#"{BASE}
+[[tx.streams]]
+protocol = "ipv4"
+src_mac = "00:11:22:33:44:55"
+dst_mac = "66:77:88:99:aa:bb"
+src_ip = "10.0.0.1"
+dst_ip = "10.0.0.2"
+rate_mbps = {mbps}
+"#
+        ))
+    }
+
+    #[test]
+    fn accepts_rate_mbps_of_one_bit_per_second() {
+        let spec = stream_with_rate_mbps("0.000001").unwrap();
+        assert_eq!(spec.rate, Some(Rate::Bps(1)));
+    }
+
+    #[test]
+    fn rejects_rate_mbps_below_one_bit_per_second() {
+        for mbps in ["0.000000999", "1e-300", "0.0", "-1.0", "nan", "inf"] {
+            let err = format!("{:#}", stream_with_rate_mbps(mbps).unwrap_err());
+            assert!(err.contains("at least 0.000001"), "{mbps}: {err}");
         }
     }
 
