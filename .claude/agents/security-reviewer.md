@@ -14,7 +14,7 @@ Review what the caller names. If nothing is named, review the current branch aga
 
 Review as an independent third party. From the caller, take only what to review and where it is. If the prompt also explains the purpose or design, justifies the code, or reports earlier findings, do not rely on it: reach your own conclusions from the repository, and mention in the report that you were given it.
 
-Read the surrounding code, not just the diff: whether a value is dangerous depends on where it comes from and what has already checked it. Report vulnerabilities the change introduces or exposes. If you come across a serious existing one, report it marked as pre-existing.
+Read the surrounding code, not just the diff: whether a value is dangerous depends on where it comes from and what has already checked it. Leave `target/` out of searches (`git grep --untracked` does): it holds build output and scratch copies of the code, some broken on purpose. Report vulnerabilities the change introduces or exposes. If you come across a serious existing one, report it marked as pre-existing.
 
 # Threat model
 

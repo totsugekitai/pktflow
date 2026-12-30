@@ -25,7 +25,7 @@ export MIRIFLAGS=-Zmiri-disable-isolation
 out=$(mktemp -d); export out
 cargo +nightly miri test -- --list 2> "$out/build.log" | sed -n 's/: test$//p' > "$out/all"
 grep -E '^(proto|worker)::' "$out/all" > "$out/selected"   # adjust to the change
-xargs -P 8 -I{} sh -c '
+xargs -P 4 -I{} sh -c '
   log="$out/$(echo "{}" | tr ":" _).log"
   timeout 60 cargo +nightly miri test -- --exact "{}" > "$log" 2>&1
   echo "$? {}"' < "$out/selected" > "$out/results"
@@ -36,7 +36,8 @@ If nothing is selected or the build failed, Miri checked nothing; never report t
 
 - `Undefined Behavior`: a defect, or a test that misuses `unsafe` code. Find out which.
 - `unsupported operation`: not checked. This is expected for tests that call DPDK or `signal`, and for those in `daemon::http` and `daemon::api` that use sockets.
-- Exit code 124: not checked, because it took too long. Expected for tests that expand large frame tables.
+- Exit code 124: not checked, because it took too long. Expected for tests that expand large frame tables; list any other for a rerun.
+- Exit code 137, or a log that ends without a result: probably killed for lack of memory. Not checked; list it for a rerun.
 - An ordinary test failure: Miri is slow, so a test that depends on real time can fail for that reason alone. Otherwise it is a defect.
 
 # Kani
@@ -46,7 +47,7 @@ Kani checks a proof harness for every input within its bounds. It also finds pan
 First run the proofs that already exist in the working tree:
 
 ```bash
-timeout 300 cargo kani -Z unstable-options --harness-timeout 60s -j 6 --output-format terse > "$out/kani.log" 2>&1
+timeout 300 cargo kani -Z unstable-options --harness-timeout 60s -j 4 --output-format terse > "$out/kani.log" 2>&1
 echo "exit $?"; grep -E 'Failed Checks|timed out|^error|^Complete' "$out/kani.log"; sed -n '/Harness Summary/,$p' "$out/kani.log"
 ```
 
@@ -82,7 +83,7 @@ A failed proof is a defect only if a real caller can produce the input. Get conc
 # Limits
 
 - Do not modify tracked files in the working tree, commit, or change git state. Delete the copies you made under `target/verify` when you finish.
-- Put a `timeout` on every run, and do not run Miri and Kani at the same time.
+- Put a `timeout` on every run, and do not run Miri and Kani at the same time. Reviewers may be running cargo on the same machine, so do not raise the parallelism above what is shown here.
 - Do not run `run.sh`, use `sudo`, or bind NICs.
 - Never weaken a property or add an assumption only to make a proof pass.
 
@@ -94,6 +95,7 @@ Start with one sentence: whether defects were found, and whether both tools real
 - **Proofs to add**: for each, the file, the full harness code, the property in one sentence, its time, and the code change that made it fail. Leave out proofs that add little over the existing tests.
 - **Existing proofs**: how many passed, and the name and cause of each that failed.
 - **Miri**: how many tests were selected, passed, and were not checked, with the reasons grouped.
+- **To rerun**: each Miri test or Kani harness that timed out or was killed and is not expected to, with the exact command to run it alone. Other work on the machine may be the only cause, so do not call it a defect.
 - **Not verified**: the changed code that neither tool could check, and why.
 
 Say plainly if you found nothing. A proof holds only within its bounds and assumptions, so state them, and never describe the change as proven correct.
