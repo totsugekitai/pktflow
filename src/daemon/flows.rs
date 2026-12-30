@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     daemon::otg::{flow::FlowConfig, model},
@@ -15,7 +15,8 @@ use crate::{
 };
 
 /// Every existing port, with the flows in its running Tx worker (empty if
-/// none is running).
+/// none is running). A paused worker counts as running, so its flows are
+/// included.
 pub type RunningFlows<'a> = BTreeMap<&'a str, &'a [String]>;
 
 /// Resolves the names of a request against the `existing` ones: an empty
@@ -52,12 +53,56 @@ pub fn check_running_flows(
             ensure!(
                 new.get(name)
                     .is_some_and(|flow| current.get(name) == Some(flow)),
-                "flow {name:?} is transmitting on port {port:?}; \
+                "flow {name:?} is transmitting or paused on port {port:?}; \
                  stop the flows of that port before changing or removing it"
             );
         }
     }
     Ok(())
+}
+
+/// An operation that applies to the whole Tx worker of a port.
+#[derive(Debug, Clone, Copy)]
+pub enum PortOperation {
+    Stop,
+    Pause,
+    Resume,
+}
+
+impl PortOperation {
+    /// The imperative and the "-ing" form, for messages.
+    fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Stop => ("stop", "stopping"),
+            Self::Pause => ("pause", "pausing"),
+            Self::Resume => ("resume", "resuming"),
+        }
+    }
+}
+
+/// The ports, in name order, whose running flows are all in `target`. A port
+/// with none of them targeted is left out; one with only some is an error,
+/// since its Tx worker cannot act on a part of its flows.
+pub fn whole_ports<'a>(
+    target: &[String],
+    running: &RunningFlows<'a>,
+    operation: PortOperation,
+) -> Result<Vec<&'a str>> {
+    let mut ports = Vec::new();
+    for (&port, &flows) in running {
+        let targeted: Vec<&String> = target.iter().filter(|n| flows.contains(n)).collect();
+        if targeted.is_empty() {
+            continue;
+        }
+        let (verb, doing) = operation.words();
+        ensure!(
+            flows.iter().all(|n| target.contains(n)),
+            "port {port:?}: {doing} only some of its running flows ({targeted:?} of {flows:?}) \
+             is not supported; {verb} them all together"
+        );
+        ports.push(port);
+    }
+    Ok(ports)
 }
 
 /// The Tx worker to (re)start on one port.
@@ -74,13 +119,44 @@ pub struct PortStart {
 /// Plans the Tx workers, in port name order, that transmit the `target`
 /// flows in addition to the ones already running on the same ports. Fails,
 /// before expanding any flow, if the frame tables of all flows then running
-/// on any port would take more than `limit` bytes.
+/// on any port would take more than `limit` bytes, or if a port in `paused`
+/// (those whose Tx worker is paused) would be restarted without all of its
+/// flows.
 pub fn plan_start(
     target: &[String],
     running: &RunningFlows,
     flows: &HashMap<String, model::Flow>,
     counters: &HashMap<String, Arc<PortCounters>>,
     limit: u64,
+    paused: &HashSet<&str>,
+) -> Result<Vec<PortStart>> {
+    plan_workers(
+        target,
+        running,
+        flows,
+        counters,
+        limit,
+        paused,
+        StartedCounters::Reset,
+    )
+}
+
+/// What the counters of a flow being started do.
+#[derive(Clone, Copy)]
+enum StartedCounters {
+    Reset,
+    Keep,
+}
+
+/// [`plan_start`], with a choice of what happens to the counters.
+fn plan_workers(
+    target: &[String],
+    running: &RunningFlows,
+    flows: &HashMap<String, model::Flow>,
+    counters: &HashMap<String, Arc<PortCounters>>,
+    limit: u64,
+    paused: &HashSet<&str>,
+    started_counters: StartedCounters,
 ) -> Result<Vec<PortStart>> {
     // The Tx worker sends its flows one after another, so keep the order of
     // the request (first occurrence of each name).
@@ -100,10 +176,94 @@ pub fn plan_start(
             port_flows.push(name);
         }
     }
+    check_paused_flows(started.keys().copied(), target, running, paused)?;
     started
         .into_iter()
-        .map(|(port, started)| plan_port(port, &started, running, &parsed, counters))
+        .map(|(port, started)| {
+            plan_port(port, &started, running, &parsed, counters, started_counters)
+        })
         .collect()
+}
+
+/// How to carry out a resume.
+pub struct ResumePlan {
+    /// Ports whose Tx worker is to be unpaused.
+    pub unpause: Vec<String>,
+    /// Tx workers to start on ports that have none.
+    pub starts: Vec<PortStart>,
+}
+
+/// Plans a resume of the `target` flows: paused workers go on where they are,
+/// and the targeted flows of ports without a worker start from their
+/// beginning, counting on in their counters.
+pub fn plan_resume(
+    target: &[String],
+    running: &RunningFlows,
+    flows: &HashMap<String, model::Flow>,
+    counters: &HashMap<String, Arc<PortCounters>>,
+    limit: u64,
+) -> Result<ResumePlan> {
+    let unpause = whole_ports(target, running, PortOperation::Resume)?
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let stopped: Vec<String> = target
+        .iter()
+        .filter(|&n| !running.values().any(|flows| flows.contains(n)))
+        .cloned()
+        .collect();
+    for name in &stopped {
+        let port = parse_flow(flows, name)?.tx_name;
+        ensure!(
+            running.get(port.as_str()).is_none_or(|f| f.is_empty()),
+            "port {port:?}: flow {name:?} is not among its running flows and cannot be started \
+             without restarting them; leave it out of the request, or stop the flows of the \
+             port first"
+        );
+    }
+    let starts = plan_workers(
+        &stopped,
+        running,
+        flows,
+        counters,
+        limit,
+        // These start on ports without a worker, which none is paused on.
+        &HashSet::new(),
+        StartedCounters::Keep,
+    )?;
+    Ok(ResumePlan { unpause, starts })
+}
+
+/// Rejects a start on `ports` that would restart a paused Tx worker without
+/// all of its flows.
+fn check_paused_flows<'a>(
+    ports: impl Iterator<Item = &'a str>,
+    target: &[String],
+    running: &RunningFlows,
+    paused: &HashSet<&str>,
+) -> Result<()> {
+    for port in ports.filter(|port| paused.contains(port)) {
+        let flows = running.get(port).copied().unwrap_or_default();
+        if let Some(name) = flows.iter().find(|n| !target.contains(n)) {
+            bail!(
+                "port {port:?}: flow {name:?} is paused and not in the request; resume or \
+                 stop the paused flows first, or start them all together"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The `transmit` value of the metric of flow `name`, given the flows of its
+/// port's Tx worker and whether that worker is paused.
+pub fn flow_transmit(name: &str, port_flows: &[String], paused: bool) -> &'static str {
+    if !port_flows.iter().any(|f| f == name) {
+        "stopped"
+    } else if paused {
+        "paused"
+    } else {
+        "started"
+    }
 }
 
 fn parse_flow(flows: &HashMap<String, model::Flow>, name: &str) -> Result<FlowConfig> {
@@ -133,6 +293,7 @@ fn plan_port(
     running: &RunningFlows,
     parsed: &BTreeMap<&str, FlowConfig>,
     counters: &HashMap<String, Arc<PortCounters>>,
+    started_counters: StartedCounters,
 ) -> Result<PortStart> {
     let flow_names: Vec<String> = running
         .get(port)
@@ -145,7 +306,8 @@ fn plan_port(
     let mut patterns = Vec::with_capacity(flow_names.len());
     let mut new_counters = Vec::new();
     for name in &flow_names {
-        let kept = counters.get(name).filter(|_| !started.contains(&name));
+        let reset = matches!(started_counters, StartedCounters::Reset) && started.contains(&name);
+        let kept = counters.get(name).filter(|_| !reset);
         let flow_counters = match kept {
             Some(c) => c.clone(),
             None => {
@@ -243,7 +405,16 @@ mod tests {
         let (f1, f2) = (sized("f1", "p2", 1000), sized("f2", "p1", 100));
         let needed = table_bytes(&f1) + table_bytes(&f2);
         let current = flows(&[f1, f2]);
-        let start = |limit| plan_start(&names(&["f2"]), &running, &current, &HashMap::new(), limit);
+        let start = |limit| {
+            plan_start(
+                &names(&["f2"]),
+                &running,
+                &current,
+                &HashMap::new(),
+                limit,
+                &HashSet::new(),
+            )
+        };
 
         assert_eq!(start(needed).unwrap().len(), 1);
         let Err(err) = start(needed - 1) else {
@@ -265,7 +436,15 @@ mod tests {
         let needed = table_bytes(&flow);
         let current = flows(&[flow]);
 
-        plan_start(&f1, &running, &current, &HashMap::new(), needed).unwrap();
+        plan_start(
+            &f1,
+            &running,
+            &current,
+            &HashMap::new(),
+            needed,
+            &HashSet::new(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -280,7 +459,14 @@ mod tests {
         let current = flows(&[bad]);
         let start = |limit| {
             let f1 = names(&["f1"]);
-            match plan_start(&f1, &running, &current, &HashMap::new(), limit) {
+            match plan_start(
+                &f1,
+                &running,
+                &current,
+                &HashMap::new(),
+                limit,
+                &HashSet::new(),
+            ) {
                 Ok(_) => panic!("expected an error"),
                 Err(e) => format!("{e:#}"),
             }
@@ -315,7 +501,14 @@ mod tests {
         ] {
             let current = flows(&[bad]);
             let f1 = names(&["f1"]);
-            let Err(err) = plan_start(&f1, &running, &current, &HashMap::new(), u64::MAX) else {
+            let Err(err) = plan_start(
+                &f1,
+                &running,
+                &current,
+                &HashMap::new(),
+                u64::MAX,
+                &HashSet::new(),
+            ) else {
                 panic!("{cause}: expected an error");
             };
             let msg = format!("{err:#}");
@@ -332,7 +525,10 @@ mod tests {
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("flow \"f1\""), "{msg}");
-        assert!(msg.contains("port \"p1\""), "{msg}");
+        assert!(
+            msg.contains("is transmitting or paused on port \"p1\""),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -395,7 +591,15 @@ mod tests {
         ]);
         let old = counters(&["f1", "f2"]);
 
-        let plan = plan_start(&names(&["f3", "f2"]), &running, &current, &old, u64::MAX).unwrap();
+        let plan = plan_start(
+            &names(&["f3", "f2"]),
+            &running,
+            &current,
+            &old,
+            u64::MAX,
+            &HashSet::new(),
+        )
+        .unwrap();
 
         assert_eq!(
             summary(&plan),
@@ -424,6 +628,7 @@ mod tests {
             &current,
             &counters(&["f1"]),
             u64::MAX,
+            &HashSet::new(),
         )
         .unwrap();
 
@@ -440,6 +645,7 @@ mod tests {
             &current,
             &HashMap::new(),
             u64::MAX,
+            &HashSet::new(),
         ) else {
             panic!("expected an error");
         };
@@ -460,7 +666,14 @@ mod tests {
         let old = counters(&["f1", "f2", "f3"]);
 
         // p1 expands before p2 fails; nothing of it may survive.
-        let Err(err) = plan_start(&names(&["f2", "f3"]), &running, &current, &old, u64::MAX) else {
+        let Err(err) = plan_start(
+            &names(&["f2", "f3"]),
+            &running,
+            &current,
+            &old,
+            u64::MAX,
+            &HashSet::new(),
+        ) else {
             panic!("expected an error");
         };
 
@@ -483,6 +696,7 @@ mod tests {
             &flows(&[ranged]),
             &HashMap::new(),
             u64::MAX,
+            &HashSet::new(),
         ) else {
             panic!("expected an error");
         };
@@ -503,6 +717,7 @@ mod tests {
             &current,
             &HashMap::new(),
             u64::MAX,
+            &HashSet::new(),
         )
         .unwrap();
 
@@ -522,6 +737,7 @@ mod tests {
             &current,
             &HashMap::new(),
             u64::MAX,
+            &HashSet::new(),
         )
         .unwrap();
 
@@ -548,6 +764,7 @@ mod tests {
             &current,
             &counters(&["z", "m"]),
             u64::MAX,
+            &HashSet::new(),
         )
         .unwrap();
 
@@ -565,7 +782,15 @@ mod tests {
         let current = flows(&[flow("m", "p1", 10), flow("z", "p1", 10)]);
         let old = counters(&["z", "m"]);
 
-        let plan = plan_start(&names(&["z"]), &running, &current, &old, u64::MAX).unwrap();
+        let plan = plan_start(
+            &names(&["z"]),
+            &running,
+            &current,
+            &old,
+            u64::MAX,
+            &HashSet::new(),
+        )
+        .unwrap();
 
         assert_eq!(summary(&plan), [("p1", names(&["m", "z"]), names(&["z"]))]);
         assert_eq!(plan[0].patterns.len(), 2);
@@ -656,5 +881,262 @@ mod tests {
             ..terse.clone()
         };
         check(&without_size, &with_default_size).unwrap_err();
+    }
+
+    #[test]
+    fn a_port_is_selected_when_all_its_running_flows_are_targeted() {
+        let (on_p1, on_p2, idle) = (names(&["a", "b"]), names(&["c"]), names(&[]));
+        let running = RunningFlows::from([
+            ("p1", on_p1.as_slice()),
+            ("p2", on_p2.as_slice()),
+            ("p3", idle.as_slice()),
+        ]);
+        for (target, expected) in [
+            (&["b", "a"][..], &["p1"][..]),
+            // p2 has none of its flows targeted; "x" is not running.
+            (&["x", "a", "b"][..], &["p1"][..]),
+            (&["c", "b", "a"][..], &["p1", "p2"][..]),
+            (&["x"][..], &[][..]),
+            // Only a later port.
+            (&["c"][..], &["p2"][..]),
+        ] {
+            let ports = whole_ports(&names(target), &running, PortOperation::Stop).unwrap();
+            assert_eq!(ports, expected, "{target:?}");
+        }
+    }
+
+    #[test]
+    fn targeting_only_some_running_flows_of_a_port_is_an_error() {
+        let (on_p1, on_p2) = (names(&["a"]), names(&["b", "c"]));
+        // p1 is fine, so the error comes from a later port.
+        let running = RunningFlows::from([("p1", on_p1.as_slice()), ("p2", on_p2.as_slice())]);
+        for (operation, doing, verb) in [
+            (PortOperation::Stop, "stopping", "stop"),
+            (PortOperation::Pause, "pausing", "pause"),
+            (PortOperation::Resume, "resuming", "resume"),
+        ] {
+            let err = whole_ports(&names(&["a", "c"]), &running, operation).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "port \"p2\": {doing} only some of its running flows ([\"c\"] of \
+                     [\"b\", \"c\"]) is not supported; {verb} them all together"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn resuming_all_flows_of_a_worker_unpauses_it_without_starting_anything() {
+        let (on_p1, on_p2) = (names(&["a", "b"]), names(&["c"]));
+        let running = RunningFlows::from([("p1", on_p1.as_slice()), ("p2", on_p2.as_slice())]);
+        let current = flows(&[
+            flow("a", "p1", 10),
+            flow("b", "p1", 10),
+            flow("c", "p2", 10),
+        ]);
+        let resume = |target| {
+            plan_resume(
+                &names(target),
+                &running,
+                &current,
+                &counters(&["a", "b", "c"]),
+                u64::MAX,
+            )
+        };
+
+        let plan = resume(&["b", "a"]).unwrap();
+
+        assert_eq!(plan.unpause, names(&["p1"]));
+        assert!(plan.starts.is_empty());
+        let Err(err) = resume(&["a", "c"]) else {
+            panic!("expected an error");
+        };
+        assert!(err.to_string().contains("resuming only some"), "{err}");
+    }
+
+    #[test]
+    fn resuming_stopped_flows_starts_them_in_request_order_keeping_their_counters() {
+        let (on_p1, idle) = (names(&["c"]), names(&[]));
+        let running = RunningFlows::from([("p1", on_p1.as_slice()), ("p2", idle.as_slice())]);
+        let current = flows(&[
+            flow("c", "p1", 10),
+            flow("a", "p2", 10),
+            flow("z", "p2", 10),
+        ]);
+        let old = counters(&["c", "z"]);
+
+        let plan = plan_resume(
+            &names(&["z", "c", "a", "z"]),
+            &running,
+            &current,
+            &old,
+            u64::MAX,
+        )
+        .unwrap();
+
+        assert_eq!(plan.unpause, names(&["p1"]));
+        assert_eq!(
+            summary(&plan.starts),
+            [("p2", names(&["z", "a"]), names(&["a"]))]
+        );
+        assert_eq!(plan.starts[0].patterns.len(), 2);
+        // z's pattern counts into the existing counters.
+        assert_eq!(Arc::strong_count(&old["z"]), 2);
+        assert_eq!(Arc::strong_count(&plan.starts[0].new_counters[0].1), 2);
+    }
+
+    #[test]
+    fn resumed_flows_are_limited_to_a_total_table_size_across_ports() {
+        let (on_p2, idle) = (names(&["f1"]), names(&[]));
+        // f1 runs on p2, which this resume does not touch.
+        let running = RunningFlows::from([("p1", idle.as_slice()), ("p2", on_p2.as_slice())]);
+        let (f1, f2) = (sized("f1", "p2", 1000), sized("f2", "p1", 100));
+        let needed = table_bytes(&f1) + table_bytes(&f2);
+        let current = flows(&[f1, f2]);
+        let resume =
+            |limit| plan_resume(&names(&["f2"]), &running, &current, &HashMap::new(), limit);
+
+        assert_eq!(resume(needed).unwrap().starts.len(), 1);
+        let Err(err) = resume(needed - 1) else {
+            panic!("expected an error");
+        };
+        assert!(
+            err.to_string()
+                .contains(&format!("limit of {} bytes", needed - 1)),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn resuming_a_stopped_flow_of_a_port_with_a_worker_is_an_error() {
+        let on_p1 = names(&["a"]);
+        let running = RunningFlows::from([("p1", on_p1.as_slice())]);
+        let current = flows(&[flow("a", "p1", 10), flow("b", "p1", 10)]);
+        // With and without the paused flow of the port.
+        for target in [&["a", "b"][..], &["b"][..]] {
+            let Err(err) = plan_resume(
+                &names(target),
+                &running,
+                &current,
+                &HashMap::new(),
+                u64::MAX,
+            ) else {
+                panic!("{target:?}: expected an error");
+            };
+            let msg = err.to_string();
+            assert!(msg.contains("flow \"b\""), "{msg}");
+            assert!(msg.contains("port \"p1\""), "{msg}");
+            assert!(msg.contains("leave it out of the request"), "{msg}");
+            assert!(msg.contains("stop the flows of the port first"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn starting_on_a_paused_port_requires_all_of_its_flows() {
+        let (on_p1, on_p2) = (names(&["a", "b"]), names(&["c"]));
+        let running = RunningFlows::from([("p1", on_p1.as_slice()), ("p2", on_p2.as_slice())]);
+        let current = flows(&[
+            flow("a", "p1", 10),
+            flow("b", "p1", 10),
+            flow("c", "p2", 10),
+            flow("d", "p1", 10),
+        ]);
+        let check = |target: &[&str], paused: &[&str]| {
+            plan_start(
+                &names(target),
+                &running,
+                &current,
+                &HashMap::new(),
+                u64::MAX,
+                &paused.iter().copied().collect(),
+            )
+            .map(|_| ())
+        };
+
+        // A restart of one flow of the port, and a new flow joining it.
+        for target in [&["a"][..], &["d"][..]] {
+            let msg = check(target, &["p1"]).unwrap_err().to_string();
+            assert!(msg.contains("port \"p1\""), "{msg}");
+            assert!(msg.contains("resume or stop"), "{msg}");
+            assert!(msg.contains("start them all together"), "{msg}");
+        }
+        let msg = check(&["a"], &["p1"]).unwrap_err().to_string();
+        assert!(msg.contains("flow \"b\""), "{msg}");
+
+        check(&["a", "b"], &["p1"]).unwrap();
+        check(&["d", "b", "a"], &["p1"]).unwrap();
+        // The start does not touch p2.
+        check(&["a", "b"], &["p1", "p2"]).unwrap();
+        // Nothing paused on the port being started.
+        check(&["a"], &["p2"]).unwrap();
+    }
+
+    #[test]
+    fn a_flow_of_a_tx_worker_is_started_or_paused_and_any_other_stopped() {
+        let in_worker = names(&["a"]);
+        for (name, paused, expected) in [
+            ("a", false, "started"),
+            ("a", true, "paused"),
+            ("b", false, "stopped"),
+            ("b", true, "stopped"),
+        ] {
+            assert_eq!(
+                flow_transmit(name, &in_worker, paused),
+                expected,
+                "{name} {paused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_paused_later_port_is_checked_after_an_unpaused_one() {
+        let (on_p1, on_p2) = (names(&["a"]), names(&["b", "c"]));
+        let running = RunningFlows::from([("p1", on_p1.as_slice()), ("p2", on_p2.as_slice())]);
+        let current = flows(&[
+            flow("a", "p1", 10),
+            flow("b", "p2", 10),
+            flow("c", "p2", 10),
+        ]);
+        let Err(err) = plan_start(
+            &names(&["a", "b"]),
+            &running,
+            &current,
+            &HashMap::new(),
+            u64::MAX,
+            &HashSet::from(["p2"]),
+        ) else {
+            panic!("expected an error");
+        };
+
+        let msg = err.to_string();
+        assert!(msg.contains("port \"p2\""), "{msg}");
+        assert!(msg.contains("flow \"c\""), "{msg}");
+    }
+
+    #[test]
+    fn a_paused_port_rejects_a_start_before_any_flow_is_expanded() {
+        let on_p1 = names(&["a"]);
+        let running = RunningFlows::from([("p1", on_p1.as_slice())]);
+        // Expanding this flow fails on its arp operation.
+        let mut bad = flow("b", "p1", 10);
+        bad.packet[1] =
+            serde_json::from_value(json!({"choice": "arp", "arp": {"operation": {"value": 3}}}))
+                .unwrap();
+        let current = flows(&[flow("a", "p1", 10), bad]);
+
+        let Err(err) = plan_start(
+            &names(&["b"]),
+            &running,
+            &current,
+            &HashMap::new(),
+            u64::MAX,
+            &HashSet::from(["p1"]),
+        ) else {
+            panic!("expected an error");
+        };
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains("flow \"a\" is paused"), "{msg}");
     }
 }

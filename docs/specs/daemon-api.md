@@ -6,7 +6,7 @@ In daemon mode, `pktflow` is controlled through a subset of the [Open Traffic Ge
 |--------|-------------------------|----------------------------------------------------|
 | POST   | `/config`               | Set the whole configuration                        |
 | GET    | `/config`               | Get the current configuration                      |
-| POST   | `/control/state`        | Start/stop traffic and captures, set the link state |
+| POST   | `/control/state`        | Start, stop, pause, and resume traffic, start/stop captures, set the link state |
 | POST   | `/monitor/metrics`      | Get port or flow metrics                           |
 | POST   | `/monitor/capture`      | Download a capture (pcapng)                        |
 | GET    | `/capabilities/version` | Get version information                            |
@@ -103,8 +103,8 @@ curl -X POST localhost:7878/config -d '{
 - `POST /config` replaces the whole configuration. Always send every port, capture, and flow you want to keep; `{}` removes everything
 - If the request fails, the previous configuration stays in effect. Ports that had already been removed are brought up again, so reception on them is briefly interrupted and a link set `down` is up again. If a port cannot be brought back, the error names it and `GET /config` no longer lists it (flows and captures may still refer to it)
 - Adding a port brings it up and starts receiving immediately. There is no separate operation to start or stop Rx
-- Stop traffic and captures before changing the configuration. Removing a port that is still transmitting or capturing is an error
-- Changing or removing a flow that is transmitting is also an error. To keep it, send it as returned by `GET /config`; writing out some omitted defaults (such as `size`) counts as a change. A flow stays transmitting until all flows on its port have finished or been stopped together
+- Stop traffic and captures before changing the configuration. Removing a port that is still transmitting, paused, or capturing is an error
+- Changing or removing a flow that is transmitting or paused is also an error. To keep it, send it as returned by `GET /config`; writing out some omitted defaults (such as `size`) counts as a change. A flow counts as transmitting until all flows on its port have finished or been stopped together
 - To change the `location` of an existing port, remove the port from the configuration first, then add it again
 
 Check the current configuration:
@@ -137,7 +137,7 @@ curl -X POST localhost:7878/control/state -d '{
 
 - Use `"flow_names": ["ipv4-flow"]` to select flows. If omitted, all flows are started
 - Starting a flow resets its flow metrics
-- Starting a flow on a port that is already transmitting restarts the flows running on that port from the beginning
+- Starting a flow on a port that is already transmitting restarts the flows running on that port from the beginning. If they are paused, the request must include all of them, otherwise it is an error
 - Flows on the same port are sent one after another in the order of `flow_names`, or in no particular order if it is omitted (running flows that are not being started again go first). Flows after a `continuous` one are never sent
 - The frames of all running flows are kept in memory. If they would need more than a quarter of the memory that was available when the daemon started (`MemAvailable` in `/proc/meminfo`), the start fails. The limit is logged at startup. A flow with 65536 frames of the maximum size takes about 100 MB
 - If a flow cannot be built (for example, its `size` is too small for its headers), the start fails and running flows and flow metrics are left as they were
@@ -158,9 +158,11 @@ curl -X POST localhost:7878/monitor/metrics -d '{"choice": "flow", "flow": {"flo
 Port metrics (`port_metrics`) have these fields:
 
 - link: `up` or `down`. Also `down` if the link status could not be read
-- capture, transmit: `started` or `stopped`. `transmit` returns to `stopped` by itself once every flow on the port has finished
+- capture, transmit: `started` or `stopped`. `transmit` returns to `stopped` by itself once every flow on the port has finished, and stays `started` while they are paused
 - frames_tx, frames_rx, bytes_tx, bytes_rx: totals since the port was added
 - frames_tx_rate, frames_rx_rate, bytes_tx_rate, bytes_rx_rate: average per second since the previous metrics request (0 on the first request)
+
+In flow metrics (`flow_metrics`), `transmit` is `started`, `paused`, or `stopped`.
 
 Notes:
 
@@ -179,7 +181,25 @@ curl -X POST localhost:7878/control/state -d '{
 }'
 ```
 
-All flows running on the same port must be stopped together. Stopping only some of them is an error.
+All flows running on the same port must be stopped together. Stopping only some of them is an error, and then nothing is stopped.
+
+### Pause and resume
+
+Set the state to `pause` to hold the traffic back, and to `resume` to continue:
+
+```shell
+curl -X POST localhost:7878/control/state -d '{
+  "choice": "traffic",
+  "traffic": {"choice": "flow_transmit", "flow_transmit": {"flow_names": ["ipv4-flow"], "state": "pause"}}
+}'
+```
+
+- A resumed flow continues with the next frame of its pattern and at its configured rate. Frames sent before the pause count toward `fixed_packets`, and the time spent paused is not caught up on
+- Neither operation resets flow metrics
+- As with `stop`, all flows running on the same port must be paused and resumed together. Beyond that, pausing flows that are not running, or all flows of a port that is already paused, has no effect
+- A burst that is being sent when the pause arrives is still completed
+- As OTG specifies, resuming a stopped flow, which includes one that has finished, starts it from the beginning without resetting its flow metrics. This is an error while other flows on its port are running or paused. In that case, list only the paused flows in `flow_names`: omitting it also requests the stopped ones
+- Paused flows keep their lcore and count toward the memory limit. They can also be stopped
 
 ## 6. Download the capture
 
@@ -293,8 +313,8 @@ Not implemented yet:
 | Feature | Issue |
 |---------|-------|
 | Rx side of flow metrics (`frames_rx`, `bytes_rx`, `frames_rx_rate`, `loss`) | [#8](https://github.com/totsugekitai/pktflow/issues/8) |
-| `traffic.flow_transmit` states `pause` and `resume` | [#9](https://github.com/totsugekitai/pktflow/issues/9) |
 | Stopping only some of the flows running on a port | [#10](https://github.com/totsugekitai/pktflow/issues/10) |
+| Pausing or resuming only some of the flows running on a port, or resuming a stopped flow while others on its port are running or paused | [#65](https://github.com/totsugekitai/pktflow/issues/65) |
 | `PATCH /config`, `PATCH /config/append`, `PATCH /config/delete` | [#11](https://github.com/totsugekitai/pktflow/issues/11) |
 | Flow `size` other than `fixed` or above 1522, `duration` `fixed_seconds` and `burst`, `rate` `percentage`, pattern `metric_tags` | [#12](https://github.com/totsugekitai/pktflow/issues/12) |
 | Capture `filters`, `format` `pcap`, downloading a `slice` of the packets | [#13](https://github.com/totsugekitai/pktflow/issues/13) |
