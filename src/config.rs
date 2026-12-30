@@ -1,11 +1,13 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fmt, fs,
+    ops::Range,
     path::PathBuf,
     str::FromStr,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
 use crate::{
@@ -223,7 +225,52 @@ impl Toml {
     fn new(tomlpath: &str) -> Result<Self> {
         let toml = fs::read_to_string(tomlpath)
             .with_context(|| format!("failed to read config file {tomlpath:?}"))?;
-        toml::from_str(&toml).with_context(|| format!("failed to parse config file {tomlpath:?}"))
+        Self::from_text(&toml).with_context(|| format!("failed to parse config file {tomlpath:?}"))
+    }
+
+    /// Errors show nothing of `text`: whoever runs pktflow, possibly through
+    /// sudo, need not be allowed to read the file they named as the config.
+    /// `toml::de::Error` holds the whole text and its `Display` quotes the
+    /// offending line, so it must not become the source of the error either.
+    fn from_text(text: &str) -> Result<Self> {
+        let de = toml::Deserializer::parse(text)
+            // Messages about the syntax are made of fixed strings.
+            .map_err(|e| parse_error(text, e.span(), e.message()))?;
+        Self::deserialize(de)
+            .map_err(|e| parse_error(text, e.span(), &cause_without_value(e.message())))
+    }
+}
+
+fn parse_error(text: &str, span: Option<Range<usize>>, cause: &str) -> anyhow::Error {
+    match span {
+        Some(span) => {
+            let (line, column) = line_and_column(text, span.start);
+            anyhow!("line {line}, column {column}: {cause}")
+        }
+        None => anyhow!("{cause}"),
+    }
+}
+
+/// Position of a byte offset, both counted from 1 and the column in characters.
+fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+    let before = text.get(..offset).unwrap_or(text);
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    (
+        before.matches('\n').count() + 1,
+        before[line_start..].chars().count() + 1,
+    )
+}
+
+/// Reduces a message from serde to the parts that come from our own types.
+/// Those about a wrong value have the form `invalid type: <value>, expected
+/// <what>`. The value may itself contain `, expected `, but `<what>` does not.
+fn cause_without_value(message: &str) -> Cow<'_, str> {
+    if message.starts_with("missing field `") {
+        return message.into();
+    }
+    match message.rsplit_once(", expected ") {
+        Some((_, expected)) => format!("expected {expected}").into(),
+        None => "value has the wrong type or is out of range".into(),
     }
 }
 
@@ -459,27 +506,83 @@ ports = []
         assert!(msg.contains("No such file or directory"), "{msg}");
     }
 
-    #[test]
-    fn unparsable_config_file_is_reported_with_its_path_and_cause() {
+    /// The error of [`Config::parse`] in several formats. `main` prints the
+    /// `Debug` form; the others must be just as safe to show.
+    fn parse_error_of(name: &str, content: &str) -> (PathBuf, String) {
         let path = std::env::temp_dir().join(format!(
-            "pktflow-test-{}-unparsable-config.toml",
+            "pktflow-test-{}-{name}-config.toml",
             std::process::id()
         ));
-        for (content, cause) in [
-            ("x = [", "unclosed array"),
-            ("[dpdk]\n", "missing field `lcores`"),
-            ("[dpdk]\nlcores = 1\n", "expected a string"),
-        ] {
-            fs::write(&path, content).unwrap();
-            let result = Config::parse(path.to_str().unwrap());
-            fs::remove_file(&path).unwrap();
+        fs::write(&path, content).unwrap();
+        let result = Config::parse(path.to_str().unwrap());
+        fs::remove_file(&path).unwrap();
+        let err = result.unwrap_err();
+        (path, format!("{err:#}\n{err:?}\n{err:#?}"))
+    }
 
-            let msg = format!("{:#}", result.unwrap_err());
+    #[test]
+    fn unparsable_config_file_is_reported_with_its_path_position_and_cause() {
+        // toml gives no position for this one.
+        let too_deep = format!("{}a = 1\n", "a.".repeat(100));
+        for (content, cause) in [
+            (too_deep.as_str(), "recursion limit"),
+            ("x = [", "line 1, column 6: unclosed array, expected `]`"),
+            ("[dpdk]\n", "line 1, column 1: missing field `lcores`"),
+            (
+                "[dpdk]\nlcores = 1\n",
+                "line 2, column 10: expected a string",
+            ),
+            (
+                "[dpdk]\nlcores = \"1\"\nports = [{ pci = \"é\", rxq = -1 }]\n",
+                "line 3, column 29: expected u16",
+            ),
+            (
+                // Too large for any integer type, which toml reports without
+                // saying what it expected.
+                "[dpdk]\nlcores = 999999999999999999999999999999999999999999\n",
+                "line 2, column 10: value has the wrong type or is out of range",
+            ),
+        ] {
+            let (path, msg) = parse_error_of("unparsable", content);
             assert!(
-                msg.contains(&format!("failed to parse config file {path:?}")),
-                "{msg}"
+                msg.contains(&format!("failed to parse config file {path:?}: {cause}\n")),
+                "{content:?}: {msg}"
             );
-            assert!(msg.contains(cause), "{msg}");
+        }
+    }
+
+    #[test]
+    fn parse_error_does_not_show_file_content() {
+        for content in [
+            // Syntax errors.
+            "root:$6$SECRET:20000:0:99999:7:::\ndaemon:*:20000:::::\n",
+            "SECRET\n",
+            "x = SECRET\n",
+            "x = \"SECRET\n",
+            "x = \"\\SECRET\"\n",
+            "[SECRET\n",
+            "SECRET = 1\nSECRET = 2\n",
+            "SECRET = 1\nSECRET.x = 2\n",
+            "x = { SECRET = 1, SECRET.x = 2 }\n",
+            // Valid TOML that is not a valid config.
+            "SECRET = 1\n",
+            "dpdk = \"SECRET\"\n",
+            "dpdk = \"SECRET, expected SECRET\"\n",
+            "dpdk = \"missing field `SECRET\"\n",
+            "dpdk = [[\"SECRET\"]]\n",
+            "[dpdk]\nlcores = \"1\"\nports = \"SECRET\"\n",
+            "[dpdk]\nlcores = { SECRET = 1 }\n",
+            "[dpdk]\nlcores = \"1\"\n[[dpdk.ports]]\npci = \"\"\nrxq = \"SECRET\"\n",
+        ] {
+            let (_, msg) = parse_error_of("secret", content);
+            assert!(!msg.contains("SECRET"), "{content:?}: {msg}");
+        }
+        for number in ["7654321", "-7654321", "765.4321", "7654-03-21"] {
+            let content =
+                format!("[dpdk]\nlcores = \"1\"\n[[dpdk.ports]]\npci = \"\"\nrxq = {number}\n");
+            let (_, msg) = parse_error_of("secret-number", &content);
+            assert!(!msg.contains(number), "{content:?}: {msg}");
+            assert!(msg.contains("line 5, column 7: expected u16"), "{msg}");
         }
     }
 
