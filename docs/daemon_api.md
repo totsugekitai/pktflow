@@ -263,5 +263,18 @@ Each field takes one of these patterns:
 
 - 400: invalid request, or the operation failed
 - 404: unknown endpoint
-- 500: the capture file could not be read
+- 408: the request body did not arrive in time
+- 413: the request body is too large
+- 500: the capture file could not be read, or an internal error
 - 503: the daemon is shutting down
+
+Requests whose request line or headers are not valid HTTP (400) or are too large (431) are answered without a JSON body.
+
+# Limits
+
+- Request body: 1 MiB
+- Request line and headers: 64 KiB in total, at most 100 headers
+- Connections: 64 at a time. Further ones wait until one is closed
+- A connection is closed if no complete request header arrives within 30 seconds, which includes idle keep-alive connections
+- The whole request body must arrive within 30 seconds
+- A connection is closed if the client stops reading the response for 30 to 60 seconds, for example when a download is paused. A slow download is not interrupted, unless it is so slow (a few KiB/s or less) that it looks stopped

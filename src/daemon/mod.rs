@@ -1,6 +1,6 @@
 //! Daemon mode: the process starts idle and is driven entirely through
 //! an Open Traffic Generator (OTG) REST API (see [`api`] and
-//! [`otg`]). HTTP threads translate requests into [`Command`]s sent
+//! [`otg`]). The API thread translates requests into [`Command`]s sent
 //! over a channel; this module executes them serially on the main
 //! lcore, which keeps every DPDK control-path call on one thread and
 //! the worker lifecycle in one place.
@@ -14,6 +14,7 @@
 
 mod api;
 mod flows;
+mod http;
 mod memory;
 mod otg;
 mod ports;
@@ -28,6 +29,7 @@ use std::{
 };
 
 use anyhow::{Context as aContext, Result, bail, ensure};
+use tokio::sync::oneshot;
 use tracing::{error, info};
 
 use crate::{
@@ -60,7 +62,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// A request from the API layer; the outcome is sent back over `reply`.
 struct Request {
     cmd: Command,
-    reply: mpsc::Sender<CmdResult>,
+    reply: oneshot::Sender<CmdResult>,
 }
 
 enum Command {
@@ -230,7 +232,7 @@ pub fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
     info!("Shutting down daemon.");
     http_stop.signal();
     // Dropping the receiver fails any request still waiting on the daemon
-    // loop (its thread answers 503), so that it does not sit out the API
+    // loop (it is answered with 503), so that it does not sit out the API
     // server's shutdown grace period.
     drop(cmd_rx);
     // Every lcore worker must be reaped before the backend drops,

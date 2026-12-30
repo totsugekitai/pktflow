@@ -62,25 +62,15 @@ Defects in existing code, as opposed to the intentional gaps above.
 
 - Capture files are created readable by every local user, by default in
   the temporary directory.
-
-The rest comes from `tiny_http` 0.12. The API has no authentication.
-
-- A single request with a huge `Content-Length` (such as 10^15) whose
-  sender closes the connection aborts the daemon, because `tiny_http`
-  allocates a buffer of the announced size.
-- The length and number of request headers, and the length of a chunk size
-  line in a chunked body, have no limit, so a client can exhaust the
-  memory.
-- A client that never finishes sending a request, or never reads the
-  response, holds a thread until it disconnects, because there are no
-  timeouts. The number of such clients has no limit; when no more threads
-  can be created, `tiny_http` stops accepting connections for good.
-  Shutdown is delayed by at most a second.
-- A client that keeps sending requests on one connection without reading
-  the responses makes the queue of waiting requests grow without limit.
-- When listening on several addresses (`0.0.0.0`), two connections from
-  the same client address and port to different local addresses are
-  handled as one, so one can hold up the other.
+- The API has no authentication, so any client that can reach it can
+  occupy all connections and keep others waiting, for example by
+  sending a request on each every few seconds, or by reading a long
+  response slowly, which has no time limit.
+- A client that never reads its response leaves it in the kernel's send
+  buffer after the connection is closed, if it fits in there (up to a few
+  MB). Such closed connections do not count towards the connection limit,
+  so repeating this uses up the kernel's TCP memory until it gives up on
+  them.
 
 ## Backend
 

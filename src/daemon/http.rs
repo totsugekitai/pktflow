@@ -1,0 +1,1658 @@
+//! HTTP/1 transport of the REST API: connections, limits, timeouts, bodies and
+//! shutdown. What a request means is the [`Handler`]'s business.
+
+use std::{
+    convert::Infallible,
+    fs::File,
+    future::Future,
+    io::{self, IoSlice},
+    net::TcpListener,
+    os::fd::AsRawFd,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context as aContext, Result};
+use http_body_util::{BodyExt, Either, Full};
+use hyper::{
+    Method, Request, Response, StatusCode, Uri,
+    body::{Body as HttpBody, Bytes, Frame, SizeHint},
+    header::{CONTENT_TYPE, HeaderValue},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
+    runtime::{self, Runtime},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    time::{Sleep, sleep},
+};
+use tracing::{debug, error, warn};
+
+use crate::worker::StopFlag;
+
+/// How often the stop flag is checked.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Pause before accepting again after a failure, which may well persist (no
+/// file descriptors left, for instance).
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+/// The most a connection takes from its socket in one read. hyper reads on
+/// until tokio's cooperative budget (a number of reads) is used up, and parses
+/// some things, like a chunk size line, byte by byte: with large reads a
+/// flooding client holds the only runtime thread for long at a time.
+const READ_CAP: usize = 4 * 1024;
+/// How much of a file is read at once.
+const FILE_CHUNK_LEN: u64 = 64 * 1024;
+/// Threads for blocking file reads; more than one, so that a slow read does
+/// not stall every other download.
+const MAX_BLOCKING_THREADS: usize = 8;
+
+/// The limits a server enforces; tests shorten them.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Limits {
+    /// Connections served at once; further ones are not accepted until one of
+    /// these is done with.
+    pub(super) max_connections: u32,
+    /// Time to receive a whole request head, counted from the start of the
+    /// connection or the previous response, so it also ends idle connections.
+    pub(super) header_timeout: Duration,
+    /// Time to receive a whole request body.
+    pub(super) body_timeout: Duration,
+    /// How long sending may make no progress at all before the connection is
+    /// dropped.
+    pub(super) write_stall_timeout: Duration,
+    /// Longest request head (request line and headers) accepted.
+    pub(super) max_head_len: usize,
+    /// Most headers a request may carry.
+    pub(super) max_headers: usize,
+    /// Longest request body accepted.
+    pub(super) max_body_len: usize,
+    /// How long shutdown waits for requests in progress.
+    pub(super) shutdown_grace: Duration,
+}
+
+impl Limits {
+    pub(super) const PRODUCTION: Self = Self {
+        max_connections: 64,
+        header_timeout: Duration::from_secs(30),
+        body_timeout: Duration::from_secs(30),
+        write_stall_timeout: Duration::from_secs(30),
+        max_head_len: 64 * 1024,
+        max_headers: 100,
+        max_body_len: 1 << 20,
+        shutdown_grace: Duration::from_secs(1),
+    };
+}
+
+/// A response to send.
+pub(super) struct HttpReply {
+    pub(super) status: StatusCode,
+    pub(super) content_type: &'static str,
+    pub(super) body: Body,
+}
+
+pub(super) enum Body {
+    Bytes(Vec<u8>),
+    /// Streamed from the file, so that a client that does not read its
+    /// response holds no copy of it. `len` bytes are announced and sent.
+    File {
+        file: File,
+        len: u64,
+    },
+}
+
+/// Why the server cannot have a request handled.
+#[derive(Debug)]
+pub(super) enum Failure {
+    BodyTooLarge {
+        limit: usize,
+    },
+    /// The whole body did not arrive in time.
+    BodyTimeout,
+    /// The body ended early, was malformed or is not UTF-8.
+    BodyUnreadable(String),
+    /// The handler panicked.
+    Panic,
+}
+
+/// What the server calls for the requests it receives.
+pub(super) trait Handler: Send + Sync + 'static {
+    fn handle(
+        &self,
+        method: Method,
+        uri: Uri,
+        body: String,
+    ) -> impl Future<Output = HttpReply> + Send;
+
+    /// The reply to a request the server could not have handled.
+    fn failure(&self, failure: Failure) -> HttpReply;
+}
+
+/// Serves `listener` on a new OS thread until `stop` is signaled; see
+/// [`serve`].
+pub(super) fn spawn(
+    listener: TcpListener,
+    handler: Arc<impl Handler>,
+    limits: Limits,
+    stop: StopFlag,
+) -> Result<thread::JoinHandle<()>> {
+    let runtime = new_runtime().context("Failed to start the API server runtime")?;
+    listener
+        .set_nonblocking(true)
+        .context("Failed to make the API listener non-blocking")?;
+    let listener = {
+        // Registers the listener with this runtime.
+        let _runtime = runtime.enter();
+        tokio::net::TcpListener::from_std(listener)
+            .context("Failed to register the API listener with its runtime")?
+    };
+    thread::Builder::new()
+        .name("pktflow-api".into())
+        .spawn(move || run(runtime, listener, handler, limits, stop))
+        .context("Failed to spawn the API server thread")
+}
+
+fn new_runtime() -> io::Result<Runtime> {
+    runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .build()
+}
+
+/// [`serve`] on `runtime`, which is then torn down without waiting for
+/// anything still running on it.
+fn run(
+    runtime: Runtime,
+    listener: tokio::net::TcpListener,
+    handler: Arc<impl Handler>,
+    limits: Limits,
+    stop: StopFlag,
+) {
+    runtime.block_on(serve(listener, handler, limits, stop));
+    runtime.shutdown_background();
+}
+
+/// A connection's share of [`Limits::max_connections`], held until the
+/// connection and whatever is handling its requests are all done with.
+type Slot = Arc<OwnedSemaphorePermit>;
+
+/// Accepts connections until `stop` is signaled. Idle connections are then
+/// closed, and requests in progress get [`Limits::shutdown_grace`] to finish.
+async fn serve(
+    listener: tokio::net::TcpListener,
+    handler: Arc<impl Handler>,
+    limits: Limits,
+    stop: StopFlag,
+) {
+    // Every connection holds a permit, so all of them being free means that
+    // nothing is in progress.
+    let permits = Arc::new(Semaphore::new(limits.max_connections as usize));
+    let (shutdown, _) = watch::channel(false);
+
+    let accept = async {
+        // So that a run of failures is reported once.
+        let mut failing = false;
+        loop {
+            let Ok(permit) = permits.clone().acquire_owned().await else {
+                return;
+            };
+            let stream = loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => break stream,
+                    Err(e) => {
+                        if !failing {
+                            warn!("Failed to accept an API connection, will keep trying: {e}");
+                        }
+                        failing = true;
+                        sleep(ACCEPT_RETRY).await;
+                    }
+                }
+            };
+            failing = false;
+            tokio::spawn(connection(
+                stream,
+                handler.clone(),
+                limits,
+                Arc::new(permit),
+                shutdown.subscribe(),
+            ));
+        }
+    };
+    tokio::select! {
+        () = accept => {}
+        () = stopped(&stop) => {}
+    }
+
+    drop(listener);
+    shutdown.send_replace(true);
+    let idle = permits.acquire_many(limits.max_connections);
+    if tokio::time::timeout(limits.shutdown_grace, idle)
+        .await
+        .is_err()
+    {
+        // Connection tasks never touch DPDK, so leaving them behind is safe.
+        warn!("Abandoning API requests still in progress.");
+    }
+}
+
+async fn stopped(stop: &StopFlag) {
+    while !stop.is_signaled() {
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// A connection's socket, guarded against its client: a read takes at most
+/// [`READ_CAP`] bytes, and writes fail once sending has made no progress for
+/// `timeout`.
+///
+/// A pending write alone does not say that nothing progresses: Linux reports a
+/// full socket writable again only after about a third of its send buffer has
+/// drained, which can take a slow reader far longer than `timeout`. So the send
+/// queue is looked at, too.
+struct GuardedStream {
+    stream: TcpStream,
+    timeout: Duration,
+    /// Set while a write is pending.
+    stall: Option<Stall>,
+}
+
+struct Stall {
+    timer: Pin<Box<Sleep>>,
+    /// Length of the send queue when the timer was started.
+    queued: usize,
+}
+
+impl GuardedStream {
+    fn new(stream: TcpStream, timeout: Duration) -> Self {
+        Self {
+            stream,
+            timeout,
+            stall: None,
+        }
+    }
+
+    /// Times the outcome of a write.
+    fn watch(
+        &mut self,
+        cx: &mut Context<'_>,
+        written: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if written.is_ready() {
+            self.stall = None;
+            return written;
+        }
+        let mut stall = match self.stall.take() {
+            Some(stall) => stall,
+            None => Stall {
+                timer: Box::pin(sleep(self.timeout)),
+                queued: send_queue_len(&self.stream)?,
+            },
+        };
+        // Until the timer is pending, which registers the waker.
+        while stall.timer.as_mut().poll(cx).is_ready() {
+            let queued = send_queue_len(&self.stream)?;
+            if queued >= stall.queued {
+                // Reset on close: after an orderly one the kernel would hold on
+                // to the unsent data, for as long as the client takes none.
+                if let Err(e) = self.stream.set_zero_linger() {
+                    warn!("Failed to discard the unsent data of a stalled connection: {e}");
+                }
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the client does not read the response",
+                )));
+            }
+            stall = Stall {
+                timer: Box::pin(sleep(self.timeout)),
+                queued,
+            };
+        }
+        self.stall = Some(stall);
+        Poll::Pending
+    }
+}
+
+/// Bytes written to the socket that the peer has not acknowledged yet.
+fn send_queue_len(stream: &TcpStream) -> io::Result<usize> {
+    let mut queued: libc::c_int = 0;
+    // SAFETY: the descriptor is open for as long as `stream` is borrowed, and
+    // TIOCOUTQ (SIOCOUTQ) writes one int to the pointer it is given.
+    if unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut queued) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    usize::try_from(queued).map_err(io::Error::other)
+}
+
+impl AsyncRead for GuardedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut chunk = [0; READ_CAP];
+        let len = buf.remaining().min(READ_CAP);
+        let mut capped = ReadBuf::new(&mut chunk[..len]);
+        ready!(Pin::new(&mut self.stream).poll_read(cx, &mut capped))?;
+        buf.put_slice(capped.filled());
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for GuardedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.stream).poll_write(cx, data);
+        self.watch(cx, written)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.stream).poll_write_vectored(cx, data);
+        self.watch(cx, written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Serves one connection, one request at a time and in order.
+async fn connection(
+    stream: TcpStream,
+    handler: Arc<impl Handler>,
+    limits: Limits,
+    slot: Slot,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let service =
+        service_fn(move |request| answer(request, handler.clone(), limits, Arc::clone(&slot)));
+    let connection = http1::Builder::new()
+        // A client that shuts down its sending side still gets its answer.
+        .half_close(true)
+        .title_case_headers(true)
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.header_timeout)
+        .max_headers(limits.max_headers)
+        // hyper answers 431 itself beyond either of these.
+        .max_header_size(limits.max_head_len)
+        .max_buf_size(limits.max_head_len)
+        .serve_connection(
+            TokioIo::new(GuardedStream::new(stream, limits.write_stall_timeout)),
+            service,
+        );
+    tokio::pin!(connection);
+    let stopping = async {
+        // A closed channel means that the server is gone, too.
+        let _ = shutdown.wait_for(|&stopping| stopping).await;
+    };
+    let served = tokio::select! {
+        served = connection.as_mut() => served,
+        () = stopping => {
+            connection.as_mut().graceful_shutdown();
+            connection.await
+        }
+    };
+    if let Err(e) = served {
+        // What a client can bring about at will must not flood the log; a
+        // failure of our own (a capture file that ended early, say) is worth
+        // a warning.
+        if e.is_user() {
+            warn!("API connection failed: {}", with_causes(e));
+        } else {
+            debug!("API connection closed: {}", with_causes(e));
+        }
+    }
+}
+
+async fn answer<B: HttpBody<Data = Bytes, Error = hyper::Error> + Unpin>(
+    request: Request<B>,
+    handler: Arc<impl Handler>,
+    limits: Limits,
+    slot: Slot,
+) -> Result<Response<Either<Full<Bytes>, FileBody>>, Infallible> {
+    let (parts, incoming) = request.into_parts();
+    debug!("API request: {} {}", parts.method, parts.uri);
+    let read = read_body(incoming, limits.max_body_len);
+    let body = body_within(limits.body_timeout, read).await;
+    let reply = match body {
+        Ok(body) => handle(handler, slot, parts.method, parts.uri, body).await,
+        Err(failure) => handler.failure(failure),
+    };
+    Ok(response(reply))
+}
+
+/// The outcome of `read`, or [`Failure::BodyTimeout`] after `timeout`.
+///
+/// Outside of tokio's cooperative budget: a client can send fast enough (an
+/// endless chunk size line, say) for hyper to use all of it up in every poll of
+/// the connection, and the timer would then never be seen to have fired. `read`
+/// only receives what hyper hands over, so it cannot starve other tasks.
+async fn body_within<T>(
+    timeout: Duration,
+    read: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    tokio::task::unconstrained(tokio::time::timeout(timeout, read))
+        .await
+        .unwrap_or(Err(Failure::BodyTimeout))
+}
+
+/// Runs the handler in a task of its own: a panic in it becomes a reply
+/// instead of taking the connection down, and it keeps the connection's slot
+/// for as long as it runs, even if the connection gives up on it.
+async fn handle<H: Handler>(
+    handler: Arc<H>,
+    slot: Slot,
+    method: Method,
+    uri: Uri,
+    body: String,
+) -> HttpReply {
+    let task_handler = handler.clone();
+    let request = format!("{method} {uri}");
+    let task = tokio::spawn(async move {
+        // Held by the task, which lives on if this future is dropped.
+        let _slot = slot;
+        task_handler.handle(method, uri, body).await
+    });
+    task.await.unwrap_or_else(|e| {
+        error!("Failed to handle the API request {request}: {e}");
+        handler.failure(Failure::Panic)
+    })
+}
+
+/// The error and what caused it, which hyper's own message leaves out.
+fn with_causes(error: hyper::Error) -> String {
+    format!("{:#}", anyhow::Error::new(error))
+}
+
+async fn read_body<B: HttpBody<Data = Bytes, Error = hyper::Error> + Unpin>(
+    mut incoming: B,
+    limit: usize,
+) -> Result<String, Failure> {
+    let too_large = Failure::BodyTooLarge { limit };
+    // The announced length: refused without reading, and so without asking a
+    // client that sent `Expect: 100-continue` for the body.
+    if incoming.size_hint().lower() > limit as u64 {
+        return Err(too_large);
+    }
+    // Copied frame by frame: keeping the frames would keep their read buffers,
+    // which can be far larger than the few bytes a client trickles into each.
+    let mut body = Vec::new();
+    while let Some(frame) = incoming.frame().await {
+        let frame = frame.map_err(|e| Failure::BodyUnreadable(with_causes(e)))?;
+        let Some(data) = frame.data_ref() else {
+            continue;
+        };
+        if data.len() > limit - body.len() {
+            return Err(too_large);
+        }
+        body.extend_from_slice(data);
+    }
+    String::from_utf8(body).map_err(|e| Failure::BodyUnreadable(e.to_string()))
+}
+
+fn response(reply: HttpReply) -> Response<Either<Full<Bytes>, FileBody>> {
+    let body = match reply.body {
+        Body::Bytes(data) => Either::Left(Full::new(Bytes::from(data))),
+        Body::File { file, len } => Either::Right(FileBody {
+            file: tokio::fs::File::from_std(file),
+            remaining: len,
+        }),
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = reply.status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(reply.content_type));
+    response
+}
+
+/// Sends `remaining` bytes of a file, reading it as the client takes them.
+struct FileBody {
+    file: tokio::fs::File,
+    remaining: u64,
+}
+
+impl HttpBody for FileBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if self.remaining == 0 {
+            return Poll::Ready(None);
+        }
+        let mut chunk = vec![0; self.remaining.min(FILE_CHUNK_LEN) as usize];
+        let mut buf = ReadBuf::new(&mut chunk);
+        ready!(Pin::new(&mut self.file).poll_read(cx, &mut buf))?;
+        let read = buf.filled().len();
+        if read == 0 {
+            // Fails the response, which closes the connection.
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("the file ended {} bytes early", self.remaining),
+            ))));
+        }
+        chunk.truncate(read);
+        self.remaining -= read as u64;
+        Poll::Ready(Some(Ok(Frame::data(Bytes::from(chunk)))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        ffi::CString,
+        io::{Read, Write},
+        net::{Shutdown, SocketAddr, TcpStream},
+        os::unix::ffi::OsStrExt,
+        sync::mpsc,
+        time::Instant,
+    };
+
+    use tokio::{
+        sync::oneshot,
+        task::{consume_budget, coop::has_budget_remaining},
+    };
+
+    use super::*;
+
+    /// Generous bound for anything that must not block.
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const GET: &str = "GET /a HTTP/1.1\r\nHost: pktflow\r\n\r\n";
+
+    /// A request the handler waits on: answered through `reply`, and the
+    /// handler panics if that is dropped instead.
+    struct Call {
+        body: String,
+        reply: oneshot::Sender<HttpReply>,
+    }
+
+    struct Test(mpsc::Sender<Call>);
+
+    impl Handler for Test {
+        async fn handle(&self, _method: Method, _uri: Uri, body: String) -> HttpReply {
+            let (reply, answered) = oneshot::channel();
+            let _ = self.0.send(Call { body, reply });
+            answered.await.expect("test handler told to panic")
+        }
+
+        fn failure(&self, failure: Failure) -> HttpReply {
+            let status = match failure {
+                Failure::BodyTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+                Failure::BodyUnreadable(_) => StatusCode::BAD_REQUEST,
+                Failure::BodyTimeout => StatusCode::REQUEST_TIMEOUT,
+                Failure::Panic => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            HttpReply {
+                status,
+                content_type: "text/plain",
+                body: Body::Bytes(format!("{failure:?}").into_bytes()),
+            }
+        }
+    }
+
+    struct TestServer {
+        addr: SocketAddr,
+        stop: StopFlag,
+        /// Receives once the server thread has ended.
+        ended: mpsc::Receiver<()>,
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.stop.signal();
+        }
+    }
+
+    /// A server whose requests the test answers itself.
+    fn start(limits: Limits) -> (TestServer, mpsc::Receiver<Call>) {
+        let (calls_tx, calls) = mpsc::channel();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = StopFlag::new();
+        let server = spawn(listener, Arc::new(Test(calls_tx)), limits, stop.clone()).unwrap();
+        let (ended_tx, ended) = mpsc::channel();
+        thread::spawn(move || {
+            server.join().unwrap();
+            let _ = ended_tx.send(());
+        });
+        (TestServer { addr, stop, ended }, calls)
+    }
+
+    fn text(content: impl Into<Vec<u8>>) -> HttpReply {
+        HttpReply {
+            status: StatusCode::OK,
+            content_type: "text/plain",
+            body: Body::Bytes(content.into()),
+        }
+    }
+
+    /// A server answering every request with the length of its body.
+    fn start_echo(limits: Limits) -> TestServer {
+        let (server, calls) = start(limits);
+        thread::spawn(move || {
+            for call in calls {
+                let _ = call.reply.send(text(call.body.len().to_string()));
+            }
+        });
+        server
+    }
+
+    fn connect(addr: SocketAddr) -> TcpStream {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        stream
+    }
+
+    fn send(addr: SocketAddr, data: &[u8]) -> TcpStream {
+        let mut stream = connect(addr);
+        stream.write_all(data).unwrap();
+        stream
+    }
+
+    /// Everything the server sends until it closes the connection.
+    fn read_to_close(mut stream: &TcpStream) -> String {
+        let mut received = Vec::new();
+        stream
+            .read_to_end(&mut received)
+            .expect("the connection was not closed cleanly in time");
+        String::from_utf8_lossy(&received).into_owned()
+    }
+
+    /// The head of the next response, up to and including the blank line.
+    fn read_head(mut stream: &TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).expect("no response in time");
+            head.push(byte[0]);
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    fn status(stream: &TcpStream) -> String {
+        read_head(stream).lines().next().unwrap().to_string()
+    }
+
+    /// An open temporary file holding `content`, already unlinked.
+    fn temp_file(name: &str, content: &[u8]) -> File {
+        let path = std::env::temp_dir().join(format!("pktflow-test-{}-{name}", std::process::id()));
+        std::fs::write(&path, content).unwrap();
+        let file = File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        file
+    }
+
+    fn file_reply(file: File, len: u64) -> HttpReply {
+        HttpReply {
+            status: StatusCode::OK,
+            content_type: "application/octet-stream",
+            body: Body::File { file, len },
+        }
+    }
+
+    #[test]
+    fn a_file_is_sent_whole_with_its_length() {
+        let (server, calls) = start(Limits::PRODUCTION);
+        // Both within one chunk and across several.
+        for len in [100, 100_000] {
+            let content: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            let mut client = send(server.addr, GET.as_bytes());
+            let call = calls.recv_timeout(TIMEOUT).unwrap();
+            let file = temp_file(&format!("whole-{len}"), &content);
+            assert!(call.reply.send(file_reply(file, len as u64)).is_ok());
+
+            let head = read_head(&client);
+            let mut received = vec![0; len];
+            client.read_exact(&mut received).unwrap();
+
+            assert!(
+                head.contains(&format!("\r\nContent-Length: {len}\r\n")),
+                "{head}"
+            );
+            assert!(received == content, "{len}: wrong content");
+        }
+    }
+
+    #[test]
+    fn a_file_shorter_than_announced_aborts_the_connection() {
+        let (server, calls) = start(Limits::PRODUCTION);
+        let client = send(server.addr, GET.as_bytes());
+        let call = calls.recv_timeout(TIMEOUT).unwrap();
+        let file = temp_file("short", b"0123456789");
+        assert!(call.reply.send(file_reply(file, 100)).is_ok());
+
+        let received = read_to_close(&client);
+
+        assert!(!received.contains("0123456789\0"), "padded: {received:?}");
+        assert!(received.len() < 200, "{received:?}");
+    }
+
+    const MIB: usize = 1 << 20;
+
+    fn post_head(extra: &str) -> Vec<u8> {
+        format!("POST /a HTTP/1.1\r\nHost: pktflow\r\n{extra}\r\n").into_bytes()
+    }
+
+    #[test]
+    fn a_body_of_exactly_the_limit_is_accepted() {
+        let server = start_echo(Limits::PRODUCTION);
+        let mut request = post_head(&format!("Content-Length: {MIB}\r\n"));
+        request.resize(request.len() + MIB, b'x');
+        let mut client = send(server.addr, &request);
+
+        let head = read_head(&client);
+        let mut body = [0; 7];
+        client.read_exact(&mut body).unwrap();
+
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert_eq!(&body, MIB.to_string().as_bytes());
+    }
+
+    #[test]
+    fn an_announced_body_above_the_limit_is_refused_unread() {
+        let server = start_echo(Limits::PRODUCTION);
+        for length in [MIB as u64 + 1, 1_000_000_000_000_000, u64::MAX - 2] {
+            // Nothing but the head is sent.
+            let client = send(
+                server.addr,
+                &post_head(&format!(
+                    "Content-Length: {length}\r\nExpect: 100-continue\r\n"
+                )),
+            );
+
+            assert_eq!(
+                status(&client),
+                "HTTP/1.1 413 Payload Too Large",
+                "{length}"
+            );
+        }
+        assert_eq!(
+            status(&send(server.addr, GET.as_bytes())),
+            "HTTP/1.1 200 OK"
+        );
+    }
+
+    /// hyper refuses a length it cannot represent while parsing the head, so
+    /// the server does not get to choose the answer.
+    #[test]
+    fn an_unrepresentable_body_length_is_refused_by_the_parser() {
+        let server = start_echo(Limits::PRODUCTION);
+        let client = send(
+            server.addr,
+            &post_head(&format!("Content-Length: {}\r\n", u64::MAX)),
+        );
+
+        assert_eq!(
+            status(&client),
+            "HTTP/1.1 431 Request Header Fields Too Large"
+        );
+        assert_eq!(
+            status(&send(server.addr, GET.as_bytes())),
+            "HTTP/1.1 200 OK"
+        );
+    }
+
+    #[test]
+    fn a_chunked_body_above_the_limit_is_refused() {
+        let server = start_echo(Limits::PRODUCTION);
+        let mut request = post_head("Transfer-Encoding: chunked\r\n");
+        // One byte too many, and nothing after it that would be left unread.
+        request.extend(format!("{:x}\r\n", MIB + 1).into_bytes());
+        request.resize(request.len() + MIB + 1, b'x');
+        let client = send(server.addr, &request);
+
+        assert_eq!(status(&client), "HTTP/1.1 413 Payload Too Large");
+        assert_eq!(
+            status(&send(server.addr, GET.as_bytes())),
+            "HTTP/1.1 200 OK"
+        );
+    }
+
+    #[test]
+    fn a_body_that_is_not_utf8_is_unreadable() {
+        let server = start_echo(Limits::PRODUCTION);
+        let mut request = post_head("Content-Length: 2\r\n");
+        request.extend([0xff, 0xfe]);
+
+        let client = send(server.addr, &request);
+
+        assert_eq!(status(&client), "HTTP/1.1 400 Bad Request");
+    }
+
+    #[test]
+    fn a_body_that_ends_early_is_unreadable() {
+        let server = start_echo(Limits::PRODUCTION);
+        for head_and_start in [
+            "Content-Length: 10\r\n\r\nabc",
+            "Transfer-Encoding: chunked\r\n\r\na\r\nabc",
+        ] {
+            let client = send(
+                server.addr,
+                format!("POST /a HTTP/1.1\r\nHost: pktflow\r\n{head_and_start}").as_bytes(),
+            );
+            client.shutdown(Shutdown::Write).unwrap();
+
+            assert_eq!(status(&client), "HTTP/1.1 400 Bad Request");
+        }
+    }
+
+    /// A request head of exactly `len` bytes, without the blank line that would
+    /// end it if `complete` is false.
+    fn head_of_len(len: usize, complete: bool) -> Vec<u8> {
+        let end: &[u8] = if complete { b"\r\n\r\n" } else { b"" };
+        let mut head = b"GET /a HTTP/1.1\r\nHost: pktflow\r\nX-Fill: ".to_vec();
+        head.resize(len - end.len(), b'x');
+        head.extend(end);
+        head
+    }
+
+    #[test]
+    fn a_head_above_the_limit_is_refused() {
+        let server = start_echo(Limits::PRODUCTION);
+        let fitting = send(server.addr, &head_of_len(64 * 1024, true));
+        assert_eq!(status(&fitting), "HTTP/1.1 200 OK");
+
+        // A head that arrives complete is measured, too.
+        let over = send(server.addr, &head_of_len(64 * 1024 + 1, true));
+        assert_eq!(
+            status(&over),
+            "HTTP/1.1 431 Request Header Fields Too Large"
+        );
+
+        // Unfinished, so that the server has read all of it when it gives up.
+        let client = send(server.addr, &head_of_len(64 * 1024, false));
+
+        assert_eq!(
+            status(&client),
+            "HTTP/1.1 431 Request Header Fields Too Large"
+        );
+    }
+
+    #[test]
+    fn more_headers_than_the_limit_are_refused() {
+        let server = start_echo(Limits::PRODUCTION);
+        for (count, expected) in [
+            (100, "HTTP/1.1 200 OK"),
+            (101, "HTTP/1.1 431 Request Header Fields Too Large"),
+        ] {
+            let headers = "X-Fill: x\r\n".repeat(count);
+            let client = send(
+                server.addr,
+                format!("GET /a HTTP/1.1\r\n{headers}\r\n").as_bytes(),
+            );
+            assert_eq!(status(&client), expected, "{count} headers");
+        }
+    }
+
+    #[test]
+    fn overlong_chunk_extensions_are_refused_and_the_connection_closed() {
+        let server = start_echo(Limits::PRODUCTION);
+        let mut request = post_head("Transfer-Encoding: chunked\r\n");
+        request.extend(b"1;");
+        request.resize(request.len() + 16 * 1024 + 1, b'x');
+
+        let client = send(server.addr, &request);
+
+        assert!(read_to_close(&client).starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    }
+
+    const SHORT: Duration = Duration::from_millis(200);
+
+    #[test]
+    fn connections_without_a_whole_head_are_closed_after_the_timeout() {
+        let server = start_echo(Limits {
+            header_timeout: SHORT,
+            ..Limits::PRODUCTION
+        });
+        let started_at = Instant::now();
+        let silent = connect(server.addr);
+        let unfinished = send(server.addr, b"GET /a HTTP/1.1\r\nHost: pkt");
+
+        assert_eq!(read_to_close(&silent), "");
+        assert_eq!(read_to_close(&unfinished), "");
+        assert!(started_at.elapsed() >= SHORT);
+    }
+
+    #[test]
+    fn an_idle_connection_is_closed_after_the_timeout() {
+        let server = start_echo(Limits {
+            // Long enough to cover a delayed test thread sending the request.
+            header_timeout: Duration::from_secs(1),
+            ..Limits::PRODUCTION
+        });
+        let client = send(server.addr, GET.as_bytes());
+        assert_eq!(status(&client), "HTTP/1.1 200 OK");
+
+        // Nothing but the body of the response follows.
+        assert_eq!(read_to_close(&client), "0");
+    }
+
+    #[test]
+    fn an_unfinished_body_times_out() {
+        let server = start_echo(Limits {
+            body_timeout: SHORT,
+            ..Limits::PRODUCTION
+        });
+        let client = send(
+            server.addr,
+            &[post_head("Content-Length: 10\r\n"), b"abc".to_vec()].concat(),
+        );
+
+        assert_eq!(status(&client), "HTTP/1.1 408 Request Timeout");
+    }
+
+    /// Nothing arrives for long enough to say that it is being held back.
+    const QUIET: Duration = Duration::from_millis(200);
+
+    #[test]
+    fn a_connection_above_the_limit_waits_for_a_free_slot() {
+        let (server, calls) = start(Limits {
+            max_connections: 2,
+            ..Limits::PRODUCTION
+        });
+        let first = send(server.addr, GET.as_bytes());
+        calls
+            .recv_timeout(TIMEOUT)
+            .unwrap()
+            .reply
+            .send(text(""))
+            .ok();
+        assert_eq!(status(&first), "HTTP/1.1 200 OK");
+        let _second = connect(server.addr);
+        let third = send(server.addr, GET.as_bytes());
+        assert!(calls.recv_timeout(QUIET).is_err(), "served above the limit");
+
+        drop(first);
+
+        let call = calls.recv_timeout(TIMEOUT).unwrap();
+        assert!(call.reply.send(text("")).is_ok());
+        assert_eq!(status(&third), "HTTP/1.1 200 OK");
+    }
+
+    /// Far more than the kernel buffers for a connection.
+    const HUGE_LEN: u64 = 64 << 20;
+
+    /// A sparse file of [`HUGE_LEN`] zeros, already unlinked.
+    fn huge_file(name: &str) -> File {
+        let path = std::env::temp_dir().join(format!("pktflow-test-{}-{name}", std::process::id()));
+        File::create(&path).unwrap().set_len(HUGE_LEN).unwrap();
+        let file = File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        file
+    }
+
+    #[test]
+    fn a_client_that_does_not_read_is_dropped_and_frees_its_slot() {
+        let (server, calls) = start(Limits {
+            write_stall_timeout: SHORT,
+            max_connections: 1,
+            ..Limits::PRODUCTION
+        });
+        let mut stuck = send(server.addr, GET.as_bytes());
+        let call = calls.recv_timeout(TIMEOUT).unwrap();
+        let reply = file_reply(huge_file("stuck"), HUGE_LEN);
+        assert!(call.reply.send(reply).is_ok());
+
+        let _next = send(server.addr, GET.as_bytes());
+
+        calls.recv_timeout(TIMEOUT).expect("the slot was not freed");
+        // What had been sent may still be read, but not the whole response.
+        let mut received = Vec::new();
+        let _ = stuck.read_to_end(&mut received);
+        assert!((received.len() as u64) < HUGE_LEN);
+    }
+
+    /// Reading `len` bytes of body slowly at first, a chunk per `pause` for
+    /// `slow_for`, and then as fast as possible.
+    #[derive(Clone, Copy)]
+    struct SlowReading {
+        len: u64,
+        pause: Duration,
+        slow_for: Duration,
+    }
+
+    /// Returns how much of the body came.
+    fn read_slowly_at_first(mut client: &TcpStream, reading: SlowReading) -> u64 {
+        assert_eq!(status(client), "HTTP/1.1 200 OK");
+        let mut chunk = vec![0; 128 * 1024];
+        let mut received = 0;
+        let started_at = Instant::now();
+        while received < reading.len {
+            if started_at.elapsed() < reading.slow_for {
+                thread::sleep(reading.pause);
+            }
+            match client.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => received += read as u64,
+            }
+        }
+        received
+    }
+
+    fn assert_not_cut_off_while_reading(limits: Limits, reply: HttpReply, reading: SlowReading) {
+        let (server, calls) = start(limits);
+        let client = send(server.addr, GET.as_bytes());
+        assert!(
+            calls
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .reply
+                .send(reply)
+                .is_ok()
+        );
+
+        assert_eq!(read_slowly_at_first(&client, reading), reading.len);
+    }
+
+    #[test]
+    fn a_client_that_reads_a_file_slowly_is_not_cut_off() {
+        // Long enough that a delayed test thread is not mistaken for a stalled
+        // client.
+        let stall = Duration::from_secs(1);
+        let limits = Limits {
+            write_stall_timeout: stall,
+            ..Limits::PRODUCTION
+        };
+        // Slow enough that the socket is not writable again within `stall`, and
+        // long enough to outlast it. The body is well beyond what the kernel
+        // buffers plus what is read meanwhile.
+        let reading = SlowReading {
+            len: 24 << 20,
+            pause: stall / 5,
+            slow_for: stall * 3 / 2,
+        };
+        let reply = file_reply(huge_file("slow"), reading.len);
+        assert_not_cut_off_while_reading(limits, reply, reading);
+    }
+
+    /// The server has the whole response buffered and is already waiting for
+    /// the next request; that wait must not end the connection.
+    #[test]
+    fn the_wait_for_the_next_request_does_not_cut_off_a_response() {
+        // Long enough to cover a delayed test thread sending the request.
+        let header_timeout = Duration::from_secs(1);
+        let limits = Limits {
+            header_timeout,
+            ..Limits::PRODUCTION
+        };
+        let reading = SlowReading {
+            len: HUGE_LEN,
+            pause: header_timeout / 10,
+            slow_for: header_timeout * 5 / 4,
+        };
+        let reply = text(vec![b'x'; HUGE_LEN as usize]);
+        assert_not_cut_off_while_reading(limits, reply, reading);
+    }
+
+    #[test]
+    fn a_panic_while_handling_a_request_is_answered_500() {
+        let (server, calls) = start(Limits::PRODUCTION);
+        let other = send(server.addr, GET.as_bytes());
+        let pending = calls.recv_timeout(TIMEOUT).unwrap();
+        let client = send(server.addr, GET.as_bytes());
+
+        // Dropping the reply makes the handler panic.
+        drop(calls.recv_timeout(TIMEOUT).unwrap());
+
+        let head = read_head(&client);
+        assert!(
+            head.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+            "{head}"
+        );
+        assert!(pending.reply.send(text("")).is_ok());
+        assert_eq!(status(&other), "HTTP/1.1 200 OK");
+        let next = send(server.addr, GET.as_bytes());
+        assert!(
+            calls
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .reply
+                .send(text(""))
+                .is_ok()
+        );
+        assert_eq!(status(&next), "HTTP/1.1 200 OK");
+    }
+
+    /// hyper drops a request being handled if, say, its connection fails to
+    /// take the `100 Continue`. The command may still wait for the daemon.
+    #[test]
+    fn a_request_dropped_by_its_connection_keeps_the_slot_until_handled() {
+        let (calls_tx, calls) = mpsc::channel();
+        let permits = Arc::new(Semaphore::new(1));
+        let slot = Arc::new(Arc::clone(&permits).try_acquire_owned().unwrap());
+        let uri = Uri::from_static("/a");
+        let runtime = new_runtime().unwrap();
+        runtime.block_on(async {
+            let handler = Arc::new(Test(calls_tx));
+            let request = handle(handler, slot, Method::GET, uri, String::new());
+            assert!(tokio::time::timeout(QUIET, request).await.is_err());
+
+            assert_eq!(permits.available_permits(), 0, "freed while handling");
+
+            let call = calls.try_recv().unwrap();
+            assert!(call.reply.send(text("")).is_ok());
+            let freed = tokio::time::timeout(TIMEOUT, permits.acquire()).await;
+            assert!(freed.is_ok(), "not freed after handling");
+        });
+    }
+
+    /// Closes the connection with a reset instead of an orderly shutdown.
+    fn reset(stream: TcpStream) {
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: the descriptor is open, and the option value is a `linger`
+        // of the length passed.
+        let result = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const linger).cast(),
+                size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(result, 0);
+    }
+
+    #[test]
+    fn disconnecting_at_once_does_not_let_requests_pile_up() {
+        let (server, calls) = start(Limits {
+            max_connections: 3,
+            ..Limits::PRODUCTION
+        });
+        for attempt in 0..30 {
+            let client = send(server.addr, GET.as_bytes());
+            if attempt % 2 == 0 {
+                reset(client);
+            }
+        }
+
+        // Unanswered, as if the daemon loop were busy. Those that were not
+        // reset are enough to fill every slot.
+        let _waiting: Vec<Call> = (0..3)
+            .map(|_| calls.recv_timeout(TIMEOUT).expect("too few requests"))
+            .collect();
+        assert!(calls.recv_timeout(QUIET).is_err(), "too many requests");
+    }
+
+    #[test]
+    fn stopping_closes_idle_connections_at_once() {
+        // Far longer than stopping takes even on an overloaded machine.
+        let shutdown_grace = Duration::from_secs(10);
+        let (server, calls) = start(Limits {
+            shutdown_grace,
+            ..Limits::PRODUCTION
+        });
+        // First, so that it has been accepted once the next one is answered.
+        let silent = connect(server.addr);
+        let kept_alive = send(server.addr, GET.as_bytes());
+        let call = calls.recv_timeout(TIMEOUT).unwrap();
+        assert!(call.reply.send(text("")).is_ok());
+        assert_eq!(status(&kept_alive), "HTTP/1.1 200 OK");
+
+        let stopped_at = Instant::now();
+        server.stop.signal();
+        server.ended.recv_timeout(TIMEOUT).unwrap();
+
+        assert!(stopped_at.elapsed() < shutdown_grace / 2);
+        assert_eq!(read_to_close(&kept_alive), "");
+        assert_eq!(read_to_close(&silent), "");
+    }
+
+    #[test]
+    fn stopping_is_prompt_while_waiting_for_a_free_slot() {
+        // Far longer than stopping takes even on an overloaded machine.
+        let shutdown_grace = Duration::from_secs(10);
+        let (server, calls) = start(Limits {
+            shutdown_grace,
+            max_connections: 1,
+            ..Limits::PRODUCTION
+        });
+        let _served = send(server.addr, GET.as_bytes());
+        let call = calls.recv_timeout(TIMEOUT).unwrap();
+        assert!(call.reply.send(text("")).is_ok());
+        let _waiting = send(server.addr, GET.as_bytes());
+
+        let stopped_at = Instant::now();
+        server.stop.signal();
+        server.ended.recv_timeout(TIMEOUT).unwrap();
+
+        assert!(stopped_at.elapsed() < shutdown_grace / 2);
+    }
+
+    /// A named pipe, already unlinked, and a handle to write to it. Reading it
+    /// blocks until something is written.
+    fn stuck_file(name: &str) -> (File, File) {
+        let path = std::env::temp_dir().join(format!("pktflow-test-{}-{name}", std::process::id()));
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        // Open for both, so that neither opening waits for a peer.
+        let file = File::options().read(true).write(true).open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let writer = file.try_clone().unwrap();
+        (file, writer)
+    }
+
+    #[test]
+    fn a_file_read_that_hangs_does_not_hold_up_shutdown() {
+        let (server, calls) = start(Limits {
+            shutdown_grace: SHORT,
+            ..Limits::PRODUCTION
+        });
+        let client = send(server.addr, GET.as_bytes());
+        let (file, mut writer) = stuck_file("fifo");
+        let call = calls.recv_timeout(TIMEOUT).unwrap();
+        assert!(call.reply.send(file_reply(file, 10)).is_ok());
+        assert_eq!(status(&client), "HTTP/1.1 200 OK");
+
+        let stopped_at = Instant::now();
+        server.stop.signal();
+        let ended = server.ended.recv_timeout(TIMEOUT);
+        let took = stopped_at.elapsed();
+        // Releases the blocked thread either way.
+        writer.write_all(b"0123456789").unwrap();
+
+        ended.expect("shutdown waited for the read");
+        // Little more than the grace period: nothing waits for the read.
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// A capture may still be growing when it is downloaded. hyper would cut
+    /// a longer body off at the announced length, so this asks the body itself.
+    #[test]
+    fn a_file_body_ends_at_its_announced_length() {
+        const CHUNK: usize = FILE_CHUNK_LEN as usize;
+        let len = 2 * CHUNK + 100;
+        let content: Vec<u8> = (0..len + CHUNK).map(|i| (i % 251) as u8).collect();
+        let file = temp_file("growing", &content);
+        new_runtime().unwrap().block_on(async {
+            let mut body = FileBody {
+                file: tokio::fs::File::from_std(file),
+                remaining: len as u64,
+            };
+            let mut received = Vec::new();
+            while received.len() < len {
+                assert_eq!(
+                    body.size_hint().exact(),
+                    Some((len - received.len()) as u64)
+                );
+                let frame = body.frame().await.expect("ended early").unwrap();
+                received.extend_from_slice(frame.data_ref().unwrap());
+                assert!(received.len() <= len, "more than announced");
+            }
+
+            assert!(received == content[..len], "wrong content");
+            assert_eq!(body.size_hint().exact(), Some(0));
+            assert!(body.is_end_stream());
+            assert!(body.frame().await.is_none());
+        });
+    }
+
+    /// A request body of which nothing ever arrives.
+    struct Endless;
+
+    impl HttpBody for Endless {
+        type Data = Bytes;
+        type Error = hyper::Error;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<hyper::Result<Frame<Bytes>>>> {
+            Poll::Pending
+        }
+    }
+
+    /// A client can send fast enough for hyper to use up the task's
+    /// cooperative budget in every poll, before the timeout is looked at.
+    #[test]
+    fn the_body_timeout_fires_without_any_cooperative_budget_left() {
+        let (calls_tx, _calls) = mpsc::channel();
+        let permits = Arc::new(Semaphore::new(1));
+        let slot = Arc::new(permits.try_acquire_owned().unwrap());
+        let limits = Limits {
+            body_timeout: SHORT,
+            ..Limits::PRODUCTION
+        };
+        new_runtime().unwrap().block_on(async {
+            let handler = Arc::new(Test(calls_tx));
+            let request = Request::new(Endless);
+            let mut answered = std::pin::pin!(answer(request, handler, limits, slot));
+            let starved = std::future::poll_fn(|cx| {
+                while has_budget_remaining() {
+                    let _ = std::pin::pin!(consume_budget()).poll(cx);
+                }
+                cx.waker().wake_by_ref();
+                answered.as_mut().poll(cx)
+            });
+
+            // This one still fires: the budget is there when it is polled first.
+            let outcome = tokio::time::timeout(TIMEOUT, starved).await;
+
+            let Ok(Ok(response)) = outcome else {
+                panic!("the request was not given up on");
+            };
+            assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        });
+    }
+
+    #[test]
+    fn a_body_trickling_in_times_out_as_a_whole() {
+        let server = start_echo(Limits {
+            body_timeout: SHORT,
+            ..Limits::PRODUCTION
+        });
+        let client = send(server.addr, &post_head("Content-Length: 1000\r\n"));
+        let mut writer = client.try_clone().unwrap();
+        // Never silent for as long as the timeout; ends once the server has
+        // closed the connection.
+        thread::spawn(move || {
+            while writer.write_all(b"x").is_ok() {
+                thread::sleep(SHORT / 4);
+            }
+        });
+
+        assert_eq!(status(&client), "HTTP/1.1 408 Request Timeout");
+        let _ = client.shutdown(Shutdown::Both);
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_part_way_is_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = connect(listener.local_addr().unwrap());
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        // Reads a part while a write is pending, and then nothing more.
+        let reading = thread::spawn(move || {
+            thread::sleep(SHORT / 2);
+            peer.read_exact(&mut vec![0; MIB]).unwrap();
+            peer
+        });
+
+        // The deadline is kept off the runtime: waking the task for it would
+        // poll the guard, and hide a timer nothing else would wake.
+        let (failed_tx, failed) = mpsc::channel();
+        thread::spawn(move || {
+            let error = new_runtime().unwrap().block_on(async {
+                let stream = tokio::net::TcpStream::from_std(stream).unwrap();
+                // Not SHORT: a reader delayed beyond the limit would find the
+                // connection reset before it has read its part.
+                let mut guard = GuardedStream::new(stream, Duration::from_secs(1));
+                let chunk = vec![0; 64 * 1024];
+                loop {
+                    let write = |cx: &mut Context<'_>| Pin::new(&mut guard).poll_write(cx, &chunk);
+                    if let Err(e) = std::future::poll_fn(write).await {
+                        break e;
+                    }
+                }
+            });
+            let _ = failed_tx.send(error);
+        });
+        let peer = reading.join().unwrap();
+
+        let error = failed
+            .recv_timeout(TIMEOUT)
+            .expect("the stalled write was not given up on");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(peer);
+    }
+
+    fn set_send_buffer(stream: &tokio::net::TcpStream, len: libc::c_int) {
+        // SAFETY: the descriptor is open, and the option value is an int of the
+        // length passed.
+        let result = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const len).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(result, 0);
+    }
+
+    /// Writes until the socket takes no more for now.
+    async fn fill(guarded: &mut GuardedStream) -> io::Result<()> {
+        let chunk = vec![0; 64 * 1024];
+        std::future::poll_fn(|cx| {
+            loop {
+                match Pin::new(&mut *guarded).poll_write(cx, &chunk) {
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Ready(Ok(())),
+                }
+            }
+        })
+        .await
+    }
+
+    /// A stall ends with the next write: a later one is timed and measured
+    /// anew.
+    #[test]
+    fn a_write_that_succeeds_ends_the_stall() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = connect(listener.local_addr().unwrap());
+        peer.set_nonblocking(true).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+
+        new_runtime().unwrap().block_on(async {
+            let stream = tokio::net::TcpStream::from_std(stream).unwrap();
+            // A short send queue during the first stall and a long one during
+            // the second, so that comparing across them would show no progress.
+            set_send_buffer(&stream, 16 * 1024);
+            let mut guarded = GuardedStream::new(stream, SHORT);
+            fill(&mut guarded).await.unwrap();
+            let mut drained = vec![0; 64 * 1024];
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                while matches!(peer.read(&mut drained), Ok(1..)) {}
+                sleep(Duration::from_millis(1)).await;
+                let written = std::future::poll_fn(|cx| {
+                    Poll::Ready(Pin::new(&mut guarded).poll_write(cx, &[0]))
+                })
+                .await;
+                if let Poll::Ready(written) = written {
+                    written.unwrap();
+                    break;
+                }
+                assert!(Instant::now() < deadline, "never writable again");
+            }
+            sleep(SHORT * 2).await;
+            set_send_buffer(&guarded.stream, 4 << 20);
+            // Filled past the guard, until it stays full: the queue is then long
+            // and no longer changing when the guard measures it.
+            let chunk = vec![0; 64 * 1024];
+            loop {
+                while guarded.stream.try_write(&chunk).is_ok() {}
+                sleep(Duration::from_millis(20)).await;
+                if guarded.stream.try_write(&chunk).is_err() {
+                    break;
+                }
+            }
+
+            let written = std::future::poll_fn(|cx| {
+                Poll::Ready(Pin::new(&mut guarded).poll_write(cx, &chunk))
+            })
+            .await;
+
+            assert!(
+                written.is_pending(),
+                "the earlier stall was still being timed: {written:?}"
+            );
+        });
+    }
+
+    /// What a client given up on has not taken must not stay in the kernel,
+    /// which after an orderly close would go on trying to deliver it.
+    #[test]
+    fn a_client_given_up_on_is_reset() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = connect(listener.local_addr().unwrap());
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+
+        new_runtime().unwrap().block_on(async {
+            let stream = tokio::net::TcpStream::from_std(stream).unwrap();
+            let mut guarded = GuardedStream::new(stream, SHORT);
+            let chunk = vec![0; 64 * 1024];
+            let writing = async {
+                loop {
+                    let write =
+                        |cx: &mut Context<'_>| Pin::new(&mut guarded).poll_write(cx, &chunk);
+                    if let Err(e) = std::future::poll_fn(write).await {
+                        break e;
+                    }
+                }
+            };
+            let error = tokio::time::timeout(TIMEOUT, writing)
+                .await
+                .expect("the stalled write was not given up on");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        });
+
+        let end = peer.read_to_end(&mut Vec::new()).map_err(|e| e.kind());
+
+        assert_eq!(end.err(), Some(io::ErrorKind::ConnectionReset));
+    }
+
+    /// Closing a socket with unread input resets the connection, unless the
+    /// sending side was shut down first.
+    #[test]
+    fn unread_input_does_not_turn_the_end_of_a_response_into_a_reset() {
+        let server = start_echo(Limits::PRODUCTION);
+        let mut request = post_head(&format!("Content-Length: {}\r\n", MIB + 1));
+        request.resize(request.len() + 200_000, b'x');
+        let mut client = connect(server.addr);
+        // The server may answer and close before it has all been taken.
+        let _ = client.write_all(&request);
+
+        assert!(read_to_close(&client).starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+    }
+
+    #[test]
+    fn the_reason_a_body_is_unreadable_includes_its_cause() {
+        let server = start_echo(Limits::PRODUCTION);
+        let client = send(
+            server.addr,
+            &[post_head("Content-Length: 10\r\n"), b"abc".to_vec()].concat(),
+        );
+        client.shutdown(Shutdown::Write).unwrap();
+
+        let response = read_to_close(&client);
+
+        assert!(
+            response.contains("end of file before message length reached"),
+            "{response}"
+        );
+    }
+
+    #[test]
+    fn one_read_takes_no_more_than_the_cap_and_loses_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = connect(listener.local_addr().unwrap());
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let sent: Vec<u8> = (0..32 * 1024).map(|i| (i % 251) as u8).collect();
+        // Queued in full, and then the end of the stream.
+        peer.write_all(&sent).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+
+        new_runtime().unwrap().block_on(async {
+            let stream = tokio::net::TcpStream::from_std(stream).unwrap();
+            let mut guarded = GuardedStream::new(stream, TIMEOUT);
+            let mut received = Vec::new();
+            // Room for far more than the cap, and for less.
+            for space in [sent.len(), 100].into_iter().cycle() {
+                let mut chunk = vec![0; space];
+                let mut buf = ReadBuf::new(&mut chunk);
+                let read = |cx: &mut Context<'_>| Pin::new(&mut guarded).poll_read(cx, &mut buf);
+                std::future::poll_fn(read).await.unwrap();
+                if buf.filled().is_empty() {
+                    break;
+                }
+                // A literal, so that raising [`READ_CAP`] does not pass unnoticed.
+                assert!(buf.filled().len() <= 4096, "{}", buf.filled().len());
+                received.extend_from_slice(buf.filled());
+            }
+            assert!(received == sent, "lost or reordered");
+        });
+    }
+
+    #[test]
+    fn a_file_read_that_hangs_does_not_stall_other_downloads() {
+        let (server, calls) = start(Limits::PRODUCTION);
+        let stuck = send(server.addr, GET.as_bytes());
+        let (file, mut writer) = stuck_file("fifo-beside");
+        let call = calls.recv_timeout(TIMEOUT).unwrap();
+        assert!(call.reply.send(file_reply(file, 10)).is_ok());
+        assert_eq!(status(&stuck), "HTTP/1.1 200 OK");
+
+        let mut other = send(server.addr, GET.as_bytes());
+        let call = calls.recv_timeout(TIMEOUT).unwrap();
+        let file = temp_file("beside", b"0123456789");
+        assert!(call.reply.send(file_reply(file, 10)).is_ok());
+        assert_eq!(status(&other), "HTTP/1.1 200 OK");
+        let mut body = [0; 10];
+        let received = other.read_exact(&mut body);
+        // Releases the blocked thread either way.
+        writer.write_all(b"0123456789").unwrap();
+
+        received.expect("the other download waited for the stuck one");
+        assert_eq!(&body, b"0123456789");
+    }
+
+    #[test]
+    fn a_client_that_closed_its_sending_side_still_gets_the_answer() {
+        let (server, calls) = start(Limits::PRODUCTION);
+        let client = send(server.addr, GET.as_bytes());
+        let call = calls.recv_timeout(TIMEOUT).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        // Lets the server see the end of the stream while the request is
+        // being handled.
+        thread::sleep(Duration::from_millis(100));
+
+        assert!(
+            call.reply.send(text("done")).is_ok(),
+            "handling was aborted"
+        );
+
+        assert!(read_to_close(&client).ends_with("\r\n\r\ndone"));
+    }
+}
