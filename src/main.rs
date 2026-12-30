@@ -19,7 +19,7 @@ use crate::{
     config::Config,
     log::LogShutdown,
     worker::{
-        StopFlag,
+        PauseFlag, StopFlag,
         log::LogWorker,
         pcap::PcapWorker,
         rx::RxWorker,
@@ -177,7 +177,16 @@ fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
     run_workers(
         backend,
         capture,
-        |stop| TxWorker::new(tx_port.clone(), tx_patterns, stop, tx_counters.clone()),
+        |stop| {
+            // One-shot mode has no way to pause, so nobody sets the flag.
+            TxWorker::new(
+                tx_port.clone(),
+                tx_patterns,
+                stop,
+                PauseFlag::new(),
+                tx_counters.clone(),
+            )
+        },
         |stop| RxWorker::new(rx_port.clone(), stop, rx_counters.clone()),
         || rx_port.write().unwrap().disable_capture(),
     )?;

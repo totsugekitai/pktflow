@@ -1,6 +1,6 @@
 use std::{
     sync::{Arc, RwLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -10,7 +10,7 @@ use crate::{
     backend::{Port, Worker},
     proto::stream::Rate,
     signal,
-    worker::{StopFlag, stats::PortCounters},
+    worker::{PauseFlag, StopFlag, stats::PortCounters},
 };
 
 const BURST_LEN: usize = 16;
@@ -48,6 +48,11 @@ impl Pacer {
         };
         self.sent += granted;
         granted
+    }
+
+    /// Takes `paused` out of the time that accrues credit.
+    fn skip(&mut self, paused: Duration) {
+        self.start += paused;
     }
 }
 
@@ -167,6 +172,7 @@ pub struct TxWorker<P: Port> {
     port: Arc<RwLock<P>>,
     patterns: Vec<TxPattern>,
     stop: StopFlag,
+    pause: PauseFlag,
     counters: Arc<PortCounters>,
 }
 
@@ -175,19 +181,21 @@ impl<P: Port> TxWorker<P> {
         port: Arc<RwLock<P>>,
         patterns: Vec<TxPattern>,
         stop: StopFlag,
+        pause: PauseFlag,
         counters: Arc<PortCounters>,
     ) -> Self {
         Self {
             port,
             patterns,
             stop,
+            pause,
             counters,
         }
     }
 
     /// Sends one pattern at its rate until its count is used up or
-    /// `interrupted` returns `true`, adding the frames really sent to
-    /// `total` (also when it fails part way).
+    /// `interrupted` returns `true`, holding back while paused. Adds the frames
+    /// really sent to `total` (also when it fails part way).
     fn send_pattern(
         &self,
         pattern: &TxPattern,
@@ -196,12 +204,23 @@ impl<P: Port> TxWorker<P> {
     ) -> Result<Outcome> {
         let mut pacer = pacer_for(pattern);
         let mut progress = Progress::new(pattern.count);
+        // When the pause now in progress was first seen.
+        let mut paused_since: Option<Instant> = None;
         loop {
             if progress.remaining == Some(0) {
                 return Ok(Outcome::Completed);
             }
             if interrupted() {
                 return Ok(Outcome::Interrupted);
+            }
+            if self.pause.is_paused() {
+                paused_since.get_or_insert_with(Instant::now);
+                std::hint::spin_loop();
+                continue;
+            }
+            // Or the frames of the time spent paused would go out in a burst.
+            if let Some(since) = paused_since.take() {
+                pacer.skip(since.elapsed());
             }
             let n = pacer.grant(progress.want()) as usize;
             if n == 0 {
@@ -280,6 +299,9 @@ mod tests {
         /// Signaled while a burst is being sent, like a stop requested
         /// during a run.
         stop_on_send: Option<StopFlag>,
+        /// Set while a burst is being sent, like a pause requested during a
+        /// run.
+        pause_on_send: Option<PauseFlag>,
     }
 
     impl Port for FakePort {
@@ -300,6 +322,9 @@ mod tests {
             if let Some(stop) = &self.stop_on_send {
                 stop.signal();
             }
+            if let Some(pause) = &self.pause_on_send {
+                pause.pause();
+            }
             Ok(frames.len().min(self.accepts))
         }
         fn recv_frames(&mut self, _on_frame: &mut dyn FnMut(&[u8])) -> Result<usize> {
@@ -319,6 +344,7 @@ mod tests {
             Arc::new(RwLock::new(port)),
             Vec::new(),
             StopFlag::new(),
+            PauseFlag::new(),
             Arc::new(PortCounters::new()),
         )
     }
@@ -523,6 +549,121 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_worker_resumes_with_the_next_frame_of_the_cycle() {
+        let worker = worker(BURST_LEN);
+        worker.port.write().unwrap().pause_on_send = Some(worker.pause.clone());
+        let flow_counters = Arc::new(PortCounters::new());
+        let pattern = three_frames(TxCount::Fixed(20), flow_counters.clone());
+        let calls = std::cell::Cell::new(0);
+        // Resumes on the fifth check, and gives up if the loop does not end.
+        let interrupted = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 5 {
+                assert_eq!(offered_frames(&worker), cycle_of(BURST_LEN as u8));
+                worker.pause.resume();
+            }
+            calls.get() > 100
+        };
+        let mut total = 0;
+
+        let outcome = worker
+            .send_pattern(&pattern, &mut total, interrupted)
+            .unwrap();
+
+        assert_eq!(outcome, Outcome::Completed);
+        assert!(calls.get() >= 5, "completed while paused");
+        assert_eq!(total, 20);
+        assert_eq!(offered_frames(&worker), cycle_of(20));
+        assert_eq!(flow_counters.snapshot().tx_frames, 20);
+    }
+
+    #[test]
+    fn a_resumed_rate_limited_pattern_goes_on_at_its_rate_without_a_burst() {
+        let worker = worker(BURST_LEN);
+        worker.port.write().unwrap().pause_on_send = Some(worker.pause.clone());
+        let mut pattern = three_frames(TxCount::Fixed(20), Arc::new(PortCounters::new()));
+        pattern.rate = Some(Rate::Pps(10));
+        let calls = std::cell::Cell::new(0);
+        // When the pause ended, and the frames sent until then.
+        let resumed = std::cell::Cell::new(None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // The port pauses the worker at its first burst. Stops at the first
+        // burst after the resume.
+        let interrupted = || {
+            calls.set(calls.get() + 1);
+            let sent = offered_frames(&worker).len();
+            match calls.get() {
+                // Five frame intervals, so that five frames go out first.
+                1 => std::thread::sleep(Duration::from_millis(500)),
+                // Four intervals, several checks into the pause.
+                4 => std::thread::sleep(Duration::from_millis(400)),
+                6 => {
+                    resumed.set(Some((Instant::now(), sent)));
+                    worker.pause.resume();
+                }
+                _ => {}
+            }
+            resumed.get().is_some_and(|(_, before)| sent > before) || Instant::now() > deadline
+        };
+        let mut total = 0;
+
+        let outcome = worker
+            .send_pattern(&pattern, &mut total, interrupted)
+            .unwrap();
+
+        assert_eq!(outcome, Outcome::Interrupted);
+        let (resumed_at, before) = resumed.get().expect("never resumed");
+        let waited = resumed_at.elapsed();
+        let next = offered_frames(&worker).len() - before;
+        assert!(before >= 5, "sent {before} frames before the pause");
+        // The frames of the four paused intervals must not go out at once.
+        assert!((1..=2).contains(&next), "sent {next} frames after resuming");
+        // The next frame is due within one interval of 100 ms. Counting the
+        // rate from the resume would hold it back for over 500 ms.
+        assert!(waited < Duration::from_millis(400), "waited {waited:?}");
+    }
+
+    #[test]
+    fn a_paused_pattern_is_interrupted_without_handing_over_more() {
+        let worker = worker(BURST_LEN);
+        worker.pause.pause();
+        let pattern = three_frames(TxCount::Fixed(20), Arc::new(PortCounters::new()));
+        let mut total = 0;
+
+        let outcome = worker
+            .send_pattern(&pattern, &mut total, interrupted_after(3))
+            .unwrap();
+
+        assert_eq!(outcome, Outcome::Interrupted);
+        assert_eq!(total, 0);
+        assert_eq!(offered_frames(&worker), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn a_stop_flag_ends_a_paused_worker() {
+        if !in_own_process("a_stop_flag_ends_a_paused_worker") {
+            return;
+        }
+        let worker = worker_with_20_frames();
+        worker.pause.pause();
+        let (port, stop) = (worker.port.clone(), worker.stop.clone());
+        let (ended, end) = std::sync::mpsc::channel();
+        // Not joined: a worker that ignores the stop flag never returns.
+        std::thread::spawn(move || {
+            worker.run();
+            // The receiver is gone only if the test has already failed.
+            let _ = ended.send(());
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        stop.signal();
+
+        end.recv_timeout(Duration::from_secs(5))
+            .expect("the paused worker did not end");
+
+        assert!(port.read().unwrap().offered.is_empty());
+    }
+
+    #[test]
     fn credit_accrues_with_time() {
         assert_eq!(credit(0.0, 100.0, 0), 0);
         assert_eq!(credit(1.0, 100.0, 0), 100);
@@ -544,6 +685,50 @@ mod tests {
     fn unpaced_grant_passes_want_through() {
         let mut pacer = Pacer::new(None);
         assert_eq!(pacer.grant(16), 16);
+        assert_eq!(pacer.grant(16), 16);
+    }
+
+    /// A pacer at 1 pps that started 10 s ago and has sent 4 frames.
+    fn pacer_10_s_old() -> Pacer {
+        Pacer {
+            start: Instant::now().checked_sub(Duration::from_secs(10)).unwrap(),
+            sent: 4,
+            ..Pacer::new(Some(1.0))
+        }
+    }
+
+    #[test]
+    fn a_pause_accrues_no_credit() {
+        for paused in [Duration::ZERO, Duration::from_secs(60)] {
+            let mut pacer = Pacer::new(Some(1.0));
+            pacer.start = pacer.start.checked_sub(paused).unwrap();
+            pacer.skip(paused);
+            assert_eq!(pacer.grant(16), 0, "paused {paused:?}");
+        }
+        let mut pacer = Pacer::new(Some(1.0));
+        pacer.skip(Duration::from_secs(60));
+        assert_eq!(pacer.grant(16), 0);
+    }
+
+    #[test]
+    fn credit_outstanding_at_a_pause_is_kept() {
+        let mut pacer = pacer_10_s_old();
+        pacer.skip(Duration::from_secs(4));
+        assert_eq!(pacer.grant(16), 2);
+    }
+
+    #[test]
+    fn several_pauses_add_up() {
+        let mut pacer = pacer_10_s_old();
+        pacer.skip(Duration::from_secs(3));
+        pacer.skip(Duration::from_secs(2));
+        assert_eq!(pacer.grant(16), 1);
+    }
+
+    #[test]
+    fn a_pause_does_not_limit_an_unpaced_pacer() {
+        let mut pacer = Pacer::new(None);
+        pacer.skip(Duration::from_secs(60));
         assert_eq!(pacer.grant(16), 16);
     }
 }

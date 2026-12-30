@@ -30,6 +30,31 @@ impl StopFlag {
     }
 }
 
+/// Holds back the Tx worker that shares it through a clone for as long as it
+/// is set. Unlike a [`StopFlag`] it can be cleared again.
+#[derive(Clone, Default)]
+pub struct PauseFlag(Arc<AtomicBool>);
+
+impl PauseFlag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns whether this changed the state.
+    pub fn pause(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+
+    /// Returns whether this changed the state.
+    pub fn resume(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,5 +66,26 @@ mod tests {
         assert!(!clone.is_signaled());
         flag.signal();
         assert!(clone.is_signaled());
+    }
+
+    #[test]
+    fn pause_flag_is_set_and_cleared_through_clones() {
+        let flag = PauseFlag::new();
+        let clone = flag.clone();
+        assert!(!clone.is_paused());
+        flag.pause();
+        assert!(clone.is_paused());
+        clone.resume();
+        assert!(!flag.is_paused());
+    }
+
+    #[test]
+    fn pausing_and_resuming_tell_whether_the_state_changed() {
+        let flag = PauseFlag::new();
+        assert!(!flag.resume());
+        assert!(flag.pause());
+        assert!(!flag.pause());
+        assert!(flag.resume());
+        assert!(!flag.resume());
     }
 }

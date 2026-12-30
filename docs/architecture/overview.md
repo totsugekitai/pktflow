@@ -25,7 +25,7 @@ pktflow is one process with two modes. One-shot mode sends the streams of a conf
 | `src/log.rs` | Installs the `tracing` subscriber, which formats records and queues them |
 | `src/signal.rs` | SIGINT handler and its process-wide flag |
 | `src/proto/` | Wire formats: parsing, building, and dumping frames. No I/O |
-| `src/worker/` | Long-running loops, one per lcore, and the counters and stop flags shared with them |
+| `src/worker/` | Long-running loops, one per lcore, and the counters and the stop and pause flags shared with them |
 | `src/backend/mod.rs` | The traits `Backend`, `Port`, and `Worker`: packet I/O at the level of frames |
 | `src/backend/dpdk/` | The DPDK implementation: EAL, lcores, ports, queues, mempools, mbufs, pcapng |
 | `src/backend/dpdk/adapter/` | C wrapper around DPDK. `dpdk_api.h` is the only header Rust sees |

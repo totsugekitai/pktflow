@@ -9,7 +9,7 @@ The `lcores` setting lists the cores DPDK may use. One of them becomes the EAL m
 | Main lcore | Startup, then waiting for the workers | The daemon loop |
 | Log worker | 1 | 1 |
 | Rx worker | 1 | 1 per configured port |
-| Tx worker | 1 | 1 per transmitting port |
+| Tx worker | 1 | 1 per transmitting or paused port |
 | Capture worker | 1 if `[capture]` is set | 1 per running capture |
 
 One-shot mode therefore needs 4 lcores, or 5 with a capture. In daemon mode, the lcore of a finished worker is reclaimed before the next command runs. If no lcore is free, starting a worker fails with `No available lcore`.
@@ -41,6 +41,7 @@ The daemon loop executes commands one at a time, which keeps every control call 
 
 - A port is an `Arc<RwLock<Port>>`. Sending and receiving both take the write lock for one burst, so the Tx and Rx workers of the same port take turns.
 - Workers are stopped through a `StopFlag`, which they check between bursts. SIGINT sets a process-wide flag that Tx and Rx workers and the daemon loop also check.
+- A Tx worker is paused through a `PauseFlag`, checked at the same point. It stays on its lcore and spins, which keeps its position in the flow, and its pacer accrues no credit meanwhile. The daemon loop does not reap a paused worker, even if it has just finished: its flows would then count as stopped, and a resume would send them again.
 - The capture worker has no flag. It finishes once the capture is detached from the port and the queue is empty.
 
 ## Startup

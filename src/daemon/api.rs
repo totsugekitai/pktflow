@@ -239,6 +239,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::daemon::otg::model::TransmitState;
 
     /// Generous bound for anything that must not block.
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -777,6 +778,29 @@ mod tests {
             panic!("expected FlowTransmit");
         };
         assert_eq!(flow_names, vec!["f1".to_string()]);
+    }
+
+    #[test]
+    fn routes_control_state_flow_transmit_pause_and_resume() {
+        for (state, expected) in [
+            ("pause", TransmitState::Pause),
+            ("resume", TransmitState::Resume),
+        ] {
+            let body = format!(
+                r#"{{"choice": "traffic", "traffic": {{"choice": "flow_transmit", "flow_transmit": {{"flow_names": ["f1", "f2"], "state": "{state}"}}}}}}"#
+            );
+            let cmd = route(&Method::POST, &["control", "state"], &body)
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            let Command::SetControlState(ControlAction::FlowTransmit {
+                flow_names,
+                state: parsed,
+            }) = cmd
+            else {
+                panic!("{state}: expected FlowTransmit");
+            };
+            assert_eq!(flow_names, ["f1", "f2"], "{state}");
+            assert_eq!(parsed, expected, "{state}");
+        }
     }
 
     #[test]
