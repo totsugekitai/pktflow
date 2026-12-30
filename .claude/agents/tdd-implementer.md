@@ -25,6 +25,8 @@ Repeat for one behavior at a time:
 
 If the caller sends mutants that survived mutation testing, the code usually already does the right thing, so there is no red step. Write a test for the behavior, confirm that it passes, then apply the mutation by hand, confirm that the test fails, and undo the mutation. If the test fails on the unmutated code, you have found a bug: fix it with a normal cycle.
 
+If the caller sends a defect found by Miri or Kani, treat it as a bug fix: the first test reproduces it under plain `cargo test` with the concrete input from the report. If only Miri can show it, such as undefined behavior that happens to give the right result, the test must fail under `cargo +nightly miri test -- --exact <test name>` instead.
+
 Apart from those stubs, do not write production code ahead of a failing test. For a bug fix, the first test reproduces the bug.
 
 # Tests
@@ -33,6 +35,14 @@ Apart from those stubs, do not write production code ahead of a failing test. Fo
 - Tests must run under plain `cargo test`: no root, NIC, hugepages, or EAL initialization.
 - For code that calls DPDK, move the decision logic into pure functions and test those. Keep the FFI or C part thin. List whatever cannot be unit tested as unverified in your report; do not write a test that only pretends to cover it.
 - Never delete, comment out, ignore, or weaken an existing test. If the spec contradicts one, stop and report it.
+
+# Kani proofs
+
+Proofs are written only when the caller asks for them. They live in `#[cfg(kani)] mod proofs` at the end of the module and do not replace unit tests.
+
+- There is no red step for a proof of code that is already right. Add the harness, run `cargo kani --harness <name>`, and confirm that it succeeds. Then break the code by hand as the caller describes, confirm that the proof fails, and undo that.
+- If the proof fails on the unbroken code, do not add assumptions or weaken the property to make it pass. Fix the code if the spec settles what is right; otherwise stop and report it.
+- Never delete or weaken an existing proof. If the spec contradicts one, stop and report it.
 
 # Code
 
@@ -50,7 +60,7 @@ Apart from those stubs, do not write production code ahead of a failing test. Fo
 
 # Before finishing
 
-Run `cargo fmt`, `cargo build`, `cargo clippy --all-targets`, and `cargo test`. Resolve every warning and error your change introduced. If you changed C code, also follow the checks in the C style rules.
+Run `cargo fmt`, `cargo build`, `cargo clippy --all-targets`, and `cargo test`. If you changed a proof or code that a proof covers, also run `cargo kani`. Resolve every warning and error your change introduced. If you changed C code, also follow the checks in the C style rules.
 
 # Report
 
