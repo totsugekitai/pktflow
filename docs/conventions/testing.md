@@ -27,11 +27,24 @@ cargo kani setup
 ## Unit tests
 
 - Tests live in `#[cfg(test)] mod tests` in the module they cover.
-- They must run with plain `cargo test`: no root, NIC, hugepages, or EAL initialization.
+- They must run with plain `cargo test`: no root, NIC, hugepages, or EAL initialization. The exceptions are [tests that need root](#tests-that-need-root).
 - Code that calls DPDK is not unit tested. Move its decisions into pure functions and test those.
 - A bug fix starts with a test that reproduces the bug.
 - Check wire formats against bytes taken from the protocol definition, not only by a round trip through our own code.
 - Do not delete, ignore, or weaken a test to make a change pass.
+
+## Tests that need root
+
+Switching to another user, as `src/capture_file.rs` does under sudo, only works as root. Such tests are marked `#[ignore = "needs root"]`, so plain `cargo test` skips them, and so does `cargo mutants`. Run them when you change the code they cover, in a throwaway container instead of on the host:
+
+```shell
+bin=$(realpath "$(cargo test --no-run 2>&1 | sed -n 's/.*Executable.*(\(.*\))$/\1/p')")
+dpdk=$(pkg-config --variable=libdir libdpdk)
+docker run --rm --network none -v /usr:/usr:ro -v "$dpdk:$dpdk:ro" -v "$bin:/tests:ro" \
+  -e LD_LIBRARY_PATH="$dpdk" debian /tests capture_file:: --include-ignored
+```
+
+The container uses the libraries of the host. One of the tests needs the sysctl `fs.protected_fifos` to be nonzero, and fails with a message otherwise.
 
 ## Kani proofs
 

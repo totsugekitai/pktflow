@@ -72,9 +72,17 @@ Used by one-shot mode. Without this section nothing is captured.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `file` | string | required | pcapng file for the frames received on the second port. An existing file is overwritten |
+| `file` | string | required | pcapng file for the frames received on the second port |
 
 At most 2048 bytes of each frame are stored.
+
+What happens to `file` depends on what is there:
+
+- Nothing, or a regular file: a new file with mode `0600` is created, so only its owner can read it. An existing file is removed first, not overwritten in place.
+- A symlink, including `/dev/stdout`: an error. Give the real path. Symlinks in the directory part are followed.
+- A device or FIFO, such as `/dev/null`: written to as it is. Its mode and owner do not change.
+
+Under sudo, as with `run.sh`, the new file belongs to the user who ran sudo. If that user may not create it there, or only through a supplementary group, pktflow logs a warning and creates it as root. Whoever chooses the config file of a pktflow that runs as root can therefore create and replace files as root.
 
 ### `[daemon]`
 
@@ -87,7 +95,7 @@ Used by daemon mode.
 
 ## Errors
 
-Values that break the rules above are rejected before any device is touched. The message names the entry, counted from 0:
+Values that break the rules above are rejected before any device is touched. The path of `[capture]` is checked later, when the capture starts after link up. The message names the entry, counted from 0:
 
 ```
 invalid [[tx.streams]] entry #1: rate_pps and rate_mbps are mutually exclusive

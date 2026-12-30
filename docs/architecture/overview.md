@@ -21,6 +21,7 @@ pktflow is one process with two modes. One-shot mode sends the streams of a conf
 |------|----------------|
 | `src/main.rs` | Entry point: startup and shutdown order, one-shot mode |
 | `src/config.rs` | Parses and validates the TOML file. Also defines `PortConfig` and `PciAddr`, the validated port settings used by both modes |
+| `src/capture_file.rs` | Creates capture files, which only their owner may access. For one-shot mode, also decides what to do with an existing path, and opens it as the user who ran sudo |
 | `src/log.rs` | Installs the `tracing` subscriber, which formats records and queues them |
 | `src/signal.rs` | SIGINT handler and its process-wide flag |
 | `src/proto/` | Wire formats: parsing, building, and dumping frames. No I/O |
