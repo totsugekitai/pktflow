@@ -1,6 +1,6 @@
 ---
 name: tdd-checklist
-description: Development workflow for pktflow that settles the design with the user, implements it with the tdd-implementer agent, verifies it with Miri and Kani through the formal-verifier agent, reviews it with every *-reviewer agent, and repeats fixes until no required findings remain. Use when the user asks for this workflow or wants a feature or non-trivial fix taken from design through reviewed implementation. Not for small edits, questions, or a standalone review.
+description: Development workflow for pktflow that settles the design with the user, implements it with the tdd-implementer agent, checks it in parallel with the formal-verifier agent (Miri and Kani) and every *-reviewer agent, and repeats fixes until no required findings remain. Use when the user asks for this workflow or wants a feature or non-trivial fix taken from design through reviewed implementation. Not for small edits, questions, or a standalone review.
 argument-hint: "[what to build or fix]"
 ---
 
@@ -14,10 +14,9 @@ Track these steps with the task tools, or as a checklist in your messages:
 
 - [ ] 1. Design and implementation checklist agreed with the user
 - [ ] 2. Implemented by `tdd-implementer`, and checked with mutation testing
-- [ ] 3. Verified with Miri and Kani by `formal-verifier`, and its feedback handled by `tdd-implementer`
-- [ ] 4. Reviewed by all `*-reviewer` agents
-- [ ] 5. Findings judged, and required ones fixed, verified, and reviewed again
-- [ ] 6. Result reported
+- [ ] 3. Verified by `formal-verifier` and reviewed by all `*-reviewer` agents, in parallel
+- [ ] 4. Findings judged together, and required ones fixed and checked again
+- [ ] 5. Result reported
 
 ## Using `investigator`
 
@@ -91,66 +90,56 @@ Look at each `MISSED` and `TIMEOUT` line in code that this change added or alter
 
 Send the mutants to kill back to `tdd-implementer` once, with the location, the mutation, and the behavior a test should pin down. The code is already right, so there is no red step: the test must pass now and fail with the mutation. If killing a mutant shows that the code is wrong, that is a bug to fix with a normal TDD cycle. Then run `cargo test` and `cargo mutants` again. Do not write tests that only restate the code to kill a mutant, add `#[mutants::skip]`, or exclude anything else to get a clean result. Note the mutants that still survive, with reasons, for the report; do not pass them to the reviewers.
 
-## 3. Verify with Miri and Kani
+## 3. Verify and review
 
-Once step 2 is complete, start a new `formal-verifier`. Skip this step only if no Rust code changed. Unlike the reviewers it needs to know the intent, because a proof is only as good as the property it states. Its prompt contains:
+Once step 2 is complete, start a new `formal-verifier` and all the reviewers in parallel, in one message. List the reviewers with `ls .claude/agents/*-reviewer.md`, so that reviewers added later are included. Skip `formal-verifier` only if no Rust code changed since the starting commit.
+
+The two kinds of agent need different prompts. Write them separately, and do not let anything from the verifier's prompt slip into the reviewers'.
+
+**`formal-verifier`** needs to know the intent, because a proof is only as good as the property it states. Its prompt contains:
 
 - The working tree and the starting commit, and the paths of changes that were already present
 - The approved design and the implementation checklist, as the source of the intended behavior
 
-Leave out `tdd-implementer`'s report, the surviving mutants, and any opinion about whether the code is right. Do not change code while it runs. If it fails, or if it could not run one of the tools, find out why and run it again; ask the user to install a missing tool instead of skipping the check.
+Leave out `tdd-implementer`'s report, the surviving mutants, review findings, and any opinion about whether the code is right.
 
-Check its report against the code yourself, then sort it:
-
-- **Fix**: a defect that a real caller can trigger, or that departs from the design, and an existing proof that now fails. If the proof fails because the approved design changed the behavior, the proof is what needs updating.
-- **Add**: a proposed proof that states an important property independently of the code and whose assumptions match the real callers.
-- **Reject**: an input that no caller can produce, or a proof that only restates the code or what the tests already cover. Note the reason.
-
-Add each item to fix or add to the checklist as a new numbered item and send them back to `tdd-implementer`, with the design. For a defect, include the location, the concrete input, how it gets there, and the expected behavior. For a proof, include the harness code as reported and the code change that must make it fail. If there is nothing to send, go to step 4.
-
-When it returns, check the result as in step 2. Repeat mutation testing only if production code or tests changed. Then:
-
-- If production code changed, verify again with a new `formal-verifier`.
-- If only proofs changed, run `cargo kani` yourself and confirm that every harness succeeds.
-
-These passes are not fix rounds. If defects remain after the second time you sent feedback back, stop and show the user what remains and what you recommend. If a defect shows that the design itself is wrong, go back to the user before fixing it.
-
-Note what was not verified, for the report. Do not pass the verification results to the reviewers.
-
-## 4. Review
-
-List the reviewers with `ls .claude/agents/*-reviewer.md` and start all of them in parallel, so that reviewers added later are included.
-
-Reviewers must judge the code as third parties who know nothing about how it came to be. Start a new agent for every review, including later rounds: never a fork, and never a continued earlier reviewer. The prompt contains only what is needed to locate the change:
+**Reviewers** must judge the code as third parties who know nothing about how it came to be. Start a new agent for every review, including later rounds: never a fork, and never a continued earlier reviewer. The prompt contains only what is needed to locate the change:
 
 - The working tree and the starting commit
 - What to review: the changes since that commit, including uncommitted and untracked files, and excluding changes that were already present (list their paths)
 
 Leave out everything else: the purpose or design of the change, the implementation checklist, surviving mutants, verification results, earlier findings and how they were judged, which round this is, and any opinion about the code or hint about where to look. Send all reviewers the same prompt.
 
-Wait for every reviewer to finish before going on. Do not change code while they are running. If a reviewer fails, run it again; never treat a missing review as a pass.
+Wait for every agent to finish before going on, and do not change code while any of them is running. If one fails, or if `formal-verifier` could not run one of its tools, find out why and run it again; never treat a missing review or verification as a pass. Ask the user to install a missing tool instead of skipping the check.
 
-## 5. Judge and fix
+The agents compete for CPU and memory, so a Miri or Kani run that timed out or was killed may only have been starved. Once all agents have finished, run those that `formal-verifier` lists for a rerun again yourself, one at a time. Count only what fails to finish even then as not verified.
 
-Check each finding against the code yourself; reviewers can be wrong. They have not seen the design, so checking the change against it is your job, and a finding may object to something the user approved, or repeat one you already rejected. Judge those on their merits too: reject them only with a reason that still holds. Merge duplicates and sort them:
+## 4. Judge and fix
 
-- **Required**: a real defect that this change introduces or exposes. That means a vulnerability, incorrect behavior or a departure from the design, a test that would miss a plausible bug in important behavior or a missing test for it (including a surviving mutant that should have been killed), a weakened test, or an SSoT or structural violation that will cause concrete trouble. Findings rated critical or high belong here unless you can show they are wrong.
+Judge the verification and review results together, checking each finding against the code yourself; the agents can be wrong. The reviewers have not seen the design, so checking the change against it is your job, and a finding may object to something the user approved, or repeat one you already rejected. Judge those on their merits too: reject them only with a reason that still holds. Merge duplicates, including a defect that both the verifier and a reviewer found, and sort them:
+
+- **Required**:
+  - A real defect that this change introduces or exposes. That means a vulnerability, incorrect behavior or a departure from the design, a test that would miss a plausible bug in important behavior or a missing test for it (including a surviving mutant that should have been killed), a weakened test, or an SSoT or structural violation that will cause concrete trouble. Review findings rated critical or high belong here unless you can show they are wrong.
+  - A defect found by Miri or Kani that a real caller can trigger, and an existing proof that now fails. If the proof fails because the approved design changed the behavior, the proof is what needs updating.
+  - A proposed proof that states an important property independently of the code and whose assumptions match the real callers.
 - **Optional**: a valid improvement that can wait, or a problem that existed before this change.
-- **Rejected**: incorrect or not applicable. Note the reason.
+- **Rejected**: incorrect or not applicable, such as an input that no caller can produce, or a proof that only restates the code or what the tests already cover. Note the reason.
 
-If nothing is required, go to step 6. Do not spend a round on optional findings alone.
+If nothing is required, go to step 5. Do not spend a round on optional findings alone.
 
 Otherwise run a fix round:
 
 1. Tell the user in a line or two which round this is and what is being fixed.
-2. Add each required finding to the checklist as a new numbered item, with its location and the behavior expected after the fix. Start `tdd-implementer` with the design and these new items.
-3. Check the result as in step 2, including mutation testing over all changes since the starting commit, then repeat step 3 if Rust code changed, and step 4 with all reviewers, since a fix can break something another reviewer had passed.
+2. Add each required finding to the checklist as a new numbered item, with its location and the behavior expected after the fix. For a defect found by Miri or Kani, include the concrete input and how it gets there. For a proof, include the harness code as reported and the code change that must make it fail. Start `tdd-implementer` with the design and all of these items at once.
+3. Check the result as in step 2. Then, depending on what the round changed:
+   - **Anything besides proofs**: repeat mutation testing over all changes since the starting commit, then step 3 with all agents, since a fix can break something another agent had passed.
+   - **Only proofs** (code under `#[cfg(kani)]`): run `cargo kani` yourself and confirm that every harness succeeds. Then start a new `structure-reviewer` and a new `test-reviewer` with the usual reviewer prompt, and judge their findings as above. Mutation testing and the other agents are not needed.
 
-**Limit**: run at most 3 fix rounds on your own. The initial implementation does not count. If required findings remain after the review of round 3, stop and show the user what remains, why it has not converged, and what you recommend. Start another round only if the user agrees, and ask again before each one after that.
+**Limit**: run at most 3 fix rounds on your own, counting every round whether its items came from verification or review. The initial implementation does not count. If required findings remain after the checks of round 3, stop and show the user what remains, why it has not converged, and what you recommend. Start another round only if the user agrees, and ask again before each one after that.
 
 If a finding shows that the design itself is wrong, go back to the user before fixing it, whatever the round. Never downgrade a finding to finish sooner.
 
-## 6. Report
+## 5. Report
 
 Report to the user:
 
