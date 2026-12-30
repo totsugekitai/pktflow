@@ -103,13 +103,9 @@ impl Backend for DpdkBackend {
     }
 
     fn spawn<W: Worker + 'static>(&mut self, worker: W) -> Result<Self::Handle> {
-        let lcore = self
-            .ctx
+        self.ctx
             .lcore_manager
-            .distribute()
-            .context("No available lcore")?;
-        launch::launch(lcore, worker);
-        Ok(lcore)
+            .distribute_with(|lcore| launch::launch(lcore, worker))
     }
 
     fn wait(&self, handle: Self::Handle) {
