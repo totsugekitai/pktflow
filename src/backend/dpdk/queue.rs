@@ -22,15 +22,26 @@ impl Drop for RxQueueHandle {
     }
 }
 
+/// Sole owner of a C tx queue struct, which it frees on drop. It moves
+/// between the states of [`TxQueue`], so every path frees it exactly once.
+struct TxQueueHandle(NonNull<ffi::dpdk_tx_queue_t>);
+
+impl Drop for TxQueueHandle {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::dpdk_tx_queue_destroy(self.0.as_ptr());
+        }
+    }
+}
+
 pub struct RxQueue<S> {
     handle: RxQueueHandle,
     state: PhantomData<S>,
 }
 
 pub struct TxQueue<S> {
-    pub(super) ptr: NonNull<ffi::dpdk_tx_queue_t>,
+    handle: TxQueueHandle,
     state: PhantomData<S>,
-    setup: bool,
 }
 
 impl RxQueue<UnSetup> {
@@ -74,38 +85,48 @@ impl TxQueue<UnSetup> {
     pub unsafe fn new(port_id: u16, queue_id: u16) -> Self {
         let q = unsafe { ffi::dpdk_tx_queue_create(port_id, queue_id) };
         Self {
-            ptr: NonNull::new(q).unwrap(),
+            handle: TxQueueHandle(NonNull::new(q).unwrap()),
             state: PhantomData,
-            setup: false,
         }
     }
 
-    pub unsafe fn setup(self, nb_tx_desc: u16) -> TxQueue<Setup> {
-        unsafe {
-            ffi::dpdk_tx_queue_setup(self.ptr.as_ptr(), nb_tx_desc);
+    pub unsafe fn setup(self, nb_tx_desc: u16) -> Result<TxQueue<Setup>> {
+        let ret = unsafe { ffi::dpdk_tx_queue_setup(self.handle.0.as_ptr(), nb_tx_desc) };
+        if ret != 0 {
+            return Err(Error::msg(format!(
+                "Failed to setup tx queue with {nb_tx_desc} descriptors ({ret})"
+            )));
         }
-        TxQueue {
-            ptr: self.ptr,
+        Ok(TxQueue {
+            handle: self.handle,
             state: PhantomData,
-            setup: true,
-        }
+        })
     }
 }
 
 impl TxQueue<Setup> {
     pub fn tx_burst<const N: usize>(&mut self, burst: &mut MbufBurst<N>) {
-        let q = self.ptr.as_ptr();
+        let q = self.handle.0.as_ptr();
         let nb_sent =
             unsafe { ffi::dpdk_tx_queue_burst(q, burst.as_mut_ptr(), burst.len() as u16) };
         burst.consume(nb_sent as usize);
     }
 }
-impl<S> Drop for TxQueue<S> {
-    fn drop(&mut self) {
-        if self.setup {
-            unsafe {
-                ffi::dpdk_tx_queue_destroy(self.ptr.as_ptr());
-            }
-        }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tx_setup_reports_the_dpdk_error() {
+        // Without the EAL there is no port 0, so ethdev rejects the call.
+        let result = unsafe { TxQueue::new(0, 0).setup(1024) };
+        let err = result.err().expect("setup succeeded without a port");
+        let message = err.to_string();
+        assert!(
+            message.contains("Failed to setup tx queue with 1024 descriptors"),
+            "{message}"
+        );
+        assert!(message.contains("(-19)"), "{message}");
     }
 }
