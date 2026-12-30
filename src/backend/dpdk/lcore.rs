@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use tracing::debug;
 
 use crate::backend::dpdk::ffi;
@@ -51,12 +51,24 @@ impl LcoreManager {
         }
     }
 
-    pub fn distribute(&mut self) -> Option<Lcore> {
+    fn distribute(&mut self) -> Option<Lcore> {
         self.availables.pop()
     }
 
+    /// Takes an lcore from the pool and starts work on it with `start`.
+    /// The lcore goes back to the pool if `start` fails.
+    pub fn distribute_with(&mut self, start: impl FnOnce(Lcore) -> Result<()>) -> Result<Lcore> {
+        let lcore = self.distribute().context("No available lcore")?;
+        if let Err(e) = start(lcore) {
+            self.release(lcore);
+            return Err(e);
+        }
+        Ok(lcore)
+    }
+
     /// Returns a distributed lcore to the pool. Only call after the
-    /// worker on it has been waited on, so the lcore is idle again.
+    /// worker on it has been waited on, or if launching one failed, so
+    /// that none of our workers is on it.
     pub fn release(&mut self, lcore: Lcore) {
         debug_assert!(!self.availables.contains(&lcore));
         self.availables.push(lcore);
@@ -65,7 +77,45 @@ impl LcoreManager {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::bail;
+
     use super::*;
+
+    fn manager(availables: &[u32]) -> LcoreManager {
+        LcoreManager {
+            main_id: Lcore::new(0),
+            availables: availables.iter().copied().map(Lcore::new).collect(),
+        }
+    }
+
+    #[test]
+    fn started_lcore_leaves_the_pool() {
+        let mut manager = manager(&[1]);
+        let mut started_on = None;
+        let lcore = manager
+            .distribute_with(|lcore| {
+                started_on = Some(lcore);
+                Ok(())
+            })
+            .expect("started");
+        assert_eq!(lcore, Lcore::new(1));
+        assert_eq!(started_on, Some(lcore));
+        let err = manager
+            .distribute_with(|_| panic!("no lcore to start on"))
+            .expect_err("the pool is empty");
+        assert_eq!(err.to_string(), "No available lcore");
+    }
+
+    #[test]
+    fn lcore_returns_to_the_pool_when_the_start_fails() {
+        let mut manager = manager(&[1]);
+        let err = manager
+            .distribute_with(|_| bail!("busy"))
+            .expect_err("the start failed");
+        assert_eq!(err.to_string(), "busy");
+        let lcore = manager.distribute_with(|_| Ok(())).expect("started");
+        assert_eq!(lcore, Lcore::new(1));
+    }
 
     #[test]
     fn lcore_ids_must_be_below_rte_max_lcore() {
