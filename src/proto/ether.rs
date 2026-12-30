@@ -249,3 +249,37 @@ mod tests {
         assert_eq!(EtherFrame::parse(&frame), None);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Longest payload the proofs cover.
+    const MAX_PAYLOAD: usize = 4;
+
+    #[kani::proof]
+    fn parse_accepts_exactly_the_frames_with_a_whole_header() {
+        let buf: [u8; EtherHdr::LEN + MAX_PAYLOAD] = kani::any();
+        let len: usize = kani::any_where(|len| *len <= buf.len());
+        let parsed = EtherFrame::parse(&buf[..len]);
+        assert_eq!(parsed.is_some(), len >= EtherHdr::LEN);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn parse_inverts_write_to() {
+        let hdr = EtherHdr::new(
+            MacAddr::new(kani::any()),
+            MacAddr::new(kani::any()),
+            EtherType(kani::any()),
+        );
+        let payload: [u8; MAX_PAYLOAD] = kani::any();
+        let mut buf = [0u8; EtherHdr::LEN + MAX_PAYLOAD];
+        hdr.write_to(&mut buf, &payload);
+        let frame = EtherFrame::parse(&buf).unwrap();
+        assert_eq!(frame.dst_mac, hdr.dst_addr);
+        assert_eq!(frame.src_mac, hdr.src_addr);
+        assert_eq!(frame.ether_type, hdr.ether_type);
+        assert_eq!(frame.payload, payload);
+    }
+}

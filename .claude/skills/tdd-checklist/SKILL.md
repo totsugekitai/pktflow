@@ -1,6 +1,6 @@
 ---
 name: tdd-checklist
-description: Development workflow for pktflow that settles the design with the user, implements it with the tdd-implementer agent, reviews it with every *-reviewer agent, and repeats fixes until no required findings remain. Use when the user asks for this workflow or wants a feature or non-trivial fix taken from design through reviewed implementation. Not for small edits, questions, or a standalone review.
+description: Development workflow for pktflow that settles the design with the user, implements it with the tdd-implementer agent, verifies it with Miri and Kani through the formal-verifier agent, reviews it with every *-reviewer agent, and repeats fixes until no required findings remain. Use when the user asks for this workflow or wants a feature or non-trivial fix taken from design through reviewed implementation. Not for small edits, questions, or a standalone review.
 argument-hint: "[what to build or fix]"
 ---
 
@@ -8,15 +8,16 @@ argument-hint: "[what to build or fix]"
 
 Request: $ARGUMENTS
 
-You run the workflow: you own the design conversation, judge the review findings, and talk to the user. `tdd-implementer` writes all the code, the reviewers only report, and `investigator` finds things out by running commands when you need it. Running this skill is the user's permission to spawn these agents.
+You run the workflow: you own the design conversation, judge the review findings, and talk to the user. `tdd-implementer` writes all the code, `formal-verifier` and the reviewers only report, and `investigator` finds things out by running commands when you need it. Running this skill is the user's permission to spawn these agents.
 
 Track these steps with the task tools, or as a checklist in your messages:
 
 - [ ] 1. Design and implementation checklist agreed with the user
 - [ ] 2. Implemented by `tdd-implementer`, and checked with mutation testing
-- [ ] 3. Reviewed by all `*-reviewer` agents
-- [ ] 4. Findings judged, and required ones fixed and reviewed again
-- [ ] 5. Result reported
+- [ ] 3. Verified with Miri and Kani by `formal-verifier`, and its feedback handled by `tdd-implementer`
+- [ ] 4. Reviewed by all `*-reviewer` agents
+- [ ] 5. Findings judged, and required ones fixed, verified, and reviewed again
+- [ ] 6. Result reported
 
 ## Using `investigator`
 
@@ -75,9 +76,11 @@ out=$(mktemp -d)
 cp "$(git rev-parse --git-path index)" "$out/index"
 GIT_INDEX_FILE="$out/index" git add -A -N
 GIT_INDEX_FILE="$out/index" git diff "$start" -- '*.rs' > "$out/change.diff"
-cargo mutants -j4 --in-diff "$out/change.diff" -o "$out" > "$out/log" 2>&1
+cargo mutants -j4 --in-diff "$out/change.diff" --exclude-re '\bproofs::' -o "$out" > "$out/log" 2>&1
 echo "exit $?"; cat "$out/log"
 ```
+
+`--exclude-re` leaves out the Kani proofs in `mod proofs`: `cargo test` does not compile them, so every mutant in them would be reported as missed.
 
 It works on copies of the tree, so never add `--in-place`, and do not let code change while it runs. Run it in the background if there are many mutants. Exit code 0 means that nothing survived, 2 that some mutants were missed, and 3 that some timed out. With any other code the check did not run: find out why and fix that. If `cargo mutants` is not installed, ask the user to install it instead of skipping the check.
 
@@ -86,9 +89,35 @@ Look at each `MISSED` and `TIMEOUT` line in code that this change added or alter
 - **Kill**: a test that needs no EAL or NIC could tell the mutant from the real code. This includes decision logic that sits next to DPDK calls and could move into a pure function.
 - **Accept**: the mutant behaves the same as the original, it only affects thin FFI or worker-loop code that needs DPDK to run, or a timeout shows that the mutant was in fact noticed, such as an endless loop. Note the reason for each.
 
-Send the mutants to kill back to `tdd-implementer` once, with the location, the mutation, and the behavior a test should pin down. The code is already right, so there is no red step: the test must pass now and fail with the mutation. If killing a mutant shows that the code is wrong, that is a bug to fix with a normal TDD cycle. Then run `cargo test` and `cargo mutants` again. Do not write tests that only restate the code to kill a mutant, add `#[mutants::skip]`, or exclude files to get a clean result. Note the mutants that still survive, with reasons, for the report; do not pass them to the reviewers.
+Send the mutants to kill back to `tdd-implementer` once, with the location, the mutation, and the behavior a test should pin down. The code is already right, so there is no red step: the test must pass now and fail with the mutation. If killing a mutant shows that the code is wrong, that is a bug to fix with a normal TDD cycle. Then run `cargo test` and `cargo mutants` again. Do not write tests that only restate the code to kill a mutant, add `#[mutants::skip]`, or exclude anything else to get a clean result. Note the mutants that still survive, with reasons, for the report; do not pass them to the reviewers.
 
-## 3. Review
+## 3. Verify with Miri and Kani
+
+Once step 2 is complete, start a new `formal-verifier`. Skip this step only if no Rust code changed. Unlike the reviewers it needs to know the intent, because a proof is only as good as the property it states. Its prompt contains:
+
+- The working tree and the starting commit, and the paths of changes that were already present
+- The approved design and the implementation checklist, as the source of the intended behavior
+
+Leave out `tdd-implementer`'s report, the surviving mutants, and any opinion about whether the code is right. Do not change code while it runs. If it fails, or if it could not run one of the tools, find out why and run it again; ask the user to install a missing tool instead of skipping the check.
+
+Check its report against the code yourself, then sort it:
+
+- **Fix**: a defect that a real caller can trigger, or that departs from the design, and an existing proof that now fails. If the proof fails because the approved design changed the behavior, the proof is what needs updating.
+- **Add**: a proposed proof that states an important property independently of the code and whose assumptions match the real callers.
+- **Reject**: an input that no caller can produce, or a proof that only restates the code or what the tests already cover. Note the reason.
+
+Add each item to fix or add to the checklist as a new numbered item and send them back to `tdd-implementer`, with the design. For a defect, include the location, the concrete input, how it gets there, and the expected behavior. For a proof, include the harness code as reported and the code change that must make it fail. If there is nothing to send, go to step 4.
+
+When it returns, check the result as in step 2. Repeat mutation testing only if production code or tests changed. Then:
+
+- If production code changed, verify again with a new `formal-verifier`.
+- If only proofs changed, run `cargo kani` yourself and confirm that every harness succeeds.
+
+These passes are not fix rounds. If defects remain after the second time you sent feedback back, stop and show the user what remains and what you recommend. If a defect shows that the design itself is wrong, go back to the user before fixing it.
+
+Note what was not verified, for the report. Do not pass the verification results to the reviewers.
+
+## 4. Review
 
 List the reviewers with `ls .claude/agents/*-reviewer.md` and start all of them in parallel, so that reviewers added later are included.
 
@@ -97,11 +126,11 @@ Reviewers must judge the code as third parties who know nothing about how it cam
 - The working tree and the starting commit
 - What to review: the changes since that commit, including uncommitted and untracked files, and excluding changes that were already present (list their paths)
 
-Leave out everything else: the purpose or design of the change, the implementation checklist, surviving mutants, earlier findings and how they were judged, which round this is, and any opinion about the code or hint about where to look. Send all reviewers the same prompt.
+Leave out everything else: the purpose or design of the change, the implementation checklist, surviving mutants, verification results, earlier findings and how they were judged, which round this is, and any opinion about the code or hint about where to look. Send all reviewers the same prompt.
 
 Wait for every reviewer to finish before going on. Do not change code while they are running. If a reviewer fails, run it again; never treat a missing review as a pass.
 
-## 4. Judge and fix
+## 5. Judge and fix
 
 Check each finding against the code yourself; reviewers can be wrong. They have not seen the design, so checking the change against it is your job, and a finding may object to something the user approved, or repeat one you already rejected. Judge those on their merits too: reject them only with a reason that still holds. Merge duplicates and sort them:
 
@@ -109,25 +138,26 @@ Check each finding against the code yourself; reviewers can be wrong. They have 
 - **Optional**: a valid improvement that can wait, or a problem that existed before this change.
 - **Rejected**: incorrect or not applicable. Note the reason.
 
-If nothing is required, go to step 5. Do not spend a round on optional findings alone.
+If nothing is required, go to step 6. Do not spend a round on optional findings alone.
 
 Otherwise run a fix round:
 
 1. Tell the user in a line or two which round this is and what is being fixed.
 2. Add each required finding to the checklist as a new numbered item, with its location and the behavior expected after the fix. Start `tdd-implementer` with the design and these new items.
-3. Check the result as in step 2, including mutation testing over all changes since the starting commit, then repeat step 3 with all reviewers, since a fix can break something another reviewer had passed.
+3. Check the result as in step 2, including mutation testing over all changes since the starting commit, then repeat step 3 if Rust code changed, and step 4 with all reviewers, since a fix can break something another reviewer had passed.
 
 **Limit**: run at most 3 fix rounds on your own. The initial implementation does not count. If required findings remain after the review of round 3, stop and show the user what remains, why it has not converged, and what you recommend. Start another round only if the user agrees, and ask again before each one after that.
 
 If a finding shows that the design itself is wrong, go back to the user before fixing it, whatever the round. Never downgrade a finding to finish sooner.
 
-## 5. Report
+## 6. Report
 
 Report to the user:
 
 - The final implementation checklist, and the changed files
 - The actual results of `cargo test` and `cargo clippy --all-targets`
 - The mutation testing result: how many mutants were caught, missed, and timed out in the last run, and the reason for each survivor
+- The verification result: the defects that Miri and Kani found, the proofs added and their bounds, the final `cargo kani` summary, and the changed code that neither tool could check
 - The number of fix rounds and the required findings that were fixed
 - Remaining optional findings, and rejected ones with reasons
 - What was checked by running the program, and what remains unverified, such as behavior on real NICs

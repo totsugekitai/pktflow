@@ -117,3 +117,31 @@ mod tests {
         assert_eq!(Ipv6Hdr::parse(&buf), None);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn parse_accepts_exactly_the_version_6_headers() {
+        let buf: [u8; Ipv6Hdr::LEN + 4] = kani::any();
+        let len: usize = kani::any_where(|len| *len <= buf.len());
+        let parsed = Ipv6Hdr::parse(&buf[..len]);
+        assert_eq!(parsed.is_some(), len >= Ipv6Hdr::LEN && buf[0] >> 4 == 6);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)] // comparing addresses walks 16 bytes
+    fn parse_inverts_write_to() {
+        let hdr = Ipv6Hdr::new(
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            Ipv6Addr::from(kani::any::<[u8; 16]>()),
+            Ipv6Addr::from(kani::any::<[u8; 16]>()),
+        );
+        let mut buf = [0u8; Ipv6Hdr::LEN];
+        hdr.write_to(&mut buf);
+        assert_eq!(Ipv6Hdr::parse(&buf), Some(hdr));
+    }
+}

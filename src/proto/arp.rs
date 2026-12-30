@@ -153,3 +153,33 @@ mod tests {
         assert_eq!(ArpHdr::parse(&buf), None);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn parse_accepts_exactly_the_ethernet_ipv4_packets() {
+        let buf: [u8; ArpHdr::LEN + 4] = kani::any();
+        let len: usize = kani::any_where(|len| *len <= buf.len());
+        let parsed = ArpHdr::parse(&buf[..len]);
+        // htype 1, ptype 0x0800, hlen 6, plen 4
+        let fixed_fields_match = matches!(buf, [0x00, 0x01, 0x08, 0x00, 6, 4, ..]);
+        assert_eq!(parsed.is_some(), len >= ArpHdr::LEN && fixed_fields_match);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn parse_inverts_write_to() {
+        let hdr = ArpHdr::new(
+            ArpOp(kani::any()),
+            MacAddr::new(kani::any()),
+            Ipv4Addr::from(kani::any::<[u8; 4]>()),
+            MacAddr::new(kani::any()),
+            Ipv4Addr::from(kani::any::<[u8; 4]>()),
+        );
+        let mut buf = [0u8; ArpHdr::LEN];
+        hdr.write_to(&mut buf);
+        assert_eq!(ArpHdr::parse(&buf), Some(hdr));
+    }
+}

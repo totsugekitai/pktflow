@@ -166,3 +166,50 @@ mod tests {
         assert_eq!(Ipv4Hdr::parse(&buf), None);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_hdr() -> Ipv4Hdr {
+        Ipv4Hdr::new(
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            Ipv4Addr::from(kani::any::<[u8; 4]>()),
+            Ipv4Addr::from(kani::any::<[u8; 4]>()),
+        )
+    }
+
+    #[kani::proof]
+    fn parse_accepts_exactly_the_headers_without_options() {
+        let buf: [u8; Ipv4Hdr::LEN + 4] = kani::any();
+        let len: usize = kani::any_where(|len| *len <= buf.len());
+        let parsed = Ipv4Hdr::parse(&buf[..len]);
+        assert_eq!(parsed.is_some(), len >= Ipv4Hdr::LEN && buf[0] == 0x45);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)] // checksum() reads the header as 10 words
+    fn parse_inverts_write_to() {
+        let hdr = any_hdr();
+        let mut buf = [0u8; Ipv4Hdr::LEN];
+        hdr.write_to(&mut buf);
+        assert_eq!(Ipv4Hdr::parse(&buf), Some(hdr));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)] // checksum() reads the header as 10 words
+    fn every_written_header_has_a_valid_checksum() {
+        let mut buf = [0u8; Ipv4Hdr::LEN];
+        any_hdr().write_to(&mut buf);
+        // Checked as a receiver does, without relying on checksum() itself:
+        // the one's complement sum of a valid header is a multiple of 0xFFFF.
+        let mut sum: u32 = 0;
+        for i in 0..Ipv4Hdr::LEN / 2 {
+            sum += u32::from(u16::from_be_bytes([buf[2 * i], buf[2 * i + 1]]));
+        }
+        assert_eq!(sum % 0xFFFF, 0);
+    }
+}

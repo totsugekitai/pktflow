@@ -160,3 +160,38 @@ mod tests {
         assert_eq!(VlanTag::parse(&[0u8; VlanTag::LEN - 1]), None);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn parse_accepts_exactly_the_buffers_with_a_whole_tag() {
+        let buf: [u8; VlanTag::LEN + 4] = kani::any();
+        let len: usize = kani::any_where(|len| *len <= buf.len());
+        let parsed = VlanTag::parse(&buf[..len]);
+        assert_eq!(parsed.is_some(), len >= VlanTag::LEN);
+    }
+
+    #[kani::proof]
+    fn parse_inverts_write_to() {
+        let tag = VlanTag::new(
+            kani::any_where(|pcp| *pcp < 8),
+            kani::any(),
+            VlanId::from_low_bits(kani::any()),
+            EtherType(kani::any()),
+        );
+        let mut buf = [0u8; VlanTag::LEN];
+        tag.write_to(&mut buf);
+        assert_eq!(VlanTag::parse(&buf), Some(tag));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn write_to_inverts_parse() {
+        let wire: [u8; VlanTag::LEN] = kani::any();
+        let mut buf = [0u8; VlanTag::LEN];
+        VlanTag::parse(&wire).unwrap().write_to(&mut buf);
+        assert_eq!(buf, wire);
+    }
+}
