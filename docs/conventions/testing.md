@@ -27,6 +27,7 @@ cargo kani setup
 ## Unit tests
 
 - Tests live in `#[cfg(test)] mod tests` in the module they cover.
+- What only shows in the running program, such as how `main` reads its arguments, is tested in `tests/` by starting the binary. Such a test must end before EAL is initialized.
 - They must run with plain `cargo test`: no root, NIC, hugepages, or EAL initialization. The exceptions are [tests that need root](#tests-that-need-root).
 - Code that calls DPDK is not unit tested. Move its decisions into pure functions and test those.
 - A bug fix starts with a test that reproduces the bug.
@@ -38,7 +39,7 @@ cargo kani setup
 Switching to another user, as `src/capture_file.rs` does under sudo, only works as root. Such tests are marked `#[ignore = "needs root"]`, so plain `cargo test` skips them, and so does `cargo mutants`. Run them when you change the code they cover, in a throwaway container instead of on the host:
 
 ```shell
-bin=$(realpath "$(cargo test --no-run 2>&1 | sed -n 's/.*Executable.*(\(.*\))$/\1/p')")
+bin=$(realpath "$(cargo test --bin pktflow --no-run 2>&1 | sed -n 's/.*Executable.*(\(.*\))$/\1/p')")
 dpdk=$(pkg-config --variable=libdir libdpdk)
 docker run --rm --network none -v /usr:/usr:ro -v "$dpdk:$dpdk:ro" -v "$bin:/tests:ro" \
   -e LD_LIBRARY_PATH="$dpdk" debian /tests capture_file:: --include-ignored
