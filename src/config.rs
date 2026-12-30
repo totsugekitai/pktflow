@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt, fs,
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
 };
 
@@ -222,7 +222,7 @@ fn default_rx_desc() -> u16 {
 }
 
 impl Toml {
-    fn new(tomlpath: &str) -> Result<Self> {
+    fn new(tomlpath: &Path) -> Result<Self> {
         let toml = fs::read_to_string(tomlpath)
             .with_context(|| format!("failed to read config file {tomlpath:?}"))?;
         Self::from_text(&toml).with_context(|| format!("failed to parse config file {tomlpath:?}"))
@@ -363,8 +363,8 @@ impl Stream {
 }
 
 impl Config {
-    pub fn parse(tomlpath: &str) -> Result<Self> {
-        Self::from_toml(Toml::new(tomlpath)?)
+    pub fn parse(tomlpath: impl AsRef<Path>) -> Result<Self> {
+        Self::from_toml(Toml::new(tomlpath.as_ref())?)
     }
 
     fn from_toml(toml: Toml) -> Result<Self> {
@@ -469,7 +469,7 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::{ffi::OsStr, net::Ipv4Addr, os::unix::ffi::OsStrExt};
 
     use crate::proto::ether::MacAddr;
 
@@ -508,6 +508,22 @@ ports = []
             "{msg}"
         );
         assert!(msg.contains("No such file or directory"), "{msg}");
+    }
+
+    #[test]
+    fn config_file_whose_path_is_not_utf8_is_read() {
+        let mut name = format!("pktflow-test-{}-", std::process::id()).into_bytes();
+        name.extend_from_slice(b"\xff.toml");
+        let path = std::env::temp_dir().join(OsStr::from_bytes(&name));
+
+        fs::write(&path, BASE).unwrap();
+        let result = Config::parse(&path);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(result.unwrap().lcores, [1, 2]);
+
+        let msg = format!("{:#}", Config::parse(&path).unwrap_err());
+        assert!(msg.contains("failed to read config file"), "{msg}");
+        assert!(msg.contains(r"\xFF.toml"), "{msg}");
     }
 
     /// The error of [`Config::parse`] in several formats. `main` prints the
