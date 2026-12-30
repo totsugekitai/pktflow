@@ -1,0 +1,94 @@
+# Command line and config file
+
+## Command line
+
+```
+pktflow <config.toml>           one-shot mode
+pktflow daemon <config.toml>    daemon mode
+```
+
+- The program normally runs through `run.sh`, which loads `vfio-pci`, reserves 2048 hugepages of 2 MB, and starts the binary with `sudo`. See `bash run.sh --help`.
+- `RUST_LOG` sets the log filter (default: `info`). See [logging.md](../conventions/logging.md).
+- Ctrl-C (SIGINT) stops both modes cleanly.
+- The exit code is 0 on success and nonzero if the config is invalid or the run fails. Without a config file argument, the usage is printed and the exit code is 1.
+
+## One-shot mode
+
+The first `[[dpdk.ports]]` entry transmits and the second receives. With fewer than two entries, the run fails.
+
+1. Both ports are started, and pktflow waits for their links to come up.
+2. The streams are sent one after another, in the order of the file.
+3. Reception, and the capture if there is one, continues until Ctrl-C, also after all streams have been sent.
+4. The frame and byte counts of both ports are logged.
+
+## Config file
+
+The file is TOML. `sample_oneshot.toml` and `sample_daemon.toml` are examples. Unknown keys are ignored without a warning.
+
+### `[dpdk]` (required)
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `lcores` | string | required | Cores to use: comma-separated ids and ascending ranges, such as `"1,3-5"`. No core may be listed twice. Ids must be below DPDK's `RTE_MAX_LCORE` |
+
+See [the lcores each mode needs](../architecture/runtime.md#lcores-and-threads).
+
+### `[[dpdk.ports]]`
+
+Used by one-shot mode. Daemon mode gets its ports from the API and does not use these entries, but still checks them.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `pci` | string | required | PCI address in the full form `DDDD:BB:DD.F`. Two entries cannot share an address |
+| `rxq`, `txq` | integer | required | Number of Rx/Tx queues, at least 1. Only the first queue is used |
+| `rxd` | integer | 1024 | Descriptors per Rx queue, at least 64. The port fails to start if the NIC does not accept the value |
+
+### `[[tx.streams]]`
+
+Used by one-shot mode. Daemon mode does not use these entries, but still checks them.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `protocol` | string | required | `"arp"`, `"ipv4"`, or `"ipv6"` |
+| `src_mac`, `dst_mac` | string | required | MAC addresses of the Ethernet header |
+| `src_ip`, `dst_ip` | string | required | Addresses of the IP header, or the sender and target addresses for ARP |
+| `vlan` | integer | no tag | VLAN id of an 802.1Q tag, at most 4095 |
+| `count` | integer | 1 | Number of frames, at least 1 |
+| `rate_pps` | integer | full speed | Frames per second, at least 1 |
+| `rate_mbps` | number | full speed | Megabits per second, greater than 0. Counts L2 frames without the FCS, preamble, and inter-frame gap |
+| `payload_len` | integer | 64 | Payload bytes after the IP header (`ipv4`, `ipv6`) |
+| `ttl` | integer | 64 | `ipv4` |
+| `hop_limit` | integer | 64 | `ipv6` |
+| `l4_protocol` | integer | 253 | Protocol (`ipv4`) or next header (`ipv6`) |
+| `arp_op` | string | `"request"` | `"request"` or `"reply"` (`arp`) |
+
+- `rate_pps` and `rate_mbps` cannot both be set.
+- A frame can have at most 1518 bytes without the FCS. This allows a `payload_len` of 1484 for IPv4 and 1464 for IPv6, and 4 less with a VLAN tag.
+- Keys that do not apply to the protocol of a stream are ignored.
+
+### `[capture]`
+
+Used by one-shot mode. Without this section nothing is captured.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `file` | string | required | pcapng file for the frames received on the second port. An existing file is overwritten |
+
+At most 2048 bytes of each frame are stored.
+
+### `[daemon]`
+
+Used by daemon mode.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `listen` | string | `"127.0.0.1:7878"` | Address of the REST API. It has no authentication, so expose it only to trusted networks |
+| `pcap_dir` | string | the system's temporary directory | Directory for capture files |
+
+## Errors
+
+Values that break the rules above are rejected before any device is touched. The message names the entry, counted from 0:
+
+```
+invalid [[tx.streams]] entry #1: rate_pps and rate_mbps are mutually exclusive
+```

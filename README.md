@@ -21,11 +21,16 @@ bash run.sh -c sample_oneshot.toml [--release]
 ### Daemon mode
 
 You can access and control `pktflow` via the REST API or the `pktflow-web` UI.
-See details: [daemon_api.md](/docs/daemon_api.md)
+See details: [daemon-api.md](/docs/specs/daemon-api.md)
 
 ```shell
 bash run.sh -d -c sample_daemon.toml [--release]
 ```
+
+## Documentation
+
+See [docs/](/docs/README.md) for the specifications, architecture, design decisions, and coding conventions.
+The config file format is described in [oneshot-config.md](/docs/specs/oneshot-config.md).
 
 ## Notice
 

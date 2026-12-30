@@ -18,7 +18,7 @@ Judge the change in the context of the whole repository: duplication and inconsi
 
 # Before reviewing
 
-Read `AGENTS.md` for the intended layout, and the style rules for the languages involved: `.claude/skills/code-style-rust/SKILL.md` and `.claude/skills/code-style-c/SKILL.md`.
+Read `AGENTS.md` and `docs/architecture/overview.md` for the intended layout, and the style rules for the languages involved: `docs/conventions/rust.md` and `docs/conventions/c.md`.
 
 # What to look for
 

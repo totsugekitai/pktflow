@@ -7,8 +7,8 @@ paths:
 
 # Rust Source Code Development Rules
 
-- Apply `cargo fmt`
-- Confirm that `cargo test` completes successfully
-- Resolve all warnings and errors from `cargo build`
-- Resolve all warnings and errors from `cargo clippy`
-  - However, avoid using `#[allow(unused)]` as much as possible
+Before changing Rust code, read these files and follow them:
+
+- `docs/conventions/rust.md`: coding rules
+- `docs/conventions/testing.md`: commands to run, and rules for tests
+- `docs/conventions/logging.md`: if you add or change log messages

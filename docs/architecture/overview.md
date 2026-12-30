@@ -1,0 +1,56 @@
+# Architecture overview
+
+pktflow is one process with two modes. One-shot mode sends the streams of a config file and optionally captures what arrives. Daemon mode starts idle and is driven through a REST API. Both use the same workers and the same backend.
+
+```
+      main.rs (one-shot mode)      daemon/ (daemon mode)
+                 \                  /
+                  v                v
+                worker/   (Tx, Rx, capture and log loops)
+                 |      \
+                 v       v
+             backend/   proto/   (wire formats)
+                 |
+                 v
+          backend/dpdk/ (Rust) -> adapter/ (C) -> DPDK
+```
+
+## Components
+
+| Path | Responsibility |
+|------|----------------|
+| `src/main.rs` | Entry point: startup and shutdown order, one-shot mode |
+| `src/config.rs` | Parses and validates the TOML file. Also defines `PortConfig` and `PciAddr`, the validated port settings used by both modes |
+| `src/log.rs` | Installs the `tracing` subscriber, which formats records and queues them |
+| `src/signal.rs` | SIGINT handler and its process-wide flag |
+| `src/proto/` | Wire formats: parsing, building, and dumping frames. No I/O |
+| `src/worker/` | Long-running loops, one per lcore, and the counters and stop flags shared with them |
+| `src/backend/mod.rs` | The traits `Backend`, `Port`, and `Worker`: packet I/O at the level of frames |
+| `src/backend/dpdk/` | The DPDK implementation: EAL, lcores, ports, queues, mempools, mbufs, pcapng |
+| `src/backend/dpdk/adapter/` | C wrapper around DPDK. `dpdk_api.h` is the only header Rust sees |
+| `src/daemon/mod.rs` | The daemon loop: owns ports, flows, and captures, and executes commands one at a time |
+| `src/daemon/ports.rs`, `flows.rs`, `memory.rs` | Decisions of the daemon loop as code that does not touch DPDK and can be unit tested |
+| `src/daemon/api.rs` | OTG endpoints: turns requests into commands and replies into responses |
+| `src/daemon/http.rs` | HTTP transport: connections, limits, timeouts, shutdown |
+| `src/daemon/otg/` | OTG data model, header field patterns, and expansion of flows into frames |
+
+## Dependency rules
+
+- `proto` depends on no other module of pktflow.
+- `backend` and `worker` do not depend on `daemon`.
+- Only `backend/dpdk` uses the generated FFI bindings, which are private to it.
+- `TxWorker` and `RxWorker` reach ports only through the `backend::Port` trait. `PcapWorker` is the exception: it uses the DPDK pcapng types directly.
+- `daemon/api.rs` and `daemon/http.rs` never touch DPDK. They talk to the daemon loop through a channel.
+- `async` code stays inside the API thread (see [ADR 0005](../adr/0005-hyper-http-server.md)).
+
+`config` and `backend` depend on each other: `config` needs the frame length limit `MAX_FRAME_LEN`, and the DPDK backend takes a `PortConfig`.
+
+## The boundary between Rust, C, and DPDK
+
+- Rust calls only functions declared in `adapter/dpdk_api.h`. `build.rs` compiles the C files, finds DPDK with `pkg-config`, and generates the bindings from that header.
+- The header exposes neither DPDK headers nor struct internals: Rust holds opaque pointers. Statistics structs are the exception.
+- Each C object has one Rust owner that frees it in `Drop`.
+- The C side is thin. Decisions belong in Rust, where they can be tested.
+- `Mbuf`, `MbufBurst`, and mempools do not leave `backend/dpdk`. The rest of the code sees frames as byte slices.
+
+Coding rules for this boundary are in [c.md](../conventions/c.md) and [rust.md](../conventions/rust.md).
