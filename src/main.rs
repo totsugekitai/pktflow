@@ -1,6 +1,8 @@
 use std::{
     env,
     ffi::OsString,
+    mem,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
     process::exit,
     sync::{Arc, RwLock},
@@ -15,6 +17,7 @@ use crate::{
         dpdk::{DpdkBackend, tsc::Tsc},
     },
     config::Config,
+    log::LogShutdown,
     worker::{
         StopFlag,
         log::LogWorker,
@@ -92,17 +95,35 @@ fn main() -> Result<()> {
     info!("Init backend.");
     let log_handle = backend.spawn(LogWorker::new(log_rx, log_shutdown.clone()))?;
 
-    // Errors must not return before the shutdown sequence below: dropping
-    // the backend while the log worker still occupies its lcore leaves
-    // rte_eal_cleanup() spinning forever (and the error never shown).
-    let result = if daemon_mode {
-        daemon::run(&mut backend, &config)
-    } else {
-        run(&mut backend, &config)
-    };
+    run_until_shutdown(backend, log_handle, log_shutdown, |backend| {
+        if daemon_mode {
+            daemon::run(backend, &config)
+        } else {
+            run(backend, &config)
+        }
+    })
+}
+
+/// Runs the selected mode, then stops the log worker and drops the backend.
+/// A panic in the mode is passed on after the log worker has stopped, but
+/// without dropping the backend.
+fn run_until_shutdown<B: Backend>(
+    mut backend: B,
+    log_handle: B::Handle,
+    log_shutdown: LogShutdown,
+    mode: impl FnOnce(&mut B) -> Result<()>,
+) -> Result<()> {
+    // Neither an error nor a panic may leave before the shutdown sequence
+    // below: dropping the backend while the log worker still occupies its
+    // lcore leaves rte_eal_cleanup() spinning forever (and the error never
+    // shown). Nothing the mode has touched is used after a panic, except to
+    // wait for the log worker.
+    let result = catch_unwind(AssertUnwindSafe(|| mode(&mut backend)));
     match &result {
-        Ok(()) => info!("Exit."),
-        Err(e) => error!("Fatal: {e:#}"),
+        Ok(Ok(())) => info!("Exit."),
+        Ok(Err(e)) => error!("Fatal: {e:#}"),
+        // The panic hook has already printed the message to stderr.
+        Err(_) => error!("Fatal: the main thread panicked."),
     }
 
     // The log worker drains queued records (including the one above)
@@ -110,7 +131,13 @@ fn main() -> Result<()> {
     log_shutdown.signal();
     backend.wait(log_handle);
 
-    result
+    result.unwrap_or_else(|panic| {
+        // The handles of the workers that the mode had started are lost, so
+        // they cannot be waited for and may still be running. The end of the
+        // process stops them.
+        mem::forget(backend);
+        resume_unwind(panic)
+    })
 }
 
 fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
@@ -347,7 +374,8 @@ mod tests {
     }
 
     enum Behavior {
-        UntilStopped(StopFlag),
+        /// Runs until the closure returns true.
+        UntilStopped(Box<dyn Fn() -> bool + Send>),
         UntilDetached(Receiver<()>),
         /// Finishes by itself, like Tx streams that have sent their count.
         Completes,
@@ -361,10 +389,10 @@ mod tests {
     impl Worker for Stub {
         fn run(&self) {
             let exit = match &self.behavior {
-                Behavior::UntilStopped(stop) => {
+                Behavior::UntilStopped(stopped) => {
                     let deadline = Instant::now() + STUB_TIMEOUT;
                     loop {
-                        if stop.is_signaled() {
+                        if stopped() {
                             break Exit::Stopped;
                         }
                         if Instant::now() >= deadline {
@@ -391,8 +419,8 @@ mod tests {
     fn stoppable() -> (impl FnOnce(StopFlag) -> Stub, Outcome) {
         let outcome = Outcome::default();
         let shared = outcome.clone();
-        let build = move |stop| Stub {
-            behavior: Behavior::UntilStopped(stop),
+        let build = move |stop: StopFlag| Stub {
+            behavior: Behavior::UntilStopped(Box::new(move || stop.is_signaled())),
             outcome: shared,
         };
         (build, outcome)
@@ -459,10 +487,9 @@ mod tests {
 
     impl FakeBackend {
         fn failing_only(spawn: usize, calls: &Calls) -> Self {
-            Self {
-                failing_spawn: Some(spawn),
-                ..Self::new(3, calls)
-            }
+            let mut backend = Self::new(3, calls);
+            backend.failing_spawn = Some(spawn);
+            backend
         }
     }
 
@@ -493,6 +520,12 @@ mod tests {
                 .expect("worker waited for twice");
             thread.join().unwrap();
             self.calls.lock().unwrap().push(format!("wait {handle}"));
+        }
+    }
+
+    impl Drop for FakeBackend {
+        fn drop(&mut self) {
+            self.calls.lock().unwrap().push("drop backend".to_string());
         }
     }
 
@@ -719,5 +752,79 @@ mod tests {
         );
         assert_eq!(tx_outcome.get(), Some(Exit::Completed));
         assert_eq!(rx_outcome.get(), Some(Exit::Completed));
+    }
+
+    struct ModeRun {
+        result: thread::Result<Result<()>>,
+        log_outcome: Outcome,
+        /// The records that reached the queue of the log worker.
+        records: Vec<String>,
+    }
+
+    /// Runs `mode` with a log worker, which is worker 0, already started.
+    fn run_mode(calls: &Calls, mode: impl FnOnce(&mut FakeBackend) -> Result<()>) -> ModeRun {
+        let mut backend = FakeBackend::new(2, calls);
+        let (subscriber, log_rx, shutdown) = log::forwarding(log::ZeroTimer, "info".into());
+        let stopped = {
+            let shutdown = shutdown.clone();
+            Box::new(move || shutdown.is_signaled())
+        };
+        let (log, log_outcome) = stub(Behavior::UntilStopped(stopped));
+        let handle = backend.spawn(log).unwrap();
+        let result = tracing::subscriber::with_default(subscriber, || {
+            catch_unwind(AssertUnwindSafe(|| {
+                run_until_shutdown(backend, handle, shutdown, mode)
+            }))
+        });
+        ModeRun {
+            result,
+            log_outcome,
+            records: log_rx
+                .try_iter()
+                .map(|r| String::from_utf8(r).unwrap())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_backend_is_dropped_after_the_log_worker_has_stopped() {
+        for (error, last_record) in [(None, "Exit."), (Some("no link"), "Fatal: no link")] {
+            let calls = Calls::default();
+
+            let run = run_mode(&calls, |_| match error {
+                Some(e) => bail!(e),
+                None => Ok(()),
+            });
+
+            let result = run.result.expect("no panic");
+            assert_eq!(result.err().map(|e| e.to_string()).as_deref(), error);
+            assert_eq!(recorded(&calls), ["spawn 0", "wait 0", "drop backend"]);
+            assert_eq!(run.log_outcome.get(), Some(Exit::Stopped));
+            assert_eq!(run.records.len(), 1, "{:?}", run.records);
+            assert!(run.records[0].contains(last_record), "{:?}", run.records);
+        }
+    }
+
+    #[test]
+    fn a_panic_stops_the_log_worker_and_goes_on_without_dropping_the_backend() {
+        let calls = Calls::default();
+        let (rx, _) = stub(Behavior::Completes);
+
+        // The mode never gets to wait for the worker it has started.
+        let run = run_mode(&calls, |backend| {
+            backend.spawn(rx)?;
+            panic!("poisoned port")
+        });
+
+        let payload = run.result.expect_err("the panic is passed on");
+        assert_eq!(payload.downcast_ref(), Some(&"poisoned port"));
+        assert_eq!(recorded(&calls), ["spawn 0", "spawn 1", "wait 0"]);
+        assert_eq!(run.log_outcome.get(), Some(Exit::Stopped));
+        assert_eq!(run.records.len(), 1, "{:?}", run.records);
+        assert!(
+            run.records[0].contains("Fatal: the main thread panicked."),
+            "{:?}",
+            run.records
+        );
     }
 }
