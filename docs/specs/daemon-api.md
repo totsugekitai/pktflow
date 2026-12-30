@@ -202,7 +202,7 @@ curl -X POST localhost:7878/control/state -d '{
 
 - While a link is `down`, the port neither sends nor receives. Frames that arrive are discarded and appear in neither the metrics nor the capture
 - Flows keep running while the link is `down`, but their frames are discarded. `frames_tx` counts only the frames that were really sent, so a `fixed_packets` flow can finish with a smaller count
-- With some NICs, such as ConnectX-6 Dx, the peer still sees the link as up
+- With some NICs, the peer still sees the link as up. ConnectX-6 Dx does this while its firmware settings `KEEP_ETH_LINK_UP_P1` and `KEEP_ETH_LINK_UP_P2` are 1. Set them to 0 with `mlxconfig` and reboot to make the peer see the link go down ([#7](https://github.com/totsugekitai/pktflow/issues/7))
 
 # Configuration reference
 
