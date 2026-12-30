@@ -19,7 +19,7 @@ mod otg;
 mod ports;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -40,15 +40,15 @@ use crate::{
     config::{Config, PortConfig, find_duplicate_pci},
     daemon::{
         flows::{
-            PortOperation, PortStart, RunningFlows, WorkerFlows, check_running_flows,
-            flow_transmit, plan_resume, plan_start, plan_stop, resolve_names, whole_ports,
+            PortStart, RunningFlows, WorkerFlows, check_running_flows, flow_transmit, paused_flows,
+            plan_resume, plan_start, plan_stop, resolve_names, resume_workers,
         },
         otg::{flow::FlowConfig, model},
         ports::{CurrentPort, PortOps, apply_plan, plan_ports},
     },
     signal,
     worker::{
-        PauseFlag, StopFlag,
+        StopFlag,
         pcap::PcapWorker,
         rx::RxWorker,
         stats::{CounterSnapshot, PortCounters},
@@ -112,9 +112,8 @@ impl<W: Worker> Worker for Tracked<W> {
 
 struct TxTask {
     task: Task,
-    /// The flows in the worker's combined stream.
+    /// The flows in the worker.
     flows: WorkerFlows,
-    pause: PauseFlag,
 }
 
 struct PcapTask {
@@ -146,10 +145,6 @@ impl PortEntry {
         self.tx.as_ref().map_or(&[], |tx| tx.flows.names())
     }
 
-    fn tx_paused(&self) -> bool {
-        self.tx.as_ref().is_some_and(|tx| tx.pause.is_paused())
-    }
-
     /// Stops and reaps the Tx worker, if any.
     fn stop_tx(&mut self, backend: &mut DpdkBackend) {
         if let Some(TxTask { task, .. }) = self.tx.take() {
@@ -161,11 +156,7 @@ impl PortEntry {
     /// Reclaims lcores of tasks that finished on their own (a Tx worker
     /// that sent all its frames, for instance).
     fn reap_finished(&mut self, backend: &mut DpdkBackend) {
-        if self
-            .tx
-            .as_ref()
-            .is_some_and(|t| is_reapable(&t.task.done, &t.pause))
-        {
+        if self.tx.as_ref().is_some_and(|t| t.task.done.is_signaled()) {
             self.stop_tx(backend);
         }
         if self.pcap.as_ref().is_some_and(|t| t.done.is_signaled()) {
@@ -174,13 +165,6 @@ impl PortEntry {
             self.last_pcap = Some(t.path);
         }
     }
-}
-
-/// Whether a Tx worker can be reaped. One that finished its last burst just as
-/// it was paused stays until it is resumed: once reaped, its flows would count
-/// as stopped, and a resume would send them again from the beginning.
-fn is_reapable(done: &StopFlag, pause: &PauseFlag) -> bool {
-    done.is_signaled() && !pause.is_paused()
 }
 
 /// Tracks the last snapshot of a set of monotonically increasing
@@ -666,12 +650,12 @@ impl Daemon {
     fn start_flows(&mut self, backend: &mut DpdkBackend, target: &[String]) -> Result<Reply> {
         // Everything that can fail on the request is done here, before any
         // running Tx is stopped.
-        let paused: HashSet<&str> = self
-            .ports
-            .iter()
-            .filter(|(_, e)| e.tx_paused())
-            .map(|(name, _)| name.as_str())
-            .collect();
+        let paused = paused_flows(
+            self.ports
+                .values()
+                .filter_map(|e| e.tx.as_ref())
+                .map(|tx| &tx.flows),
+        );
         let plan = plan_start(
             target,
             &running_flows(&self.ports),
@@ -684,7 +668,7 @@ impl Daemon {
         Ok(Reply::Empty)
     }
 
-    /// (Re)starts the Tx workers of `plan`, unpaused.
+    /// (Re)starts the Tx workers of `plan`, with no flow paused.
     fn spawn_tx(&mut self, backend: &mut DpdkBackend, plan: Vec<PortStart>) -> Result<()> {
         for start in plan {
             let port_name = start.port;
@@ -694,15 +678,13 @@ impl Daemon {
                 .with_context(|| format!("no port {port_name:?}"))?;
             entry.stop_tx(backend);
             let stop = StopFlag::new();
-            let pause = PauseFlag::new();
             let done = StopFlag::new();
-            let flows = WorkerFlows::new(start.flow_names, &start.patterns);
+            let flows = WorkerFlows::new(start.flow_names, start.patterns);
             let worker = Tracked {
                 inner: TxWorker::new(
                     entry.port.clone(),
-                    start.patterns,
+                    flows.queue(),
                     stop.clone(),
-                    pause.clone(),
                     entry.counters.clone(),
                 ),
                 done: done.clone(),
@@ -717,7 +699,6 @@ impl Daemon {
             entry.tx = Some(TxTask {
                 task: Task { handle, stop, done },
                 flows,
-                pause,
             });
         }
         Ok(())
@@ -750,15 +731,14 @@ impl Daemon {
     }
 
     fn pause_flows(&mut self, target: &[String]) -> Result<Reply> {
-        let running = running_flows(&self.ports);
-        for port_name in whole_ports(target, &running, PortOperation::Pause)? {
-            let tx = self
-                .ports
-                .get(port_name)
-                .and_then(|e| e.tx.as_ref())
-                .with_context(|| format!("no Tx worker on port {port_name:?}"))?;
-            if tx.pause.pause() {
-                info!("Tx paused on port {port_name:?}.");
+        for (port_name, entry) in &mut self.ports {
+            let Some(tx) = entry.tx.as_mut() else {
+                continue;
+            };
+            // The worker goes on with its other flows.
+            let paused = tx.flows.pause(target);
+            if !paused.is_empty() {
+                info!("Tx paused on port {port_name:?} for flows {paused:?}.");
             }
         }
         Ok(Reply::Empty)
@@ -772,18 +752,18 @@ impl Daemon {
             &self.flow_counters,
             self.flow_table_limit,
         )?;
-        // The starts can fail, unpausing cannot.
+        // The starts can fail, so they come first.
         self.spawn_tx(backend, plan.starts)?;
-        for port_name in plan.unpause {
-            let tx = self
-                .ports
-                .get(&port_name)
-                .and_then(|e| e.tx.as_ref())
-                .with_context(|| format!("no Tx worker on port {port_name:?}"))?;
-            if tx.pause.resume() {
-                info!("Tx resumed on port {port_name:?}.");
-            }
+        let workers = self
+            .ports
+            .iter_mut()
+            .filter_map(|(name, e)| Some((name.as_str(), &mut e.tx.as_mut()?.flows)));
+        let resumed = resume_workers(workers, plan.adds, target, &mut self.flow_counters);
+        for (port_name, flows) in resumed.changed {
+            info!("Tx resumed on port {port_name:?} for flows {flows:?}.");
         }
+        // Workers that ended after the planning are started anew.
+        self.spawn_tx(backend, resumed.restarts)?;
         Ok(Reply::Empty)
     }
 
@@ -853,9 +833,12 @@ impl Daemon {
                     let r = self
                         .flow_rates
                         .rates(&name, [snap.tx_frames, snap.tx_bytes, 0, 0]);
-                    let transmit = self.ports.get(&parsed.tx_name).map_or("stopped", |e| {
-                        flow_transmit(&name, e.tx_flow_names(), e.tx_paused())
-                    });
+                    let worker = self
+                        .ports
+                        .get(&parsed.tx_name)
+                        .and_then(|e| e.tx.as_ref())
+                        .map(|tx| &tx.flows);
+                    let transmit = flow_transmit(&name, worker);
                     metrics.push(model::FlowMetric {
                         name: name.clone(),
                         port_tx: parsed.tx_name,
@@ -1053,28 +1036,5 @@ mod tests {
                 ),
             ])
         );
-    }
-
-    #[test]
-    fn a_finished_tx_worker_is_reaped_only_if_it_is_not_paused() {
-        for (done, paused, expected) in [
-            (true, false, true),
-            (true, true, false),
-            (false, false, false),
-            (false, true, false),
-        ] {
-            let (done_flag, pause_flag) = (StopFlag::new(), PauseFlag::new());
-            if done {
-                done_flag.signal();
-            }
-            if paused {
-                pause_flag.pause();
-            }
-            assert_eq!(
-                is_reapable(&done_flag, &pause_flag),
-                expected,
-                "{done} {paused}"
-            );
-        }
     }
 }

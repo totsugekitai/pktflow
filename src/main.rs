@@ -19,12 +19,12 @@ use crate::{
     config::Config,
     log::LogShutdown,
     worker::{
-        PauseFlag, StopFlag,
+        StopFlag,
         log::LogWorker,
         pcap::PcapWorker,
         rx::RxWorker,
         stats::PortCounters,
-        tx::{TxCount, TxPattern, TxWorker},
+        tx::{PatternQueue, TxCount, TxPattern, TxWorker},
     },
 };
 
@@ -178,12 +178,11 @@ fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
         backend,
         capture,
         |stop| {
-            // One-shot mode has no way to pause, so nobody sets the flag.
+            // One-shot mode never changes the queue.
             TxWorker::new(
                 tx_port.clone(),
-                tx_patterns,
+                PatternQueue::new(tx_patterns),
                 stop,
-                PauseFlag::new(),
                 tx_counters.clone(),
             )
         },
