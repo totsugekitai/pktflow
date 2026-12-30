@@ -36,6 +36,9 @@ pub struct DaemonConfig {
     pub listen: String,
     /// Directory where daemon-mode captures are spooled.
     pub pcap_dir: PathBuf,
+    /// Host names, besides IP addresses and `localhost`, that REST API
+    /// requests may be addressed to.
+    pub allowed_hosts: Vec<HostName>,
 }
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:7878";
@@ -87,6 +90,25 @@ impl PciAddr {
 impl fmt::Display for PciAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// A host name that requests to the REST API may address the daemon by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostName(String);
+
+impl FromStr for HostName {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let name = s.strip_suffix('.').unwrap_or(s);
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+        ensure!(
+            !name.is_empty() && name.bytes().all(allowed),
+            "invalid host name {s:?} (expected a host name without scheme or port, \
+             of ASCII letters, digits, '-', '_' and '.')"
+        );
+        Ok(Self(name.to_ascii_lowercase()))
     }
 }
 
@@ -165,6 +187,8 @@ struct Toml {
 struct DaemonToml {
     listen: Option<String>,
     pcap_dir: Option<String>,
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -407,6 +431,15 @@ impl Config {
 
         let daemon = {
             let d = toml.daemon;
+            let allowed_hosts = d
+                .iter()
+                .flat_map(|d| &d.allowed_hosts)
+                .enumerate()
+                .map(|(i, name)| {
+                    name.parse()
+                        .with_context(|| format!("invalid [daemon] allowed_hosts entry #{i}"))
+                })
+                .collect::<Result<Vec<HostName>>>()?;
             DaemonConfig {
                 listen: d
                     .as_ref()
@@ -417,6 +450,7 @@ impl Config {
                     .and_then(|d| d.pcap_dir.clone())
                     .map(PathBuf::from)
                     .unwrap_or_else(std::env::temp_dir),
+                allowed_hosts,
             }
         };
 
@@ -650,6 +684,40 @@ pcap_dir = "/var/spool/pktflow"
         let daemon = toml.daemon.unwrap();
         assert_eq!(daemon.listen.as_deref(), Some("0.0.0.0:8080"));
         assert_eq!(daemon.pcap_dir.as_deref(), Some("/var/spool/pktflow"));
+    }
+
+    fn config_with_daemon_section(section: &str) -> Result<Config> {
+        let toml = Toml::from_text(&format!("{BASE}\n{section}"))?;
+        Config::from_toml(toml)
+    }
+
+    #[test]
+    fn allowed_hosts_come_from_the_daemon_section() {
+        let config = config_with_daemon_section(
+            "[daemon]\nallowed_hosts = [\"dut1\", \"dut2.example.com\"]\n",
+        )
+        .unwrap();
+        let expected: Vec<HostName> = ["dut1", "dut2.example.com"]
+            .map(|name| name.parse().unwrap())
+            .into();
+        assert_eq!(config.daemon.allowed_hosts, expected);
+
+        for section in ["", "[daemon]\n"] {
+            let config = config_with_daemon_section(section).unwrap();
+            assert!(config.daemon.allowed_hosts.is_empty(), "{section:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_allowed_host_is_reported_with_its_index() {
+        let err = config_with_daemon_section("[daemon]\nallowed_hosts = [\"dut1\", \"a b\"]\n")
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("invalid [daemon] allowed_hosts entry #1"),
+            "{msg}"
+        );
+        assert!(msg.contains("\"a b\""), "{msg}");
     }
 
     #[test]
@@ -1033,6 +1101,35 @@ dst_ip = "10.0.0.2"
             assert!(err.to_string().contains(&format!("{input:?}")), "{err}");
         }
         assert!("ffff:ff:1f.7".parse::<PciAddr>().is_ok());
+    }
+
+    #[test]
+    fn host_name_accepts_and_normalizes() {
+        for (written, stored) in [
+            ("dut1", "dut1"),
+            ("DUT1.Example.com.", "dut1.example.com"),
+            ("my_host", "my_host"),
+        ] {
+            assert_eq!(written.parse::<HostName>().unwrap().0, stored, "{written}");
+        }
+    }
+
+    #[test]
+    fn host_name_rejects_anything_but_a_bare_name() {
+        for input in [
+            "",
+            ".",
+            "http://dut1",
+            "dut1:7878",
+            "*",
+            "a b",
+            "[::1]",
+            "dût",
+        ] {
+            let err = input.parse::<HostName>().expect_err(input).to_string();
+            assert!(err.contains(&format!("{input:?}")), "{err}");
+            assert!(err.contains("without scheme or port"), "{err}");
+        }
     }
 
     #[test]

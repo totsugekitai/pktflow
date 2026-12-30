@@ -3,6 +3,8 @@
 //! translated into a [`Command`](super::Command) and executed by the daemon
 //! loop, so this layer never touches DPDK itself. The HTTP transport, with
 //! its limits and timeouts, is [`http`].
+//! Requests that a web page in a browser caused are refused where their headers
+//! tell; see [`access`], and `route` for what this asks of `GET` endpoints.
 //!
 //! Endpoints (all bodies are JSON; see `artifacts/openapi.yaml` in
 //! open-traffic-generator/models for the full schema):
@@ -27,12 +29,14 @@ use std::{
 };
 
 use anyhow::{Context as aContext, Result};
-use hyper::{Method, StatusCode, Uri};
+use hyper::{HeaderMap, Method, StatusCode, Uri};
 use tokio::sync::oneshot;
+use tracing::debug;
 
 use crate::{
+    config::HostName,
     daemon::{
-        CmdResult, Command, Reply, Request,
+        CmdResult, Command, Reply, Request, access,
         http::{self, Body, Failure, Handler, HttpReply, Limits},
         otg::model::{
             CaptureRequest, Config, ControlAction, ControlState, ErrorBody, MetricsRequest,
@@ -81,29 +85,45 @@ impl ApiError {
 /// runtime; see [`http::spawn`] for how it behaves once `stop` is signaled.
 pub(super) fn spawn(
     listen: &str,
+    allowed_hosts: Vec<HostName>,
     cmd_tx: mpsc::Sender<Request>,
     stop: StopFlag,
 ) -> Result<thread::JoinHandle<()>> {
     let listener =
         TcpListener::bind(listen).with_context(|| format!("Failed to listen on {listen}"))?;
-    serve_on(listener, cmd_tx, stop)
+    serve_on(listener, allowed_hosts, cmd_tx, stop)
 }
 
 /// [`spawn`] on an already bound listener.
 fn serve_on(
     listener: TcpListener,
+    allowed_hosts: Vec<HostName>,
     cmd_tx: mpsc::Sender<Request>,
     stop: StopFlag,
 ) -> Result<thread::JoinHandle<()>> {
-    http::spawn(listener, Arc::new(Api { cmd_tx }), Limits::PRODUCTION, stop)
+    let api = Api {
+        cmd_tx,
+        allowed_hosts,
+    };
+    http::spawn(listener, Arc::new(api), Limits::PRODUCTION, stop)
 }
 
 /// The OTG endpoints on top of the HTTP transport.
 struct Api {
     cmd_tx: mpsc::Sender<Request>,
+    /// Names, besides `localhost`, that requests may address the daemon by.
+    allowed_hosts: Vec<HostName>,
 }
 
 impl Handler for Api {
+    fn admit(&self, headers: &HeaderMap) -> Result<(), HttpReply> {
+        access::check(headers, &self.allowed_hosts).map_err(|refusal| {
+            // Any client can bring this about, so it must not flood the log.
+            debug!("API request refused: {refusal}");
+            error_response(StatusCode::FORBIDDEN, "validation", &refusal.to_string())
+        })
+    }
+
     async fn handle(&self, method: Method, uri: Uri, body: String) -> HttpReply {
         let segments: Vec<&str> = uri.path().split('/').filter(|s| !s.is_empty()).collect();
         let outcome = match route(&method, &segments, &body) {
@@ -146,6 +166,11 @@ impl Handler for Api {
     }
 }
 
+/// Maps a request to its command.
+///
+/// A `GET` endpoint must not change anything: a `GET` caused by a web page
+/// cannot always be told apart from another client's (browsers may send neither
+/// `Origin` nor `Sec-Fetch-Site` with it), so [`access`] may let it through.
 fn route(method: &Method, segments: &[&str], body: &str) -> Result<Command, ApiError> {
     match (method, segments) {
         (&Method::POST, ["config"]) => {
@@ -278,7 +303,11 @@ mod tests {
         let (ended_tx, ended) = mpsc::channel();
         let serve_stop = stop.clone();
         thread::spawn(move || {
-            let server = http::spawn(listener, Arc::new(Api { cmd_tx }), limits, serve_stop);
+            let api = Api {
+                cmd_tx,
+                allowed_hosts: Vec::new(),
+            };
+            let server = http::spawn(listener, Arc::new(api), limits, serve_stop);
             server.unwrap().join().unwrap();
             let _ = ended_tx.send(());
         });
@@ -335,7 +364,7 @@ mod tests {
         // The server answers "100 Continue" when it starts reading the body.
         let mut stream = send(
             addr,
-            "POST /config HTTP/1.1\r\nHost: pktflow\r\nContent-Length: 2000\r\n\
+            "POST /config HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2000\r\n\
              Expect: 100-continue\r\n\r\n",
         );
         assert_eq!(status_line(&stream), "HTTP/1.1 100 Continue");
@@ -363,8 +392,8 @@ mod tests {
         (status, headers, body)
     }
 
-    const GET_CONFIG: &str = "GET /config HTTP/1.1\r\nHost: pktflow\r\n\r\n";
-    const GET_VERSION: &str = "GET /capabilities/version HTTP/1.1\r\nHost: pktflow\r\n\r\n";
+    const GET_CONFIG: &str = "GET /config HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const GET_VERSION: &str = "GET /capabilities/version HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
     #[test]
     fn pipelined_requests_of_a_connection_are_handled_one_at_a_time() {
@@ -460,7 +489,7 @@ mod tests {
             let client = send(
                 server.addr,
                 &format!(
-                    "POST /monitor/capture HTTP/1.1\r\nHost: pktflow\r\n\
+                    "POST /monitor/capture HTTP/1.1\r\nHost: localhost\r\n\
                      Content-Length: {}\r\n\r\n{body}",
                     body.len()
                 ),
@@ -564,8 +593,8 @@ mod tests {
         let listen = taken.local_addr().unwrap().to_string();
         let (cmd_tx, _cmd_rx) = mpsc::channel();
 
-        let err =
-            spawn(&listen, cmd_tx, StopFlag::new()).expect_err("the address is already in use");
+        let err = spawn(&listen, Vec::new(), cmd_tx, StopFlag::new())
+            .expect_err("the address is already in use");
 
         assert!(
             err.to_string()
@@ -597,7 +626,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (cmd_tx, cmd_rx) = mpsc::channel::<Request>();
         let stop = StopFlag::new();
-        serve_on(listener, cmd_tx, stop.clone()).unwrap();
+        serve_on(listener, Vec::new(), cmd_tx, stop.clone()).unwrap();
         let status = |data: &str| status_line(&send(addr, data));
 
         assert_eq!(
@@ -638,9 +667,33 @@ mod tests {
     }
 
     #[test]
+    fn no_get_endpoint_changes_anything() {
+        // Every path that `route` serves, whatever its method.
+        let paths: [&[&str]; 5] = [
+            &["config"],
+            &["control", "state"],
+            &["monitor", "metrics"],
+            &["monitor", "capture"],
+            &["capabilities", "version"],
+        ];
+        for path in paths {
+            assert!(
+                matches!(
+                    route(&Method::GET, path, ""),
+                    Err(_) | Ok(Command::GetConfig | Command::GetVersion)
+                ),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_request_that_cannot_be_handled_gets_an_otg_error() {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
-        let api = Api { cmd_tx };
+        let api = Api {
+            cmd_tx,
+            allowed_hosts: Vec::new(),
+        };
         for (failure, code, kind, detail) in [
             (
                 Failure::BodyTooLarge { limit: 12345 },
@@ -681,7 +734,7 @@ mod tests {
             ("DELETE /config", "HTTP/1.1 404 Not Found"),
             ("GET /control/state", "HTTP/1.1 404 Not Found"),
         ] {
-            let request = format!("{request_line} HTTP/1.1\r\nHost: pktflow\r\n\r\n");
+            let request = format!("{request_line} HTTP/1.1\r\nHost: localhost\r\n\r\n");
             assert_eq!(
                 status_line(&send(server.addr, &request)),
                 expected,
@@ -724,6 +777,98 @@ mod tests {
             serde_json::json!({"code": 400, "kind": "validation", "errors": ["boom"]})
         );
         server.stop.signal();
+    }
+
+    #[test]
+    fn requests_from_web_pages_are_refused_and_reach_no_command() {
+        let (received_tx, received) = mpsc::channel();
+        let server = start_server(move |request| {
+            received_tx.send(()).unwrap();
+            let _ = request.reply.send(Ok(Reply::Empty));
+        });
+        let own_host = format!("Host: {}\r\n", server.addr);
+        let state = r#"{"choice": "traffic", "traffic": {"choice": "flow_transmit", "flow_transmit": {"state": "stop"}}}"#;
+        for (request_line, body) in [
+            ("POST /config", "{}"),
+            ("POST /control/state", state),
+            ("GET /config", ""),
+            ("OPTIONS /config", ""),
+        ] {
+            for (headers, at_fault) in [
+                (
+                    format!("{own_host}Origin: http://example.com\r\n"),
+                    "Origin header",
+                ),
+                ("Host: example.com\r\n".to_string(), "Host header"),
+                (
+                    format!("{own_host}Sec-Fetch-Site: cross-site\r\n"),
+                    "Sec-Fetch-Site",
+                ),
+            ] {
+                let request = format!(
+                    "{request_line} HTTP/1.1\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let client = send(server.addr, &request);
+
+                let (status, response_headers, response) =
+                    read_response(&mut BufReader::new(&client));
+
+                assert_eq!(status, "HTTP/1.1 403 Forbidden", "{request}");
+                assert!(
+                    response_headers.contains(&"Content-Type: application/json".to_string()),
+                    "{response_headers:?}"
+                );
+                let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
+                assert_eq!(response["code"], 403, "{request}");
+                assert_eq!(response["kind"], "validation", "{request}");
+                assert_eq!(response["errors"].as_array().map(Vec::len), Some(1));
+                let error = response["errors"][0].as_str().unwrap_or_default();
+                assert!(error.contains(at_fault), "{request}: {error}");
+            }
+        }
+        assert!(received.try_recv().is_err(), "a command reached the daemon");
+        server.stop.signal();
+    }
+
+    #[test]
+    fn requests_of_other_clients_are_handled_whatever_their_content_type() {
+        let server = start_server(|request| {
+            let _ = request.reply.send(Ok(Reply::Empty));
+        });
+        for content_type in [
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "Content-Type: application/json\r\n",
+            "",
+        ] {
+            let request = format!(
+                "POST /config HTTP/1.1\r\nHost: {}\r\n{content_type}Content-Length: 2\r\n\r\n{{}}",
+                server.addr
+            );
+            let client = send(server.addr, &request);
+            assert_eq!(status_line(&client), "HTTP/1.1 200 OK", "{content_type:?}");
+        }
+        server.stop.signal();
+    }
+
+    #[test]
+    fn a_request_addressed_to_an_allowed_host_is_handled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Request>();
+        thread::spawn(move || cmd_rx.into_iter().for_each(answer));
+        let stop = StopFlag::new();
+        let allowed = vec!["dut1".parse().unwrap()];
+        serve_on(listener, allowed, cmd_tx, stop.clone()).unwrap();
+
+        for (host, expected) in [
+            ("dut1:7878", "HTTP/1.1 200 OK"),
+            ("dut2:7878", "HTTP/1.1 403 Forbidden"),
+        ] {
+            let request = format!("GET /config HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            assert_eq!(status_line(&send(addr, &request)), expected, "{host}");
+        }
+        stop.signal();
     }
 
     #[test]
