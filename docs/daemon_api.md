@@ -276,10 +276,10 @@ Requests whose request line or headers are not valid HTTP (400) or are too large
 
 - Request body: 1 MiB
 - Request line and headers: 64 KiB in total, at most 100 headers
-- Connections: 64 at a time. Further ones wait until one is closed
+- Connections: 64 at a time. Further ones wait until one is closed. A connection counts until its response has been delivered to the client
 - A connection is closed if no complete request header arrives within 30 seconds, which includes idle keep-alive connections
 - The whole request body must arrive within 30 seconds
-- A connection is closed if the client stops reading the response for 30 to 60 seconds, for example when a download is paused. A slow download is not interrupted, unless it is so slow (a few KiB/s or less) that it looks stopped
+- A connection is closed if the client stops reading the response for 30 to 60 seconds, for example when a download is paused. A slow download is not interrupted, unless it is so slow (a few KiB/s or less) that it looks stopped. All this also applies to a response the daemon has finished sending
 
 # Unsupported OTG features
 
