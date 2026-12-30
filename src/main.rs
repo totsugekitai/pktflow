@@ -1,11 +1,11 @@
 use std::{
     env,
-    fs::File,
+    path::Path,
     process::exit,
     sync::{Arc, RwLock},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod backend;
+mod capture_file;
 mod config;
 mod daemon;
 mod log;
@@ -112,8 +113,7 @@ fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
     // polling so that no received frame is missed.
     let pcap_handle = match &config.capture_file {
         Some(path) => {
-            let file = File::create(path)
-                .with_context(|| format!("Failed to create capture file {path}"))?;
+            let file = capture_file::open(Path::new(path))?;
             let session = backend.setup_capture(config.port_configs[1].pci().as_str(), file)?;
             info!("Capture to {path}.");
             Some(backend.spawn(PcapWorker::new(session))?)

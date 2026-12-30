@@ -36,6 +36,6 @@
 
 ## Unsafe code
 
-- Keep `unsafe` inside `src/backend/dpdk/`. The signal handler in `src/signal.rs` is the exception.
+- Keep `unsafe` inside `src/backend/dpdk/`. The exceptions are the signal handler in `src/signal.rs`, and the calls in `src/capture_file.rs` that read or change the user and groups of a thread.
 - Give each C object one owner that frees it in `Drop`.
 - State the reason next to each `unsafe impl Send` or `Sync`.

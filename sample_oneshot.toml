@@ -46,3 +46,4 @@ dst_ip = "2001:db8::2"
 
 [capture]
 file = "rx.pcapng" # write received frames to this pcapng file
+# An existing file is replaced; only the owner can read it (mode 0600).
