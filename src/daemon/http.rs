@@ -846,6 +846,9 @@ mod tests {
     /// Generous bound for anything that must not block.
     const TIMEOUT: Duration = Duration::from_secs(5);
     const GET: &str = "GET /a HTTP/1.1\r\nHost: pktflow\r\n\r\n";
+    /// The length of a response body left unread. The server's send buffer
+    /// holds all of one, and it is below the usual `net.core.wmem_max`.
+    const UNREAD_LEN: usize = 128 << 10;
 
     /// A request the handler waits on: answered through `reply`, and the
     /// handler panics if that is dropped instead.
@@ -891,10 +894,25 @@ mod tests {
         }
     }
 
-    /// A server whose requests the test answers itself.
+    /// A server whose requests the test answers itself. It can write a response
+    /// of [`UNREAD_LEN`] at once, whatever the client reads.
     fn start(limits: Limits) -> (TestServer, mpsc::Receiver<Call>) {
         let (calls_tx, calls) = mpsc::channel();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = new_runtime().unwrap().block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            // Accepted sockets inherit it, and are not autotuned within
+            // `net.ipv4.tcp_wmem`.
+            socket.set_send_buffer_size(UNREAD_LEN as u32).unwrap();
+            // Linux reports twice what it grants, to cover its bookkeeping,
+            // and silently grants no more than `net.core.wmem_max`.
+            let len = socket.send_buffer_size().unwrap() as usize;
+            assert!(
+                len >= 2 * UNREAD_LEN,
+                "send buffer of {len} bytes, net.core.wmem_max must be at least {UNREAD_LEN}"
+            );
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            socket.listen(128).unwrap().into_std().unwrap()
+        });
         let addr = listener.local_addr().unwrap();
         let stop = StopFlag::new();
         let server = spawn(listener, Arc::new(Test(calls_tx)), limits, stop.clone()).unwrap();
@@ -1384,13 +1402,14 @@ mod tests {
         assert!((received.len() as u64) < HUGE_LEN);
     }
 
-    /// Reading `len` bytes of body slowly at first, a chunk per `pause` for
-    /// `slow_for`, and then as fast as possible.
+    /// Reading `len` bytes of body slowly at first, `slow_chunk` bytes per
+    /// `pause` for `slow_for`, and then as fast as possible.
     #[derive(Clone, Copy)]
     struct SlowReading {
         len: u64,
         pause: Duration,
         slow_for: Duration,
+        slow_chunk: usize,
     }
 
     /// Returns how much of the body came.
@@ -1400,10 +1419,13 @@ mod tests {
         let mut received = 0;
         let started_at = Instant::now();
         while received < reading.len {
-            if started_at.elapsed() < reading.slow_for {
+            let len = if started_at.elapsed() < reading.slow_for {
                 thread::sleep(reading.pause);
-            }
-            match client.read(&mut chunk) {
+                reading.slow_chunk
+            } else {
+                chunk.len()
+            };
+            match client.read(&mut chunk[..len]) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => received += read as u64,
             }
@@ -1411,9 +1433,15 @@ mod tests {
         received
     }
 
-    fn assert_not_cut_off_while_reading(limits: Limits, reply: HttpReply, reading: SlowReading) {
+    fn assert_not_cut_off_while_reading(
+        limits: Limits,
+        connect: fn(SocketAddr) -> TcpStream,
+        reply: HttpReply,
+        reading: SlowReading,
+    ) {
         let (server, calls) = start(limits);
-        let client = send(server.addr, GET.as_bytes());
+        let mut client = connect(server.addr);
+        client.write_all(GET.as_bytes()).unwrap();
         assert!(
             calls
                 .recv_timeout(TIMEOUT)
@@ -1436,15 +1464,18 @@ mod tests {
             ..Limits::PRODUCTION
         };
         // Slow enough that the socket is not writable again within `stall`, and
-        // long enough to outlast it. The body is well beyond what the kernel
-        // buffers plus what is read meanwhile.
+        // long enough to outlast it: much less than the server's send buffer is
+        // read meanwhile. The small receive buffer makes each read shorten the
+        // send queue. The body is well beyond what the kernel buffers plus what
+        // is read meanwhile.
         let reading = SlowReading {
             len: 24 << 20,
             pause: stall / 5,
             slow_for: stall * 3 / 2,
+            slow_chunk: 4 * 1024,
         };
         let reply = file_reply(huge_file("slow"), reading.len);
-        assert_not_cut_off_while_reading(limits, reply, reading);
+        assert_not_cut_off_while_reading(limits, connect_with_small_buffer, reply, reading);
     }
 
     /// The server has the whole response buffered and is already waiting for
@@ -1461,9 +1492,10 @@ mod tests {
             len: HUGE_LEN,
             pause: header_timeout / 10,
             slow_for: header_timeout * 5 / 4,
+            slow_chunk: 128 * 1024,
         };
         let reply = text(vec![b'x'; HUGE_LEN as usize]);
-        assert_not_cut_off_while_reading(limits, reply, reading);
+        assert_not_cut_off_while_reading(limits, connect, reply, reading);
     }
 
     #[test]
@@ -2204,7 +2236,8 @@ mod tests {
     const CLOSING_GET: &str = "GET /a HTTP/1.1\r\nHost: pktflow\r\nConnection: close\r\n\r\n";
 
     /// A client whose receive buffer is far smaller than a response of
-    /// [`MIB`], so that most of one stays with the server until it is read.
+    /// [`UNREAD_LEN`], so that most of one stays with the server until it is
+    /// read.
     fn connect_with_small_buffer(addr: SocketAddr) -> TcpStream {
         let stream = new_runtime().unwrap().block_on(async {
             let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -2218,9 +2251,9 @@ mod tests {
         stream
     }
 
-    /// A client that has sent `request` and been answered with [`MIB`] bytes,
-    /// none of which it has read yet. The server can write all of them at once,
-    /// so that no write is left pending.
+    /// A client that has sent `request` and been answered with [`UNREAD_LEN`]
+    /// bytes, none of which it has read yet. The server can write all of them at
+    /// once (see [`start`]), so that no write is left pending.
     fn leave_response_unread(
         server: &TestServer,
         calls: &mpsc::Receiver<Call>,
@@ -2241,7 +2274,7 @@ mod tests {
         client.write_all(request.as_bytes()).unwrap();
         let call = calls.recv_timeout(TIMEOUT).unwrap();
         before_answer(&client);
-        assert!(call.reply.send(text(vec![b'x'; MIB])).is_ok());
+        assert!(call.reply.send(text(vec![b'x'; UNREAD_LEN])).is_ok());
         client
     }
 
@@ -2269,7 +2302,7 @@ mod tests {
 
         let response = read_to_close(&client);
 
-        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(UNREAD_LEN))));
         assert_served(&calls, &next);
     }
 
@@ -2310,7 +2343,7 @@ mod tests {
 
         let response = read_to_close(&client);
 
-        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(UNREAD_LEN))));
         // The server notices the delivery a little later than the client.
         assert_answered_again(server.addr);
     }
@@ -2347,7 +2380,7 @@ mod tests {
         let end = client.read_to_end(&mut received).map_err(|e| e.kind());
 
         assert_eq!(end.err(), Some(io::ErrorKind::ConnectionReset));
-        assert!(received.len() < MIB, "{}", received.len());
+        assert!(received.len() < UNREAD_LEN, "{}", received.len());
     }
 
     #[test]
@@ -2382,7 +2415,7 @@ mod tests {
 
         let response = read_to_close(&client);
 
-        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(UNREAD_LEN))));
         assert_served(&calls, &next);
     }
 
@@ -2416,13 +2449,29 @@ mod tests {
 
         // Each step is large enough for the send queue to shrink, and all of
         // them together take twice the timeout.
-        let mut chunk = vec![0; 64 * 1024];
-        for _ in 0..MIB / chunk.len() {
+        let mut chunk = vec![0; UNREAD_LEN / 16];
+        for _ in 0..16 {
             thread::sleep(stall / 8);
             client.read_exact(&mut chunk).expect("cut off");
         }
 
         assert!(started_at.elapsed() > stall);
+    }
+
+    #[test]
+    fn a_response_left_unread_for_less_than_the_stall_timeout_is_delivered() {
+        // A quarter of it is left for a delayed test thread.
+        let stall = Duration::from_secs(2);
+        let (server, calls) = start(Limits {
+            write_stall_timeout: stall,
+            ..Limits::PRODUCTION
+        });
+        let client = leave_response_unread(&server, &calls, CLOSING_GET);
+
+        thread::sleep(stall * 3 / 4);
+        let response = read_to_close(&client);
+
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(UNREAD_LEN))));
     }
 
     /// The kernel goes on reporting a send queue for a connection that the
@@ -2461,7 +2510,7 @@ mod tests {
 
         let response = read_to_close(&client);
 
-        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(UNREAD_LEN))));
         assert_served(&calls, &next);
     }
 
@@ -2483,7 +2532,7 @@ mod tests {
 
         let response = read_to_close(&client);
 
-        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(UNREAD_LEN))));
     }
 
     #[test]
@@ -2523,7 +2572,7 @@ mod tests {
 
         assert!(stopped_at.elapsed() < shutdown_grace / 2);
         let response = read_to_close(&client);
-        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(UNREAD_LEN))));
     }
 
     #[test]
@@ -2578,7 +2627,7 @@ mod tests {
         server.ended.recv_timeout(TIMEOUT).unwrap();
 
         let response = read_to_close(&client);
-        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(UNREAD_LEN))));
     }
 
     #[test]
