@@ -79,10 +79,11 @@ uint16_t dpdk_port_get_id(const dpdk_port_t *p) { return p->port_id; }
 int dpdk_port_configure(
         dpdk_port_t *p,
         const uint16_t nb_rxq,
-        const uint16_t nb_txq) {
+        const uint16_t nb_txq,
+        const uint16_t mtu) {
         int ret;
         // TODO: Use NIC offload.
-        const struct rte_eth_conf port_conf = {0};
+        const struct rte_eth_conf port_conf = {.rxmode = {.mtu = mtu}};
         ret = rte_eth_dev_configure(p->port_id, nb_rxq, nb_txq, &port_conf);
         if (ret != 0) {
                 return ret;
@@ -105,6 +106,16 @@ int dpdk_port_start(dpdk_port_t *p) {
         return 0;
 }
 
+int dpdk_port_stop(dpdk_port_t *p) { return rte_eth_dev_stop(p->port_id); }
+
+int dpdk_port_get_mtu(const dpdk_port_t *p, uint16_t *mtu) {
+        return rte_eth_dev_get_mtu(p->port_id, mtu);
+}
+
+int dpdk_port_set_mtu(dpdk_port_t *p, uint16_t mtu) {
+        return rte_eth_dev_set_mtu(p->port_id, mtu);
+}
+
 int dpdk_port_get_stats(const dpdk_port_t *p, dpdk_port_stats_t *out) {
         struct rte_eth_stats stats;
         const int ret = rte_eth_stats_get(p->port_id, &stats);
@@ -122,13 +133,17 @@ int dpdk_port_get_stats(const dpdk_port_t *p, dpdk_port_stats_t *out) {
         return 0;
 }
 
-int dpdk_port_get_link(const dpdk_port_t *p, int *link_up) {
+int dpdk_port_get_link(
+        const dpdk_port_t *p,
+        int *link_up,
+        uint32_t *link_speed) {
         struct rte_eth_link link;
         const int ret = rte_eth_link_get_nowait(p->port_id, &link);
         if (ret < 0) {
                 return ret;
         }
         *link_up = link.link_status == RTE_ETH_LINK_UP;
+        *link_speed = link.link_speed;
         return 0;
 }
 

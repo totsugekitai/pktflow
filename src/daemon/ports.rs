@@ -44,7 +44,7 @@ pub fn plan_ports<'a>(
     for (name, port) in &current {
         ensure!(
             new.get(*name).is_none_or(|config| config == port.config),
-            "port {name:?}: changing its location/rxq/txq/rxd requires removing and re-adding it"
+            "port {name:?}: changing its location/rxq/txq/rxd/mtu requires removing and re-adding it"
         );
     }
     let mut add: Vec<(String, PortConfig)> = new
@@ -339,6 +339,25 @@ mod tests {
             let msg = format!("{err:#}");
             assert!(msg.contains("port \"p1\": changing its location"), "{msg}");
         }
+    }
+
+    #[test]
+    fn plan_rejects_changing_the_mtu_of_a_port() {
+        let old = config("0000:01:00.0");
+        let current = CurrentPort {
+            name: "p1",
+            config: &old,
+            tx_running: false,
+            capture_running: false,
+        };
+        let changed = config("0000:01:00.0").with_mtu(9000).unwrap();
+
+        let err = plan_ports([current], &HashMap::from([("p1".to_string(), changed)])).unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains("port \"p1\""), "{msg}");
+        assert!(msg.contains("mtu"), "{msg}");
+        assert!(msg.contains("removing and re-adding"), "{msg}");
     }
 
     #[test]

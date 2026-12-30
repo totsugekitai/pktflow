@@ -12,11 +12,23 @@ use std::{
 
 use anyhow::{Context, Error, Result};
 
-use crate::backend::dpdk::{ffi, mbuf::MbufBurst, mempool::Mempool, port::Port};
+use crate::{
+    backend::{
+        dpdk::{ffi, mbuf::MbufBurst, mempool::Mempool, port::Port},
+        max_frame_len,
+    },
+    proto::ether::FCS_LEN,
+};
 
-/// Upper bound on captured bytes per packet. Longer frames are truncated
-/// in the capture file (the original length is still recorded).
-const SNAPLEN: u32 = 2048;
+/// Smallest upper bound on captured bytes per packet. Longer frames are
+/// truncated in the capture file (the original length is still recorded).
+const MIN_SNAPLEN: u32 = 2048;
+
+/// Upper bound on captured bytes per packet of a port with this MTU, so that
+/// every frame it receives is captured whole.
+fn snaplen(mtu: u16) -> u32 {
+    MIN_SNAPLEN.max((max_frame_len(mtu) + FCS_LEN) as u32)
+}
 
 /// Sizing of the capture mempool. It doubles as the backpressure buffer:
 /// when the pcap worker falls behind, the pool runs dry and further
@@ -124,6 +136,7 @@ pub(super) struct Capture {
     pool: Arc<Mutex<Mempool>>,
     tx: mpsc::Sender<CapturedMbuf>,
     dropped: Arc<AtomicU64>,
+    snaplen: u32,
 }
 
 impl Capture {
@@ -136,7 +149,7 @@ impl Capture {
                     self.queue_id,
                     m.as_ptr(),
                     pool.ptr.as_ptr(),
-                    SNAPLEN,
+                    self.snaplen,
                 )
             };
             // A failed copy means the capture pool is exhausted (the
@@ -167,7 +180,8 @@ pub struct CaptureSession {
 /// writer-side session. Must be called before the Rx worker starts.
 pub(super) fn setup(port: &mut Port, file: File) -> Result<CaptureSession> {
     let port_id = port.id();
-    let mbuf_size = unsafe { ffi::dpdk_pcapng_mbuf_size(SNAPLEN) };
+    let snaplen = snaplen(port.mtu());
+    let mbuf_size = unsafe { ffi::dpdk_pcapng_mbuf_size(snaplen) };
     let mbuf_size = u16::try_from(mbuf_size).context("Capture mbuf size exceeds u16")?;
     // The name must be unique among live mempools; one capture per port
     // at a time is enforced by the callers, so the port id suffices.
@@ -190,6 +204,7 @@ pub(super) fn setup(port: &mut Port, file: File) -> Result<CaptureSession> {
         pool: pool.clone(),
         tx,
         dropped: dropped.clone(),
+        snaplen,
     });
 
     Ok(CaptureSession {
@@ -199,4 +214,18 @@ pub(super) fn setup(port: &mut Port, file: File) -> Result<CaptureSession> {
         dropped,
         _pool: pool,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_length_holds_a_whole_frame_of_the_mtu() {
+        assert_eq!(snaplen(64), 2048);
+        assert_eq!(snaplen(1500), 2048);
+        // The frame and its FCS.
+        assert_eq!(snaplen(9000), 9022);
+        assert_eq!(snaplen(14000), 14022);
+    }
 }

@@ -1,6 +1,6 @@
 # 0003. Pace Tx by credit and define bit rates at L2
 
-- Status: Accepted
+- Status: Superseded by [0009](0009-pace-by-frame-cost.md)
 - Date: 2026-07-07
 - Source: design notes
 

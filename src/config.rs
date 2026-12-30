@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
 use crate::{
-    backend::MAX_FRAME_LEN,
+    backend::{DEFAULT_MTU, MAX_FRAME_LEN},
     proto::{
         arp::ArpOp,
         stream::{L3Spec, Rate, StreamSpec},
@@ -131,6 +131,7 @@ pub struct PortConfig {
     nb_rxq: u16,
     nb_txq: u16,
     nb_rxd: u16,
+    mtu: u16,
 }
 
 impl PortConfig {
@@ -147,6 +148,7 @@ impl PortConfig {
             nb_rxq,
             nb_txq,
             nb_rxd,
+            mtu: DEFAULT_MTU,
         })
     }
 
@@ -166,6 +168,29 @@ impl PortConfig {
     pub fn nb_rxd(&self) -> u16 {
         self.nb_rxd
     }
+
+    /// The same port with another MTU than the default.
+    pub fn with_mtu(self, mtu: u32) -> Result<Self> {
+        Ok(Self {
+            mtu: validate_mtu(mtu)?,
+            ..self
+        })
+    }
+
+    pub fn mtu(&self) -> u16 {
+        self.mtu
+    }
+}
+
+/// Smallest and largest MTU of a port, the range of OTG's `Layer1.mtu`.
+pub const MIN_MTU: u16 = 64;
+pub const MAX_MTU: u16 = 14000;
+
+pub fn validate_mtu(mtu: u32) -> Result<u16> {
+    u16::try_from(mtu)
+        .ok()
+        .filter(|mtu| (MIN_MTU..=MAX_MTU).contains(mtu))
+        .with_context(|| format!("mtu {mtu} is out of range (must be {MIN_MTU}..={MAX_MTU})"))
 }
 
 /// Smallest rx ring accepted. mlx5's vectorised rx replenishes nothing at 16
@@ -1139,6 +1164,21 @@ dst_ip = "10.0.0.2"
         let err = PortConfig::new("0000:02:00.0", 1, 0, 1024).unwrap_err();
         assert!(err.to_string().contains("txq"), "{err}");
         assert!(PortConfig::new("0000:02:00.0", 1, 1, 1024).is_ok());
+    }
+
+    #[test]
+    fn port_config_has_an_mtu_within_the_otg_range_1500_by_default() {
+        let config = PortConfig::new("0000:02:00.0", 1, 1, 1024).unwrap();
+        assert_eq!(config.mtu(), 1500);
+        for mtu in [64, 14000] {
+            let changed = config.clone().with_mtu(mtu).unwrap();
+            assert_eq!(u32::from(changed.mtu()), mtu);
+        }
+        for mtu in [0, 63, 14001, 65600] {
+            let msg = config.clone().with_mtu(mtu).unwrap_err().to_string();
+            assert!(msg.contains(&format!("mtu {mtu} ")), "{msg}");
+            assert!(msg.contains("64..=14000"), "{msg}");
+        }
     }
 
     #[test]

@@ -49,6 +49,7 @@ impl Context<Uninited> {
                     .pci_addr(cfg.pci().as_str())
                     .rx_queues(cfg.nb_rxq())
                     .rx_descs(cfg.nb_rxd())
+                    .mtu(cfg.mtu())
                     .tx_queues(cfg.nb_txq())
                     .lcores(self.nb_lcores)
                     .build()
@@ -86,6 +87,7 @@ impl Context<AllInited> {
                 .pci_addr(cfg.pci().as_str())
                 .rx_queues(cfg.nb_rxq())
                 .rx_descs(cfg.nb_rxd())
+                .mtu(cfg.mtu())
                 .tx_queues(cfg.nb_txq())
                 .lcores(self.nb_lcores)
                 .build()?

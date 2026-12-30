@@ -18,4 +18,4 @@ Create one mempool per port, sized from the port's queue and descriptor counts p
 - The Rx ring size is rounded up to a power of two when sizing the pool, because some drivers (mlx5) do the same.
 - `rxd = 0`, which DPDK reads as "use the driver's default", cannot be accepted, because the size of the ring would be unknown.
 - When building a port fails, its device must be detached before the pool is freed, so that the port can be added again.
-- Captures use a separate pool of fixed size, so a slow capture never takes mbufs from the Rx path.
+- Captures use a separate pool with a fixed number of mbufs, so a slow capture never takes mbufs from the Rx path.

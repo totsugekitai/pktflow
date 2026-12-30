@@ -6,12 +6,13 @@ An ADR records one design decision: the situation, what was decided, what was re
 |-----|----------|--------|
 | [0001](0001-otg-rest-api.md) | Use the Open Traffic Generator REST API in daemon mode | Accepted |
 | [0002](0002-statistics-without-worker.md) | Collect statistics without a dedicated worker | Accepted |
-| [0003](0003-credit-based-tx-pacing.md) | Pace Tx by credit and define bit rates at L2 | Accepted |
+| [0003](0003-credit-based-tx-pacing.md) | Pace Tx by credit and define bit rates at L2 | Superseded by 0009 |
 | [0004](0004-mempool-per-port.md) | Give each port its own mempool | Accepted |
 | [0005](0005-hyper-http-server.md) | Serve the REST API with hyper | Accepted |
 | [0006](0006-unauthenticated-api.md) | Leave the REST API unauthenticated | Accepted |
 | [0007](0007-discard-frames-on-link-down.md) | Discard frames in pktflow while a link is set down | Accepted |
 | [0008](0008-kani-and-miri.md) | Verify Rust code with Kani and Miri | Accepted |
+| [0009](0009-pace-by-frame-cost.md) | Pace Tx by the cost of each frame | Accepted |
 
 ADRs 0001 to 0008 were written on 2026-12-30 from commit messages, pull requests, and design notes. Their dates are those of the decisions, so they are not in numerical order.
 

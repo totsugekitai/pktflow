@@ -30,7 +30,7 @@ use std::{
 
 use anyhow::{Context as aContext, Result, bail, ensure};
 use tokio::sync::oneshot;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::{
     backend::{
@@ -41,8 +41,8 @@ use crate::{
     config::{Config, PortConfig, find_duplicate_pci},
     daemon::{
         flows::{
-            PortStart, RunningFlows, WorkerFlows, check_running_flows, flow_transmit, paused_flows,
-            plan_resume, plan_start, plan_stop, resolve_names, resume_workers,
+            PortStart, Resources, RunningFlows, WorkerFlows, check_running_flows, flow_transmit,
+            paused_flows, plan_resume, plan_start, plan_stop, resolve_names, resume_workers,
         },
         otg::{flow::FlowConfig, model},
         ports::{CurrentPort, PortOps, apply_plan, plan_ports},
@@ -80,6 +80,8 @@ enum Command {
 
 enum Reply {
     Empty,
+    /// Success, with what of the request was accepted but ignored.
+    Warnings(Vec<String>),
     Config(model::Config),
     Metrics(model::MetricsResponse),
     Pcap(File),
@@ -217,6 +219,7 @@ pub fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
         ports: HashMap::new(),
         flows: HashMap::new(),
         captures: HashMap::new(),
+        layer1: Vec::new(),
         flow_counters: HashMap::new(),
         port_rates: RateHistory::default(),
         flow_rates: RateHistory::default(),
@@ -260,6 +263,14 @@ fn running_flows(ports: &HashMap<String, PortEntry>) -> RunningFlows<'_> {
         .collect()
 }
 
+/// The link speed of the port `name`, as [`crate::backend::Port::link_speed`].
+fn link_speed(ports: &HashMap<String, PortEntry>, name: &str) -> Result<Option<u32>> {
+    let entry = ports
+        .get(name)
+        .with_context(|| format!("no port {name:?}"))?;
+    entry.port.read().unwrap().link_speed()
+}
+
 /// Creates the file of a new capture. An existing file of that name is
 /// unlinked rather than truncated: a download may still be streaming it.
 fn create_capture_file(path: &Path) -> Result<File> {
@@ -275,8 +286,11 @@ fn create_capture_file(path: &Path) -> Result<File> {
 }
 
 /// Parses and validates the port list of a `POST /config` request, keyed
-/// by port name.
-fn validate_ports(ports: &[model::Port]) -> Result<HashMap<String, PortConfig>> {
+/// by port name, with its `layer1` settings applied.
+fn validate_ports(
+    ports: &[model::Port],
+    layer1: &[model::Layer1],
+) -> Result<HashMap<String, PortConfig>> {
     let mut new_ports: HashMap<String, PortConfig> = HashMap::new();
     for p in ports {
         ensure!(
@@ -294,7 +308,42 @@ fn validate_ports(ports: &[model::Port]) -> Result<HashMap<String, PortConfig>> 
     if let Some((first, second, pci)) = find_duplicate_pci(pcis) {
         bail!("duplicate PCI address {pci} on ports {first:?} and {second:?}");
     }
+    model::apply_layer1(layer1, &mut new_ports)?;
     Ok(new_ports)
+}
+
+/// Parses and validates the flows of a `POST /config` request against its
+/// `ports`, keyed by flow name.
+fn validate_flows(
+    flows: &[model::Flow],
+    ports: &HashMap<String, PortConfig>,
+) -> Result<HashMap<String, model::Flow>> {
+    let mut new_flows: HashMap<String, model::Flow> = HashMap::new();
+    for f in flows {
+        let parsed =
+            FlowConfig::try_from(f.clone()).with_context(|| format!("flow {:?}", f.name))?;
+        ensure!(
+            ports.contains_key(&parsed.tx_name),
+            "flow {:?}: tx_name {:?} is not a configured port",
+            f.name,
+            parsed.tx_name
+        );
+        parsed.check_frame_size(ports[&parsed.tx_name].mtu())?;
+        for rx in &parsed.rx_names {
+            ensure!(
+                ports.contains_key(rx),
+                "flow {:?}: rx_names includes unknown port {:?}",
+                f.name,
+                rx
+            );
+        }
+        ensure!(
+            new_flows.insert(f.name.clone(), f.clone()).is_none(),
+            "duplicate flow name {:?}",
+            f.name
+        );
+    }
+    Ok(new_flows)
 }
 
 /// What outlives a port's removal, so that it can be restored.
@@ -412,6 +461,7 @@ struct Daemon {
     /// actually started or its metrics computed.
     flows: HashMap<String, model::Flow>,
     captures: HashMap<String, model::Capture>,
+    layer1: Vec<model::Layer1>,
     /// Per-flow Tx counters, keyed by flow name. Persist across
     /// start/stop cycles like port counters do, except a `start`
     /// resets the counters of the flows it (re)starts.
@@ -466,6 +516,7 @@ impl Daemon {
             ports,
             captures: self.captures.values().cloned().collect(),
             flows: self.flows.values().cloned().collect(),
+            layer1: self.layer1.clone(),
         })
     }
 
@@ -474,32 +525,10 @@ impl Daemon {
     // -------------------------------------------------------------
 
     fn set_config(&mut self, backend: &mut DpdkBackend, config: model::Config) -> Result<Reply> {
-        let new_ports = validate_ports(&config.ports)?;
+        let new_ports = validate_ports(&config.ports, &config.layer1)?;
+        let warnings = config.warnings();
 
-        let mut new_flows: HashMap<String, model::Flow> = HashMap::new();
-        for f in &config.flows {
-            let parsed =
-                FlowConfig::try_from(f.clone()).with_context(|| format!("flow {:?}", f.name))?;
-            ensure!(
-                new_ports.contains_key(&parsed.tx_name),
-                "flow {:?}: tx_name {:?} is not a configured port",
-                f.name,
-                parsed.tx_name
-            );
-            for rx in &parsed.rx_names {
-                ensure!(
-                    new_ports.contains_key(rx),
-                    "flow {:?}: rx_names includes unknown port {:?}",
-                    f.name,
-                    rx
-                );
-            }
-            ensure!(
-                new_flows.insert(f.name.clone(), f.clone()).is_none(),
-                "duplicate flow name {:?}",
-                f.name
-            );
-        }
+        let new_flows = validate_flows(&config.flows, &new_ports)?;
 
         let mut new_captures: HashMap<String, model::Capture> = HashMap::new();
         for c in &config.captures {
@@ -539,7 +568,11 @@ impl Daemon {
 
         self.flows = new_flows;
         self.captures = new_captures;
-        Ok(Reply::Empty)
+        for warning in &warnings {
+            warn!("{warning}");
+        }
+        self.layer1 = config.layer1;
+        Ok(Reply::Warnings(warnings))
     }
 
     // -------------------------------------------------------------
@@ -667,7 +700,10 @@ impl Daemon {
             &running_flows(&self.ports),
             &self.flows,
             &self.flow_counters,
-            self.flow_table_limit,
+            &Resources {
+                table_bytes: self.flow_table_limit,
+                link_speed: &|port| link_speed(&self.ports, port),
+            },
             &paused,
         )?;
         self.spawn_tx(backend, plan)?;
@@ -756,7 +792,10 @@ impl Daemon {
             &running_flows(&self.ports),
             &self.flows,
             &self.flow_counters,
-            self.flow_table_limit,
+            &Resources {
+                table_bytes: self.flow_table_limit,
+                link_speed: &|port| link_speed(&self.ports, port),
+            },
         )?;
         // The starts can fail, so they come first.
         self.spawn_tx(backend, plan.starts)?;
@@ -1008,8 +1047,11 @@ mod tests {
 
     #[test]
     fn ports_sharing_a_pci_address_are_rejected() {
-        let err = validate_ports(&[port("tx", "0000:0a:00.0"), port("rx", "0000:0A:00.0?rxq=2")])
-            .unwrap_err();
+        let err = validate_ports(
+            &[port("tx", "0000:0a:00.0"), port("rx", "0000:0A:00.0?rxq=2")],
+            &[],
+        )
+        .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("duplicate PCI address 0000:0a:00.0"), "{msg}");
         assert!(msg.contains("ports \"tx\" and \"rx\""), "{msg}");
@@ -1017,17 +1059,23 @@ mod tests {
 
     #[test]
     fn duplicate_port_names_are_rejected() {
-        let err =
-            validate_ports(&[port("p1", "0000:02:00.0"), port("p1", "0000:02:00.1")]).unwrap_err();
+        let err = validate_ports(
+            &[port("p1", "0000:02:00.0"), port("p1", "0000:02:00.1")],
+            &[],
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("duplicate port name"), "{err}");
     }
 
     #[test]
     fn distinct_ports_keep_their_own_settings() {
-        let ports = validate_ports(&[
-            port("tx", "0000:0a:00.0?rxq=2&txq=3&rxd=128"),
-            port("rx", "0000:0a:00.1"),
-        ])
+        let ports = validate_ports(
+            &[
+                port("tx", "0000:0a:00.0?rxq=2&txq=3&rxd=128"),
+                port("rx", "0000:0a:00.1"),
+            ],
+            &[],
+        )
         .unwrap();
         assert_eq!(
             ports,
@@ -1042,5 +1090,95 @@ mod tests {
                 ),
             ])
         );
+    }
+
+    #[test]
+    fn layer1_is_applied_to_the_configured_ports() {
+        let layer1 = [model::Layer1 {
+            name: "l1".into(),
+            port_names: vec!["p1".into()],
+            mtu: Some(9000),
+            other: Default::default(),
+        }];
+        let ports = validate_ports(&[port("p1", "0000:02:00.0")], &layer1).unwrap();
+        assert_eq!(ports["p1"].mtu(), 9000);
+    }
+
+    #[test]
+    fn a_flow_too_long_for_its_tx_port_is_rejected() {
+        let flow = |size: u32| -> model::Flow {
+            serde_json::from_value(serde_json::json!({
+                "name": "f1",
+                "tx_rx": {"choice": "port", "port": {"tx_name": "p2", "rx_names": ["p1"]}},
+                "packet": [{"choice": "ethernet"}, {"choice": "ipv4", "ipv4": {}}],
+                "size": {"fixed": size},
+            }))
+            .unwrap()
+        };
+        // Only the Tx port counts, not the Rx one with its default MTU.
+        let ports = HashMap::from([
+            (
+                "p1".to_string(),
+                PortConfig::new("0000:0a:00.0", 1, 1, 1024).unwrap(),
+            ),
+            (
+                "p2".to_string(),
+                PortConfig::new("0000:0a:00.1", 1, 1, 1024)
+                    .unwrap()
+                    .with_mtu(9000)
+                    .unwrap(),
+            ),
+        ]);
+        validate_flows(&[flow(9022)], &ports).unwrap();
+        let msg = format!("{:#}", validate_flows(&[flow(9023)], &ports).unwrap_err());
+        assert!(msg.contains("limit of 9022"), "{msg}");
+    }
+
+    /// A flow from `tx_name` to `rx_names`, between the ports of
+    /// [`two_ports`].
+    fn flow_between(name: &str, tx_name: &str, rx_names: &[&str]) -> model::Flow {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "tx_rx": {"choice": "port", "port": {"tx_name": tx_name, "rx_names": rx_names}},
+            "packet": [{"choice": "ethernet"}, {"choice": "ipv4", "ipv4": {}}],
+        }))
+        .unwrap()
+    }
+
+    fn two_ports() -> HashMap<String, PortConfig> {
+        validate_ports(
+            &[port("p1", "0000:0a:00.0"), port("p2", "0000:0a:00.1")],
+            &[],
+        )
+        .unwrap()
+    }
+
+    fn flow_error(flows: &[model::Flow]) -> String {
+        format!("{:#}", validate_flows(flows, &two_ports()).unwrap_err())
+    }
+
+    #[test]
+    fn a_flow_from_an_unknown_tx_port_is_rejected() {
+        assert_eq!(
+            flow_error(&[flow_between("f1", "p3", &["p2"])]),
+            "flow \"f1\": tx_name \"p3\" is not a configured port"
+        );
+    }
+
+    #[test]
+    fn a_flow_to_an_unknown_rx_port_is_rejected() {
+        assert_eq!(
+            flow_error(&[flow_between("f1", "p1", &["p2", "p3"])]),
+            "flow \"f1\": rx_names includes unknown port \"p3\""
+        );
+    }
+
+    #[test]
+    fn duplicate_flow_names_are_rejected() {
+        let flows = [
+            flow_between("f1", "p1", &["p2"]),
+            flow_between("f1", "p2", &["p1"]),
+        ];
+        assert_eq!(flow_error(&flows), "duplicate flow name \"f1\"");
     }
 }

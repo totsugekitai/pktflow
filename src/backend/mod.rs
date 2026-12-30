@@ -3,11 +3,25 @@ use std::sync::{Arc, RwLock};
 use anyhow::Result;
 use serde::Serialize;
 
+use crate::proto::{ether::EtherHdr, vlan::VlanTag};
+
 pub mod dpdk;
 
-/// Longest frame, without the FCS, that a port sends with the default MTU of
-/// 1500, VLAN tag included.
-pub const MAX_FRAME_LEN: usize = 1518;
+/// MTU of a port that is not configured with another one.
+pub const DEFAULT_MTU: u16 = 1500;
+
+/// Bytes a frame has beyond the MTU, the FCS aside: the Ethernet header (14)
+/// and one VLAN tag (4).
+const L2_OVERHEAD: usize = EtherHdr::LEN + VlanTag::LEN;
+
+/// Longest frame, without the FCS, that a port with this MTU sends.
+pub const fn max_frame_len(mtu: u16) -> usize {
+    mtu as usize + L2_OVERHEAD
+}
+
+/// Longest frame, without the FCS, that a port sends with the default MTU,
+/// VLAN tag included.
+pub const MAX_FRAME_LEN: usize = max_frame_len(DEFAULT_MTU);
 
 /// Hardware-level counters of one port as reported by the backend
 /// (`rte_eth_stats` for DPDK). Values are cumulative since port start.
@@ -33,14 +47,18 @@ pub trait Port: Send + Sync {
     /// Reads the current link status without waiting for negotiation.
     /// Safe to call from any thread while workers are polling the port.
     fn link_up(&self) -> Result<bool>;
+    /// The speed of the link in Mbit/s, `None` if the link is down or the
+    /// driver does not know it. Does not wait either.
+    fn link_speed(&self) -> Result<Option<u32>>;
     /// Forces the link administratively up or down. Not every PHY/driver
     /// supports this. While it is down the port neither sends nor delivers
     /// frames, even where the driver would keep passing them; a new port is
     /// up.
     fn set_link(&mut self, up: bool) -> Result<()>;
     /// Sends the given frames onto the wire and returns how many were
-    /// really sent. Frames are discarded, not sent, while the link is set
-    /// down with [`Port::set_link`].
+    /// really sent, which are the first ones of `frames`. Frames are
+    /// discarded, not sent, while the link is set down with
+    /// [`Port::set_link`].
     fn send_frames(&mut self, frames: &[&[u8]]) -> Result<usize>;
     /// Polls once for received frames and invokes `on_frame` for each.
     /// Returns the number of frames received. While the link is set down with
@@ -70,4 +88,16 @@ pub trait Backend {
     fn spawn<W: Worker + 'static>(&mut self, worker: W) -> Result<Self::Handle>;
     /// Blocks until the worker identified by `handle` has finished.
     fn wait(&self, handle: Self::Handle);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_longest_frame_adds_the_ethernet_header_and_a_vlan_tag_to_the_mtu() {
+        assert_eq!(max_frame_len(1500), 1518);
+        assert_eq!(max_frame_len(9000), 9018);
+        assert_eq!(MAX_FRAME_LEN, max_frame_len(DEFAULT_MTU));
+    }
 }
