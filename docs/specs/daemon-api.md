@@ -225,7 +225,7 @@ curl -X POST localhost:7878/control/state -d '{
 - tx_rx: only `port`. `tx_name` is the transmitting port. `rx_names` is optional; its first entry is reported as `port_rx`
 - packet: one `ethernet` header, an optional `vlan` header, and exactly one of `ipv4`, `ipv6`, or `arp`
 - size: only `fixed`. Frame length in bytes including the FCS (default: 64, at most 1522, because the port MTU stays at the default of 1500). Ignored for ARP, but the limit still applies
-- rate: `pps`, `bps`, `kbps`, `mbps`, or `gbps` (integers). Sends at full speed if omitted. Bit rates count L2 frames without the FCS, preamble, and IFG. A `kbps` or `mbps` value must fit in an unsigned 64-bit integer when converted to bits per second
+- rate: `pps`, `bps`, `kbps`, `mbps`, or `gbps` (integers, at least 1). Sends at full speed if omitted. Bit rates count L2 frames without the FCS, preamble, and IFG. A `kbps` or `mbps` value must fit in an unsigned 64-bit integer when converted to bits per second
 - duration: `continuous` (default) or `fixed_packets`
 
 Header fields (all optional):

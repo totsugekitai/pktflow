@@ -429,11 +429,22 @@ fn default_choice_pps() -> String {
     "pps".into()
 }
 
+/// Rejects a rate of 0, which never sends.
+fn at_least_one(choice: &str, value: u64) -> Result<u64> {
+    ensure!(
+        value >= 1,
+        "flow rate {choice} must be at least 1, got {value}"
+    );
+    Ok(value)
+}
+
 /// Converts a rate given in units of `bits` bits per second.
 fn to_bps(choice: &str, value: u64, bits: u64) -> Result<u64> {
-    value.checked_mul(bits).with_context(|| {
-        format!("flow rate {choice} ({value}) does not fit in u64 bits per second")
-    })
+    at_least_one(choice, value)?
+        .checked_mul(bits)
+        .with_context(|| {
+            format!("flow rate {choice} ({value}) does not fit in u64 bits per second")
+        })
 }
 
 impl TryFrom<Rate> for crate::proto::stream::Rate {
@@ -442,11 +453,11 @@ impl TryFrom<Rate> for crate::proto::stream::Rate {
     fn try_from(r: Rate) -> Result<Self> {
         use crate::proto::stream::Rate as R;
         Ok(match r.choice.as_str() {
-            "pps" => R::Pps(r.pps.unwrap_or(1000)),
-            "bps" => R::Bps(r.bps.unwrap_or(1_000_000_000)),
+            "pps" => R::Pps(at_least_one("pps", r.pps.unwrap_or(1000))?),
+            "bps" => R::Bps(at_least_one("bps", r.bps.unwrap_or(1_000_000_000))?),
             "kbps" => R::Bps(to_bps("kbps", r.kbps.unwrap_or(1_000_000), 1_000)?),
             "mbps" => R::Bps(to_bps("mbps", r.mbps.unwrap_or(1_000), 1_000_000)?),
-            "gbps" => R::Bps(r.gbps.unwrap_or(1) as u64 * 1_000_000_000),
+            "gbps" => R::Bps(at_least_one("gbps", r.gbps.unwrap_or(1).into())? * 1_000_000_000),
             "percentage" => bail!(
                 "flow rate choice \"percentage\" is not supported (pktflow does not track negotiated port bandwidth)"
             ),
@@ -847,6 +858,22 @@ mod tests {
             let msg = parse_rate(choice, largest + 1).unwrap_err().to_string();
             assert!(msg.contains(choice), "{msg}");
             assert!(msg.contains(&(largest + 1).to_string()), "{msg}");
+        }
+    }
+
+    #[test]
+    fn a_rate_must_be_at_least_one_in_every_unit() {
+        use crate::proto::stream::Rate as R;
+        for (choice, smallest) in [
+            ("pps", R::Pps(1)),
+            ("bps", R::Bps(1)),
+            ("kbps", R::Bps(1_000)),
+            ("mbps", R::Bps(1_000_000)),
+            ("gbps", R::Bps(1_000_000_000)),
+        ] {
+            assert_eq!(parse_rate(choice, 1).unwrap(), smallest);
+            let msg = parse_rate(choice, 0).expect_err(choice).to_string();
+            assert_eq!(msg, format!("flow rate {choice} must be at least 1, got 0"));
         }
     }
 }
