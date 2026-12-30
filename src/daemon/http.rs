@@ -37,11 +37,12 @@ use tracing::{debug, error, warn};
 
 use crate::worker::StopFlag;
 
-/// How often the stop flag is checked, and the longest pause between looks at a
-/// send queue that is draining.
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the stop flag is checked.
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// Pause before looking at a draining send queue again for the first time.
 const FIRST_DRAIN_PAUSE: Duration = Duration::from_millis(1);
+/// The longest pause between looks at a draining send queue.
+const MAX_DRAIN_PAUSE: Duration = Duration::from_millis(100);
 /// Pause before accepting again after a failure, which may well persist (no
 /// file descriptors left, for instance).
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -338,7 +339,7 @@ async fn serve(
 
 async fn stopped(stop: &StopFlag) {
     while !stop.is_signaled() {
-        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::time::sleep(STOP_CHECK_INTERVAL).await;
     }
 }
 
@@ -580,7 +581,7 @@ fn is_delivered(queued: usize, state: u8) -> bool {
 
 /// The pause before the next look at a draining send queue, after `pause`.
 fn next_pause(pause: Duration) -> Duration {
-    (pause * 2).min(POLL_INTERVAL)
+    (pause * 2).min(MAX_DRAIN_PAUSE)
 }
 
 /// Shuts down the sending side and waits until what was sent has been
@@ -1940,7 +1941,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pause_between_looks_doubles_up_to_the_poll_interval() {
+    fn the_pause_between_looks_doubles_up_to_the_longest_one() {
         let millis = Duration::from_millis;
 
         assert_eq!(next_pause(millis(1)), millis(2));
