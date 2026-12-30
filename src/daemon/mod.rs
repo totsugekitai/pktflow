@@ -20,8 +20,9 @@ mod ports;
 
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Arc, RwLock, mpsc},
     time::{Duration, Instant},
@@ -261,7 +262,17 @@ fn create_capture_file(path: &Path) -> Result<File> {
         }
         _ => {}
     }
-    File::create(path).with_context(|| format!("failed to create capture file {}", path.display()))
+    create_private_file(path)
+        .with_context(|| format!("failed to create capture file {}", path.display()))
+}
+
+/// Creates a file only its owner can access; fails if the path exists.
+fn create_private_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
 }
 
 /// Parses and validates the port list of a `POST /config` request, keyed
@@ -864,7 +875,7 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::{io::Read, os::unix::fs::PermissionsExt};
 
     use super::*;
 
@@ -906,6 +917,82 @@ mod tests {
 
         created.unwrap();
         assert_eq!(content.unwrap(), b"");
+    }
+
+    #[test]
+    fn a_new_capture_file_is_accessible_only_to_its_owner() {
+        let path = std::env::temp_dir().join(format!(
+            "pktflow-test-{}-private.pcapng",
+            std::process::id()
+        ));
+
+        let created = create_capture_file(&path);
+        let metadata = fs::metadata(&path);
+        let _ = fs::remove_file(&path);
+
+        created.unwrap();
+        assert_eq!(metadata.unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_replaced_capture_file_is_accessible_only_to_its_owner() {
+        let path = std::env::temp_dir().join(format!(
+            "pktflow-test-{}-replace-mode.pcapng",
+            std::process::id()
+        ));
+        fs::write(&path, b"old capture").unwrap();
+        // Set explicitly so that the umask does not matter.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let created = create_capture_file(&path);
+        let metadata = fs::metadata(&path);
+        let _ = fs::remove_file(&path);
+
+        created.unwrap();
+        assert_eq!(metadata.unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_private_file_is_not_created_over_an_existing_one() {
+        let path = std::env::temp_dir().join(format!(
+            "pktflow-test-{}-exclusive.pcapng",
+            std::process::id()
+        ));
+        fs::write(&path, b"planted").unwrap();
+
+        let result = create_private_file(&path);
+        let content = fs::read(&path);
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(content.unwrap(), b"planted");
+    }
+
+    #[test]
+    fn a_private_file_is_not_created_through_a_symlink() {
+        let dir = std::env::temp_dir();
+        let link = dir.join(format!("pktflow-test-{}-link.pcapng", std::process::id()));
+        let missing = dir.join(format!("pktflow-test-{}-missing", std::process::id()));
+        let existing = dir.join(format!("pktflow-test-{}-target", std::process::id()));
+        fs::write(&existing, b"target").unwrap();
+
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        let dangling = create_private_file(&link);
+        let missing_created = missing.exists();
+        fs::remove_file(&link).unwrap();
+
+        std::os::unix::fs::symlink(&existing, &link).unwrap();
+        let resolving = create_private_file(&link);
+        let content = fs::read(&existing);
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&missing);
+        let _ = fs::remove_file(&existing);
+
+        assert_eq!(dangling.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(!missing_created);
+        assert_eq!(resolving.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(content.unwrap(), b"target");
     }
 
     #[test]
