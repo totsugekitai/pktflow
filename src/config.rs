@@ -469,7 +469,7 @@ file = "rx.pcapng"
     #[test]
     fn sample_daemon_config_parses() {
         let config = Config::parse("sample_daemon.toml").unwrap();
-        assert_eq!(config.daemon.listen, "0.0.0.0:7878");
+        assert_eq!(config.daemon.listen, "127.0.0.1:7878");
         assert!(config.port_configs.is_empty());
     }
 
