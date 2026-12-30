@@ -198,6 +198,16 @@ impl Drop for Port {
 unsafe impl Send for Port {}
 unsafe impl Sync for Port {}
 
+/// Judges the return value of `dpdk_port_configure`.
+fn check_configure(ret: i32, nb_rxqs: u16, nb_txqs: u16) -> Result<()> {
+    if ret != 0 {
+        return Err(Error::msg(format!(
+            "Failed to configure port with {nb_rxqs} rx and {nb_txqs} tx queues ({ret})"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) struct PortBuilder {
     pci_addr: String,
     nb_rxqs: u16,
@@ -278,17 +288,37 @@ impl PortBuilder {
             link_set_down: false,
         };
         unsafe {
-            ffi::dpdk_port_configure(p.as_ptr(), self.nb_rxqs, self.nb_txqs);
+            let ret = ffi::dpdk_port_configure(p.as_ptr(), self.nb_rxqs, self.nb_txqs);
+            check_configure(ret, self.nb_rxqs, self.nb_txqs)?;
             let mut pool = port.pool.lock().unwrap();
             for i in 0..self.nb_rxqs {
                 port.rxqs
                     .push(RxQueue::new(port_id, i).setup(&mut pool, self.nb_rxd)?);
             }
             for i in 0..self.nb_txqs {
-                port.txqs.push(TxQueue::new(port_id, i).setup(TX_DESC));
+                port.txqs.push(TxQueue::new(port_id, i).setup(TX_DESC)?);
             }
         }
         port.detach_on_drop = false;
         Ok(port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_configure_reports_the_dpdk_error() {
+        let err = check_configure(-22, 2000, 1).expect_err("a failure was accepted");
+        assert_eq!(
+            err.to_string(),
+            "Failed to configure port with 2000 rx and 1 tx queues (-22)"
+        );
+    }
+
+    #[test]
+    fn check_configure_accepts_success() {
+        assert!(check_configure(0, 1, 1).is_ok());
     }
 }
