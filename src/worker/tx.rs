@@ -277,6 +277,9 @@ mod tests {
     struct FakePort {
         accepts: usize,
         offered: Vec<Vec<u8>>,
+        /// Signaled while a burst is being sent, like a stop requested
+        /// during a run.
+        stop_on_send: Option<StopFlag>,
     }
 
     impl Port for FakePort {
@@ -294,6 +297,9 @@ mod tests {
         }
         fn send_frames(&mut self, frames: &[&[u8]]) -> Result<usize> {
             self.offered.extend(frames.iter().map(|f| f.to_vec()));
+            if let Some(stop) = &self.stop_on_send {
+                stop.signal();
+            }
             Ok(frames.len().min(self.accepts))
         }
         fn recv_frames(&mut self, _on_frame: &mut dyn FnMut(&[u8])) -> Result<usize> {
@@ -434,6 +440,86 @@ mod tests {
         assert_eq!(progress.remaining, Some(0));
         // The cycle position moved on by the whole first burst.
         assert_eq!(offered_frames(&worker), cycle_of(20));
+    }
+
+    /// Returns `true` in a process that runs only the test `name` of this
+    /// module. Otherwise runs the test in such a process, asserts that it
+    /// passed and returns `false`.
+    ///
+    /// `signal::tests` raises SIGINT, which from then on interrupts every Tx
+    /// worker of the test process.
+    fn in_own_process(name: &str) -> bool {
+        const MARKER: &str = "PKTFLOW_TEST_IN_OWN_PROCESS";
+        // Miri cannot start processes.
+        if cfg!(miri) || std::env::var_os(MARKER).is_some() {
+            return true;
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{name}")])
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // A wrong name would run nothing and still succeed.
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        false
+    }
+
+    /// A worker with one pattern of 20 frames.
+    fn worker_with_20_frames() -> TxWorker<FakePort> {
+        let mut worker = worker(BURST_LEN);
+        worker.patterns = vec![three_frames(
+            TxCount::Fixed(20),
+            Arc::new(PortCounters::new()),
+        )];
+        worker
+    }
+
+    #[test]
+    fn a_worker_whose_stop_flag_is_already_signaled_hands_nothing_to_the_port() {
+        if !in_own_process("a_worker_whose_stop_flag_is_already_signaled_hands_nothing_to_the_port")
+        {
+            return;
+        }
+        let worker = worker_with_20_frames();
+        worker.stop.signal();
+
+        worker.run();
+
+        assert_eq!(offered_frames(&worker), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn a_worker_whose_stop_flag_is_not_signaled_sends_its_count() {
+        if !in_own_process("a_worker_whose_stop_flag_is_not_signaled_sends_its_count") {
+            return;
+        }
+        let worker = worker_with_20_frames();
+
+        worker.run();
+
+        assert_eq!(offered_frames(&worker), cycle_of(20));
+    }
+
+    #[test]
+    fn a_stop_flag_signaled_during_a_run_stops_the_worker_after_that_burst() {
+        if !in_own_process("a_stop_flag_signaled_during_a_run_stops_the_worker_after_that_burst") {
+            return;
+        }
+        let mut worker = worker(BURST_LEN);
+        worker.patterns = vec![three_frames(
+            TxCount::Fixed(100),
+            Arc::new(PortCounters::new()),
+        )];
+        worker.port.write().unwrap().stop_on_send = Some(worker.stop.clone());
+
+        worker.run();
+
+        assert_eq!(offered_frames(&worker), cycle_of(BURST_LEN as u8));
     }
 
     #[test]

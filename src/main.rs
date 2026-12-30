@@ -5,12 +5,12 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use tracing::{error, info, warn};
 
 use crate::{
     backend::{
-        Backend, Port,
+        Backend, Port, Worker,
         dpdk::{DpdkBackend, tsc::Tsc},
     },
     config::Config,
@@ -111,17 +111,15 @@ fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
     info!("All interface are linkup.");
     // The capture must be attached before the Rx worker starts
     // polling so that no received frame is missed.
-    let pcap_handle = match &config.capture_file {
+    let capture = match &config.capture_file {
         Some(path) => {
             let file = capture_file::open(Path::new(path))?;
             let session = backend.setup_capture(config.port_configs[1].pci().as_str(), file)?;
             info!("Capture to {path}.");
-            Some(backend.spawn(PcapWorker::new(session))?)
+            Some(PcapWorker::new(session))
         }
         None => None,
     };
-    // One-shot workers stop on SIGINT only, so the per-task flags stay
-    // unsignaled for the whole run.
     let tx_counters = Arc::new(PortCounters::new());
     let rx_counters = Arc::new(PortCounters::new());
     let tx_patterns = config
@@ -129,27 +127,13 @@ fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
         .iter()
         .map(|s| TxPattern::single(s.build_frame(), TxCount::Fixed(s.count), s.rate))
         .collect();
-    let tx_handle = backend.spawn(TxWorker::new(
-        tx_port.clone(),
-        tx_patterns,
-        StopFlag::new(),
-        tx_counters.clone(),
-    ))?;
-    let rx_handle = backend.spawn(RxWorker::new(
-        rx_port.clone(),
-        StopFlag::new(),
-        rx_counters.clone(),
-    ))?;
-    info!("Launched.");
-
-    backend.wait(tx_handle);
-    backend.wait(rx_handle);
-    if let Some(pcap_handle) = pcap_handle {
-        // Detaching the capture drops the sender side, letting the
-        // pcap worker drain the queue and finish the file.
-        rx_port.write().unwrap().disable_capture();
-        backend.wait(pcap_handle);
-    }
+    run_workers(
+        backend,
+        capture,
+        |stop| TxWorker::new(tx_port.clone(), tx_patterns, stop, tx_counters.clone()),
+        |stop| RxWorker::new(rx_port.clone(), stop, rx_counters.clone()),
+        || rx_port.write().unwrap().disable_capture(),
+    )?;
     let tx = tx_counters.snapshot();
     let rx = rx_counters.snapshot();
     info!(
@@ -159,6 +143,81 @@ fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
     log_hw_stats("tx", &tx_port);
     log_hw_stats("rx", &rx_port);
     info!("All workers are completed!");
+    Ok(())
+}
+
+/// Runs the one-shot workers until all of them have finished. If one fails
+/// to start, those already running are stopped and waited for before the
+/// error is returned: an lcore still occupied when the backend is dropped
+/// leaves rte_eal_cleanup() spinning forever.
+fn run_workers<B: Backend, T: Worker + 'static, R: Worker + 'static>(
+    backend: &mut B,
+    capture: Option<impl Worker + 'static>,
+    tx: impl FnOnce(StopFlag) -> T,
+    rx: impl FnOnce(StopFlag) -> R,
+    detach_capture: impl FnOnce(),
+) -> Result<()> {
+    // Tx and Rx share one flag. It is signaled only when a worker fails to
+    // start; otherwise they run until they finish or get SIGINT.
+    let stop = StopFlag::new();
+    let tx = tx(stop.clone());
+    let rx = rx(stop.clone());
+    let mut handles = WorkerHandles::default();
+    let started = start_workers(backend, capture, tx, rx, &mut handles);
+    match &started {
+        Ok(()) => info!("Launched."),
+        // Tx and Rx would otherwise keep running until SIGINT.
+        Err(_) => stop.signal(),
+    }
+
+    if let Some(tx) = handles.tx {
+        backend.wait(tx);
+    }
+    if let Some(rx) = handles.rx {
+        backend.wait(rx);
+    }
+    // Detaching the capture drops the sender side, letting the pcap worker
+    // drain the queue and finish the file. It comes after Rx has finished so
+    // that no received frame is lost.
+    detach_capture();
+    if let Some(capture) = handles.capture {
+        backend.wait(capture);
+    }
+    started
+}
+
+/// Workers that have been started, and so must be waited for.
+struct WorkerHandles<H> {
+    capture: Option<H>,
+    tx: Option<H>,
+    rx: Option<H>,
+}
+
+impl<H> Default for WorkerHandles<H> {
+    fn default() -> Self {
+        Self {
+            capture: None,
+            tx: None,
+            rx: None,
+        }
+    }
+}
+
+/// Starts the workers in order up to the first one that fails to start,
+/// recording in `handles` those that are running.
+fn start_workers<B: Backend>(
+    backend: &mut B,
+    capture: Option<impl Worker + 'static>,
+    tx: impl Worker + 'static,
+    rx: impl Worker + 'static,
+    handles: &mut WorkerHandles<B::Handle>,
+) -> Result<()> {
+    handles.capture = capture
+        .map(|w| backend.spawn(w))
+        .transpose()
+        .context("failed to start the capture worker")?;
+    handles.tx = Some(backend.spawn(tx).context("failed to start the Tx worker")?);
+    handles.rx = Some(backend.spawn(rx).context("failed to start the Rx worker")?);
     Ok(())
 }
 
@@ -177,5 +236,422 @@ fn log_hw_stats<P: Port>(label: &str, port: &Arc<RwLock<P>>) {
             s.tx_errors
         ),
         Err(e) => warn!("Failed to read {label} port stats: {e:#}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Mutex,
+            mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+        },
+        thread::{self, JoinHandle},
+        time::{Duration, Instant},
+    };
+
+    use anyhow::bail;
+
+    use super::*;
+    use crate::backend::PortStats;
+
+    /// How long a stub waits for what should end it before giving up, so
+    /// that broken code fails an assertion instead of hanging the tests.
+    const STUB_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// What the code under test did, in order.
+    type Calls = Arc<Mutex<Vec<String>>>;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Exit {
+        Stopped,
+        Completed,
+        Detached,
+        TimedOut,
+    }
+
+    /// How a worker ended, or `None` if it has not (or never started).
+    #[derive(Clone, Default)]
+    struct Outcome(Arc<Mutex<Option<Exit>>>);
+
+    impl Outcome {
+        fn get(&self) -> Option<Exit> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    enum Behavior {
+        UntilStopped(StopFlag),
+        UntilDetached(Receiver<()>),
+        /// Finishes by itself, like Tx streams that have sent their count.
+        Completes,
+    }
+
+    struct Stub {
+        behavior: Behavior,
+        outcome: Outcome,
+    }
+
+    impl Worker for Stub {
+        fn run(&self) {
+            let exit = match &self.behavior {
+                Behavior::UntilStopped(stop) => {
+                    let deadline = Instant::now() + STUB_TIMEOUT;
+                    loop {
+                        if stop.is_signaled() {
+                            break Exit::Stopped;
+                        }
+                        if Instant::now() >= deadline {
+                            break Exit::TimedOut;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Behavior::UntilDetached(packets) => match packets.recv_timeout(STUB_TIMEOUT) {
+                    Err(RecvTimeoutError::Disconnected) => Exit::Detached,
+                    _ => Exit::TimedOut,
+                },
+                Behavior::Completes => {
+                    // Long enough that returning without waiting would show.
+                    thread::sleep(Duration::from_millis(20));
+                    Exit::Completed
+                }
+            };
+            *self.outcome.0.lock().unwrap() = Some(exit);
+        }
+    }
+
+    /// A Tx or Rx stub that runs until the flag it is built with is signaled.
+    fn stoppable() -> (impl FnOnce(StopFlag) -> Stub, Outcome) {
+        let outcome = Outcome::default();
+        let shared = outcome.clone();
+        let build = move |stop| Stub {
+            behavior: Behavior::UntilStopped(stop),
+            outcome: shared,
+        };
+        (build, outcome)
+    }
+
+    fn stub(behavior: Behavior) -> (Stub, Outcome) {
+        let outcome = Outcome::default();
+        let worker = Stub {
+            behavior,
+            outcome: outcome.clone(),
+        };
+        (worker, outcome)
+    }
+
+    struct FakePort;
+
+    impl Port for FakePort {
+        fn start(&mut self) -> Result<()> {
+            unimplemented!()
+        }
+        fn wait_linkup(&self) -> Result<()> {
+            unimplemented!()
+        }
+        fn link_up(&self) -> Result<bool> {
+            unimplemented!()
+        }
+        fn set_link(&mut self, _up: bool) -> Result<()> {
+            unimplemented!()
+        }
+        fn send_frames(&mut self, _frames: &[&[u8]]) -> Result<usize> {
+            unimplemented!()
+        }
+        fn recv_frames(&mut self, _on_frame: &mut dyn FnMut(&[u8])) -> Result<usize> {
+            unimplemented!()
+        }
+        fn stats(&self) -> Result<PortStats> {
+            unimplemented!()
+        }
+    }
+
+    /// Runs workers on OS threads, at most `slots` of them. A handle is the
+    /// position of the worker among those started.
+    struct FakeBackend {
+        slots: usize,
+        /// The one call to `spawn`, counted from 0, that fails although a
+        /// slot is free.
+        failing_spawn: Option<usize>,
+        spawns: usize,
+        threads: Mutex<Vec<Option<JoinHandle<()>>>>,
+        calls: Calls,
+    }
+
+    impl FakeBackend {
+        fn new(slots: usize, calls: &Calls) -> Self {
+            Self {
+                slots,
+                failing_spawn: None,
+                spawns: 0,
+                threads: Mutex::default(),
+                calls: calls.clone(),
+            }
+        }
+    }
+
+    impl FakeBackend {
+        fn failing_only(spawn: usize, calls: &Calls) -> Self {
+            Self {
+                failing_spawn: Some(spawn),
+                ..Self::new(3, calls)
+            }
+        }
+    }
+
+    impl Backend for FakeBackend {
+        type Port = FakePort;
+        type Handle = usize;
+
+        fn port(&self, _name: &str) -> Option<Arc<RwLock<Self::Port>>> {
+            unimplemented!()
+        }
+
+        fn spawn<W: Worker + 'static>(&mut self, worker: W) -> Result<Self::Handle> {
+            let spawn = self.spawns;
+            self.spawns += 1;
+            let threads = self.threads.get_mut().unwrap();
+            if threads.len() == self.slots || self.failing_spawn == Some(spawn) {
+                bail!("No available lcore");
+            }
+            let handle = threads.len();
+            self.calls.lock().unwrap().push(format!("spawn {handle}"));
+            threads.push(Some(thread::spawn(move || worker.run())));
+            Ok(handle)
+        }
+
+        fn wait(&self, handle: Self::Handle) {
+            let thread = self.threads.lock().unwrap()[handle]
+                .take()
+                .expect("worker waited for twice");
+            thread.join().unwrap();
+            self.calls.lock().unwrap().push(format!("wait {handle}"));
+        }
+    }
+
+    /// Stands for `disable_capture`: drops the sender of the capture queue.
+    fn detach(sender: Sender<()>, calls: &Calls) -> impl FnOnce() {
+        let calls = calls.clone();
+        move || {
+            drop(sender);
+            calls.lock().unwrap().push("detach".to_string());
+        }
+    }
+
+    fn recorded(calls: &Calls) -> Vec<String> {
+        calls.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_failed_rx_start_stops_and_waits_for_the_tx_worker() {
+        let calls = Calls::default();
+        let mut backend = FakeBackend::new(1, &calls);
+        let (tx, tx_outcome) = stoppable();
+        let (rx, rx_outcome) = stoppable();
+        let (sender, _) = channel();
+
+        let result = run_workers(&mut backend, None::<Stub>, tx, rx, detach(sender, &calls));
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "failed to start the Rx worker: No available lcore"
+        );
+        assert_eq!(recorded(&calls), ["spawn 0", "wait 0", "detach"]);
+        assert_eq!(tx_outcome.get(), Some(Exit::Stopped));
+        assert_eq!(rx_outcome.get(), None);
+    }
+
+    #[test]
+    fn a_failed_rx_start_also_detaches_and_waits_for_the_capture_worker() {
+        let calls = Calls::default();
+        let mut backend = FakeBackend::new(2, &calls);
+        let (sender, packets) = channel();
+        let (capture, capture_outcome) = stub(Behavior::UntilDetached(packets));
+        let (tx, tx_outcome) = stoppable();
+        let (rx, rx_outcome) = stoppable();
+
+        let result = run_workers(&mut backend, Some(capture), tx, rx, detach(sender, &calls));
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "failed to start the Rx worker: No available lcore"
+        );
+        // Worker 0 is the capture worker and worker 1 the Tx worker.
+        assert_eq!(
+            recorded(&calls),
+            ["spawn 0", "spawn 1", "wait 1", "detach", "wait 0"]
+        );
+        assert_eq!(tx_outcome.get(), Some(Exit::Stopped));
+        assert_eq!(rx_outcome.get(), None);
+        assert_eq!(capture_outcome.get(), Some(Exit::Detached));
+    }
+
+    #[test]
+    fn a_failed_tx_start_skips_rx_and_detaches_and_waits_for_the_capture_worker() {
+        let calls = Calls::default();
+        let mut backend = FakeBackend::new(1, &calls);
+        let (sender, packets) = channel();
+        let (capture, capture_outcome) = stub(Behavior::UntilDetached(packets));
+        let (tx, tx_outcome) = stoppable();
+        let (rx, rx_outcome) = stoppable();
+
+        let result = run_workers(&mut backend, Some(capture), tx, rx, detach(sender, &calls));
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "failed to start the Tx worker: No available lcore"
+        );
+        assert_eq!(recorded(&calls), ["spawn 0", "detach", "wait 0"]);
+        assert_eq!(tx_outcome.get(), None);
+        assert_eq!(rx_outcome.get(), None);
+        assert_eq!(capture_outcome.get(), Some(Exit::Detached));
+    }
+
+    #[test]
+    fn nothing_is_started_when_the_first_worker_fails_to_start() {
+        for with_capture in [false, true] {
+            let calls = Calls::default();
+            let mut backend = FakeBackend::new(0, &calls);
+            let (sender, packets) = channel();
+            let (capture, capture_outcome) = stub(Behavior::UntilDetached(packets));
+            let (tx, tx_outcome) = stoppable();
+            let (rx, rx_outcome) = stoppable();
+
+            let result = run_workers(
+                &mut backend,
+                with_capture.then_some(capture),
+                tx,
+                rx,
+                detach(sender, &calls),
+            );
+
+            // The first worker to be started is the one named.
+            let first = if with_capture { "capture" } else { "Tx" };
+            assert_eq!(
+                format!("{:#}", result.unwrap_err()),
+                format!("failed to start the {first} worker: No available lcore")
+            );
+            // Detaching without a capture does nothing on a real port.
+            assert_eq!(recorded(&calls), ["detach"]);
+            assert_eq!(tx_outcome.get(), None);
+            assert_eq!(rx_outcome.get(), None);
+            assert_eq!(capture_outcome.get(), None);
+        }
+    }
+
+    #[test]
+    fn started_workers_are_left_to_finish_and_the_capture_is_detached_after_rx() {
+        let calls = Calls::default();
+        let mut backend = FakeBackend::new(3, &calls);
+        let (mut tx_flag, mut rx_flag) = (None, None);
+        let (sender, packets) = channel();
+        let (capture, capture_outcome) = stub(Behavior::UntilDetached(packets));
+        let (tx, tx_outcome) = stub(Behavior::Completes);
+        let (rx, rx_outcome) = stub(Behavior::Completes);
+
+        let result = run_workers(
+            &mut backend,
+            Some(capture),
+            |stop| {
+                tx_flag = Some(stop);
+                tx
+            },
+            |stop| {
+                rx_flag = Some(stop);
+                rx
+            },
+            detach(sender, &calls),
+        );
+
+        result.unwrap();
+        assert!(!tx_flag.unwrap().is_signaled());
+        assert!(!rx_flag.unwrap().is_signaled());
+        // Workers 0, 1 and 2 are the capture, Tx and Rx workers.
+        assert_eq!(
+            recorded(&calls),
+            [
+                "spawn 0", "spawn 1", "spawn 2", "wait 1", "wait 2", "detach", "wait 0"
+            ]
+        );
+        assert_eq!(tx_outcome.get(), Some(Exit::Completed));
+        assert_eq!(rx_outcome.get(), Some(Exit::Completed));
+        assert_eq!(capture_outcome.get(), Some(Exit::Detached));
+    }
+
+    #[test]
+    fn a_failed_capture_start_is_returned_even_if_later_workers_could_start() {
+        let calls = Calls::default();
+        let mut backend = FakeBackend::failing_only(0, &calls);
+        let (sender, packets) = channel();
+        let (capture, capture_outcome) = stub(Behavior::UntilDetached(packets));
+        let (tx, tx_outcome) = stoppable();
+        let (rx, rx_outcome) = stoppable();
+
+        let result = run_workers(&mut backend, Some(capture), tx, rx, detach(sender, &calls));
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "failed to start the capture worker: No available lcore"
+        );
+        assert_eq!(recorded(&calls), ["detach"]);
+        assert_eq!(tx_outcome.get(), None);
+        assert_eq!(rx_outcome.get(), None);
+        assert_eq!(capture_outcome.get(), None);
+    }
+
+    #[test]
+    fn a_failed_tx_start_is_returned_even_if_rx_could_start() {
+        let calls = Calls::default();
+        let mut backend = FakeBackend::failing_only(1, &calls);
+        let (sender, packets) = channel();
+        let (capture, capture_outcome) = stub(Behavior::UntilDetached(packets));
+        let (tx, tx_outcome) = stoppable();
+        let (rx, rx_outcome) = stoppable();
+
+        let result = run_workers(&mut backend, Some(capture), tx, rx, detach(sender, &calls));
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "failed to start the Tx worker: No available lcore"
+        );
+        assert_eq!(recorded(&calls), ["spawn 0", "detach", "wait 0"]);
+        assert_eq!(tx_outcome.get(), None);
+        assert_eq!(rx_outcome.get(), None);
+        assert_eq!(capture_outcome.get(), Some(Exit::Detached));
+    }
+
+    #[test]
+    fn workers_without_a_capture_are_all_waited_for() {
+        let calls = Calls::default();
+        let mut backend = FakeBackend::new(2, &calls);
+        let (mut tx_flag, mut rx_flag) = (None, None);
+        let (sender, _) = channel();
+        let (tx, tx_outcome) = stub(Behavior::Completes);
+        let (rx, rx_outcome) = stub(Behavior::Completes);
+
+        let result = run_workers(
+            &mut backend,
+            None::<Stub>,
+            |stop| {
+                tx_flag = Some(stop);
+                tx
+            },
+            |stop| {
+                rx_flag = Some(stop);
+                rx
+            },
+            detach(sender, &calls),
+        );
+
+        result.unwrap();
+        assert!(!tx_flag.unwrap().is_signaled());
+        assert!(!rx_flag.unwrap().is_signaled());
+        assert_eq!(
+            recorded(&calls),
+            ["spawn 0", "spawn 1", "wait 0", "wait 1", "detach"]
+        );
+        assert_eq!(tx_outcome.get(), Some(Exit::Completed));
+        assert_eq!(rx_outcome.get(), Some(Exit::Completed));
     }
 }
