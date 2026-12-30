@@ -27,7 +27,7 @@
 ## Error handling
 
 - Return `anyhow::Result`. Add context that names the thing that failed (`with_context`), and use `ensure!` and `bail!` for validation.
-- A message about user input states the offending value and what is allowed.
+- A message about user input states the offending value and what is allowed. The exception is a config file that does not parse: the error gives the position instead, because the file may be one that the user must not read.
 - Never swallow an error. Where one is deliberately ignored, a comment says why.
 - Do not panic on anything that comes from the network, the REST API, or the config file.
 - `unwrap` and `expect` are for conditions that the surrounding code guarantees, such as the length of a slice that was just checked, and for poisoned locks.

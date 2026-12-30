@@ -95,7 +95,14 @@ Used by daemon mode.
 
 ## Errors
 
-A config file that cannot be read or parsed, including one that lacks a required key or has a value of the wrong type or an integer that is negative or too large for its key, such as `ttl = 300`, is an error that names the file and the cause.
+A config file that cannot be read or parsed, including one that lacks a required key or has a value of the wrong type or an integer that is negative or too large for its key, such as `ttl = 300`, is an error that names the file and the cause. A parse error also gives the line and column if they are known, but shows none of the file's content, since the user who starts pktflow through sudo may not be allowed to read the file:
+
+```
+Error: failed to parse config file "config.toml"
+
+Caused by:
+    line 14, column 7: expected u8
+```
 
 Other values that break the rules above are rejected before any device is touched. The path of `[capture]` is checked later, when the capture starts after link up. The message names the entry, counted from 0:
 
