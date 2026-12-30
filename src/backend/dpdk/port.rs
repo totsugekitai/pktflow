@@ -32,6 +32,9 @@ pub struct Port {
 
     capture: Option<Capture>,
     detach_on_drop: bool,
+    /// Set by `set_link(false)`. Traffic is gated here because some drivers
+    /// (mlx5) keep sending and receiving after `rte_eth_dev_set_link_down`.
+    link_set_down: bool,
 }
 
 impl Port {
@@ -115,10 +118,14 @@ impl backend::Port for Port {
                 if up { "up" } else { "down" }
             )));
         }
+        self.link_set_down = !up;
         Ok(())
     }
 
-    fn send_frames(&mut self, frames: &[&[u8]]) -> Result<()> {
+    fn send_frames(&mut self, frames: &[&[u8]]) -> Result<usize> {
+        if self.link_set_down {
+            return Ok(0);
+        }
         for chunk in frames.chunks(BURST_SIZE) {
             let mut burst = MbufBurst::<BURST_SIZE>::new();
             self.pool
@@ -133,12 +140,16 @@ impl backend::Port for Port {
             }
             self.send_burst(&mut burst)?;
         }
-        Ok(())
+        Ok(frames.len())
     }
 
     fn recv_frames(&mut self, on_frame: &mut dyn FnMut(&[u8])) -> Result<usize> {
         let mut burst = MbufBurst::<BURST_SIZE>::new();
         let nb_recv = self.rxqs[0].rx_burst(&mut burst) as usize;
+        if self.link_set_down {
+            // Dropping the burst frees the mbufs.
+            return Ok(0);
+        }
         for i in 0..nb_recv {
             on_frame(burst[i].data());
         }
@@ -264,6 +275,7 @@ impl PortBuilder {
             txqs: Vec::new(),
             capture: None,
             detach_on_drop: true,
+            link_set_down: false,
         };
         unsafe {
             ffi::dpdk_port_configure(p.as_ptr(), self.nb_rxqs, self.nb_txqs);

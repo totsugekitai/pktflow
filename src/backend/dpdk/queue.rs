@@ -10,10 +10,21 @@ pub(super) const TX_DESC: u16 = 1024;
 pub(super) struct UnSetup;
 pub(super) struct Setup;
 
+/// Sole owner of a C rx queue struct, which it frees on drop. It moves
+/// between the states of [`RxQueue`], so every path frees it exactly once.
+struct RxQueueHandle(NonNull<ffi::dpdk_rx_queue_t>);
+
+impl Drop for RxQueueHandle {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::dpdk_rx_queue_destroy(self.0.as_ptr());
+        }
+    }
+}
+
 pub struct RxQueue<S> {
-    pub(super) ptr: NonNull<ffi::dpdk_rx_queue_t>,
+    handle: RxQueueHandle,
     state: PhantomData<S>,
-    setup: bool,
 }
 
 pub struct TxQueue<S> {
@@ -26,9 +37,8 @@ impl RxQueue<UnSetup> {
     pub unsafe fn new(port_id: u16, queue_id: u16) -> Self {
         let q = unsafe { ffi::dpdk_rx_queue_create(port_id, queue_id) };
         Self {
-            ptr: NonNull::new(q).unwrap(),
+            handle: RxQueueHandle(NonNull::new(q).unwrap()),
             state: PhantomData,
-            setup: false,
         }
     }
 
@@ -38,36 +48,25 @@ impl RxQueue<UnSetup> {
         nb_rx_desc: u16,
     ) -> Result<RxQueue<Setup>> {
         let mp = pktmbuf_pool.ptr.as_ptr();
-        let ret = unsafe { ffi::dpdk_rx_queue_setup(self.ptr.as_ptr(), mp, nb_rx_desc) };
+        let ret = unsafe { ffi::dpdk_rx_queue_setup(self.handle.0.as_ptr(), mp, nb_rx_desc) };
         if ret != 0 {
             return Err(Error::msg(format!(
                 "Failed to setup rx queue with {nb_rx_desc} descriptors ({ret})"
             )));
         }
         Ok(RxQueue {
-            ptr: self.ptr,
+            handle: self.handle,
             state: PhantomData,
-            setup: true,
         })
     }
 }
 
 impl RxQueue<Setup> {
     pub fn rx_burst<const N: usize>(&mut self, burst: &mut MbufBurst<N>) -> u16 {
-        let q = self.ptr.as_ptr();
+        let q = self.handle.0.as_ptr();
         let nb_recv = unsafe { ffi::dpdk_rx_queue_burst(q, burst.as_mut_ptr(), N as u16) };
         burst.set_len(nb_recv as usize);
         nb_recv
-    }
-}
-
-impl<S> Drop for RxQueue<S> {
-    fn drop(&mut self) {
-        if self.setup {
-            unsafe {
-                ffi::dpdk_rx_queue_destroy(self.ptr.as_ptr());
-            }
-        }
     }
 }
 

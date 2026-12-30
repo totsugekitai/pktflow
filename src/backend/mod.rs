@@ -34,12 +34,18 @@ pub trait Port: Send + Sync {
     /// Safe to call from any thread while workers are polling the port.
     fn link_up(&self) -> Result<bool>;
     /// Forces the link administratively up or down. Not every PHY/driver
-    /// supports this.
+    /// supports this. While it is down the port neither sends nor delivers
+    /// frames, even where the driver would keep passing them; a new port is
+    /// up.
     fn set_link(&mut self, up: bool) -> Result<()>;
-    /// Sends the given frames onto the wire.
-    fn send_frames(&mut self, frames: &[&[u8]]) -> Result<()>;
+    /// Sends the given frames onto the wire and returns how many were
+    /// really sent. Frames are discarded, not sent, while the link is set
+    /// down with [`Port::set_link`].
+    fn send_frames(&mut self, frames: &[&[u8]]) -> Result<usize>;
     /// Polls once for received frames and invokes `on_frame` for each.
-    /// Returns the number of frames received.
+    /// Returns the number of frames received. While the link is set down with
+    /// [`Port::set_link`], received frames are drained and discarded: they
+    /// are neither delivered nor captured, and the result is 0.
     fn recv_frames(&mut self, on_frame: &mut dyn FnMut(&[u8])) -> Result<usize>;
     /// Reads the hardware counters. Safe to call from any thread while
     /// workers are polling the port.

@@ -3,6 +3,7 @@ use std::{
     time::Instant,
 };
 
+use anyhow::Result;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::{
@@ -48,6 +49,13 @@ impl Pacer {
         self.sent += granted;
         granted
     }
+}
+
+/// The pacer for `pattern`'s rate.
+fn pacer_for(pattern: &TxPattern) -> Pacer {
+    // All frames of a pattern have the same length.
+    let frame_len = pattern.frames[0].len();
+    Pacer::new(pattern.rate.map(|r| r.to_pps(frame_len)))
 }
 
 /// How many frames a [`TxPattern`] sends before stopping on its own.
@@ -114,6 +122,47 @@ impl TxPattern {
     }
 }
 
+/// How far a [`TxWorker`] has got through one pattern. Every frame handed to
+/// the port advances it, whether the port sent or discarded it.
+struct Progress {
+    handed_over: u64,
+    /// Frames still to hand over; `None` for a continuous pattern.
+    remaining: Option<u64>,
+}
+
+impl Progress {
+    fn new(count: TxCount) -> Self {
+        Self {
+            handed_over: 0,
+            remaining: match count {
+                TxCount::Fixed(n) => Some(n),
+                TxCount::Continuous => None,
+            },
+        }
+    }
+
+    /// Size of the next burst to ask the pacer for.
+    fn want(&self) -> u64 {
+        self.remaining
+            .map_or(BURST_LEN as u64, |r| r.min(BURST_LEN as u64))
+    }
+
+    fn advance(&mut self, n: u64) {
+        self.handed_over += n;
+        if let Some(r) = self.remaining.as_mut() {
+            *r -= n;
+        }
+    }
+}
+
+/// Why [`TxWorker::send_pattern`] returned.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// Every frame of a fixed count was handed to the port.
+    Completed,
+    Interrupted,
+}
+
 pub struct TxWorker<P: Port> {
     port: Arc<RwLock<P>>,
     patterns: Vec<TxPattern>,
@@ -135,6 +184,56 @@ impl<P: Port> TxWorker<P> {
             counters,
         }
     }
+
+    /// Sends one pattern at its rate until its count is used up or
+    /// `interrupted` returns `true`, adding the frames really sent to
+    /// `total` (also when it fails part way).
+    fn send_pattern(
+        &self,
+        pattern: &TxPattern,
+        total: &mut u64,
+        interrupted: impl Fn() -> bool,
+    ) -> Result<Outcome> {
+        let mut pacer = pacer_for(pattern);
+        let mut progress = Progress::new(pattern.count);
+        loop {
+            if progress.remaining == Some(0) {
+                return Ok(Outcome::Completed);
+            }
+            if interrupted() {
+                return Ok(Outcome::Interrupted);
+            }
+            let n = pacer.grant(progress.want()) as usize;
+            if n == 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            *total += self.send_next_burst(pattern, n, &mut progress)?;
+        }
+    }
+
+    /// Hands the next `n` frames of `pattern` to the port and counts those
+    /// it really sent, returning their number.
+    fn send_next_burst(
+        &self,
+        pattern: &TxPattern,
+        n: usize,
+        progress: &mut Progress,
+    ) -> Result<u64> {
+        let period = pattern.frames.len();
+        let start = progress.handed_over as usize;
+        let burst: Vec<&[u8]> = (0..n)
+            .map(|j| pattern.frames[(start + j) % period].as_slice())
+            .collect();
+        let sent = self.port.write().unwrap().send_frames(&burst)? as u64;
+        progress.advance(n as u64);
+        let bytes = sent * pattern.frames[0].len() as u64;
+        self.counters.add_tx(sent, bytes);
+        if let Some(flow_counters) = &pattern.flow_counters {
+            flow_counters.add_tx(sent, bytes);
+        }
+        Ok(sent)
+    }
 }
 
 impl<P: Port> Worker for TxWorker<P> {
@@ -146,51 +245,21 @@ impl<P: Port> Worker for TxWorker<P> {
         }
         let mut total: u64 = 0;
         for (i, pattern) in self.patterns.iter().enumerate() {
-            let frame_len = pattern.frames[0].len();
-            let burst_frames: Vec<&[u8]> = pattern.frames.iter().map(Vec::as_slice).collect();
-            let mut pacer = Pacer::new(pattern.rate.map(|r| r.to_pps(frame_len)));
-            let mut remaining = match pattern.count {
-                TxCount::Fixed(n) => Some(n),
-                TxCount::Continuous => None,
-            };
             trace!(
                 "Tx pattern #{i}: {:?}, period {}.",
                 pattern.count,
-                burst_frames.len()
+                pattern.frames.len()
             );
-            let mut sent_in_pattern: u64 = 0;
-            loop {
-                if remaining == Some(0) {
-                    break;
-                }
-                if signal::sigint_received() || self.stop.is_signaled() {
+            let interrupted = || signal::sigint_received() || self.stop.is_signaled();
+            match self.send_pattern(pattern, &mut total, interrupted) {
+                Ok(Outcome::Completed) => {}
+                Ok(Outcome::Interrupted) => {
                     info!("Tx interrupted, {total} frames sent.");
                     return;
                 }
-                let want = remaining
-                    .map(|r| r.min(BURST_LEN as u64))
-                    .unwrap_or(BURST_LEN as u64);
-                let n = pacer.grant(want) as usize;
-                if n == 0 {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                let burst: Vec<&[u8]> = (0..n)
-                    .map(|j| burst_frames[(sent_in_pattern as usize + j) % burst_frames.len()])
-                    .collect();
-                if let Err(e) = self.port.write().unwrap().send_frames(&burst) {
+                Err(e) => {
                     error!("Tx pattern #{i} failed after {total} frames total: {e:#}");
                     return;
-                }
-                sent_in_pattern += n as u64;
-                total += n as u64;
-                if let Some(r) = remaining.as_mut() {
-                    *r -= n as u64;
-                }
-                let bytes = (n * frame_len) as u64;
-                self.counters.add_tx(n as u64, bytes);
-                if let Some(flow_counters) = &pattern.flow_counters {
-                    flow_counters.add_tx(n as u64, bytes);
                 }
             }
         }
@@ -201,6 +270,171 @@ impl<P: Port> Worker for TxWorker<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::PortStats;
+
+    /// Sends at most `accepts` frames of every burst and discards the rest.
+    #[derive(Default)]
+    struct FakePort {
+        accepts: usize,
+        offered: Vec<Vec<u8>>,
+    }
+
+    impl Port for FakePort {
+        fn start(&mut self) -> Result<()> {
+            unimplemented!()
+        }
+        fn wait_linkup(&self) -> Result<()> {
+            unimplemented!()
+        }
+        fn link_up(&self) -> Result<bool> {
+            unimplemented!()
+        }
+        fn set_link(&mut self, _up: bool) -> Result<()> {
+            unimplemented!()
+        }
+        fn send_frames(&mut self, frames: &[&[u8]]) -> Result<usize> {
+            self.offered.extend(frames.iter().map(|f| f.to_vec()));
+            Ok(frames.len().min(self.accepts))
+        }
+        fn recv_frames(&mut self, _on_frame: &mut dyn FnMut(&[u8])) -> Result<usize> {
+            unimplemented!()
+        }
+        fn stats(&self) -> Result<PortStats> {
+            unimplemented!()
+        }
+    }
+
+    fn worker(accepts: usize) -> TxWorker<FakePort> {
+        let port = FakePort {
+            accepts,
+            ..FakePort::default()
+        };
+        TxWorker::new(
+            Arc::new(RwLock::new(port)),
+            Vec::new(),
+            StopFlag::new(),
+            Arc::new(PortCounters::new()),
+        )
+    }
+
+    /// A cycle of three distinct 60-byte frames.
+    fn three_frames(count: TxCount, flow_counters: Arc<PortCounters>) -> TxPattern {
+        let frames = (0..3).map(|i| vec![i; 60]).collect();
+        TxPattern::cycle(frames, count, None, flow_counters)
+    }
+
+    /// An interrupted check that turns true after `calls` calls, so that a
+    /// loop that would not end returns anyway.
+    fn interrupted_after(calls: u32) -> impl Fn() -> bool {
+        let left = std::cell::Cell::new(calls);
+        move || match left.get() {
+            0 => true,
+            n => {
+                left.set(n - 1);
+                false
+            }
+        }
+    }
+
+    fn offered_frames(worker: &TxWorker<FakePort>) -> Vec<u8> {
+        let port = worker.port.read().unwrap();
+        port.offered.iter().map(|f| f[0]).collect()
+    }
+
+    fn cycle_of(frames: u8) -> Vec<u8> {
+        (0..frames).map(|i| i % 3).collect()
+    }
+
+    #[test]
+    fn a_fixed_pattern_completes_after_handing_over_its_count() {
+        for (accepts, expected_total) in [(BURST_LEN, 20), (0, 0)] {
+            let worker = worker(accepts);
+            let pattern = three_frames(TxCount::Fixed(20), Arc::new(PortCounters::new()));
+            let mut total = 7;
+
+            let outcome = worker
+                .send_pattern(&pattern, &mut total, interrupted_after(100))
+                .unwrap();
+
+            assert_eq!(outcome, Outcome::Completed, "accepts {accepts}");
+            assert_eq!(total, 7 + expected_total, "accepts {accepts}");
+            assert_eq!(offered_frames(&worker), cycle_of(20), "accepts {accepts}");
+        }
+    }
+
+    #[test]
+    fn a_continuous_pattern_runs_until_interrupted() {
+        let worker = worker(BURST_LEN);
+        let pattern = three_frames(TxCount::Continuous, Arc::new(PortCounters::new()));
+        let mut total = 0;
+
+        let outcome = worker
+            .send_pattern(&pattern, &mut total, interrupted_after(3))
+            .unwrap();
+
+        assert_eq!(outcome, Outcome::Interrupted);
+        assert_eq!(total, 48);
+        assert_eq!(offered_frames(&worker), cycle_of(48));
+    }
+
+    #[test]
+    fn nothing_is_handed_over_before_the_rate_allows_it() {
+        let worker = worker(BURST_LEN);
+        let mut pattern = three_frames(TxCount::Fixed(20), Arc::new(PortCounters::new()));
+        pattern.rate = Some(Rate::Pps(1));
+        let mut total = 0;
+
+        let outcome = worker
+            .send_pattern(&pattern, &mut total, interrupted_after(3))
+            .unwrap();
+
+        assert_eq!(outcome, Outcome::Interrupted);
+        assert_eq!(total, 0);
+        assert_eq!(offered_frames(&worker), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn a_bit_rate_is_paced_by_the_length_of_one_frame() {
+        // Three frames of 60 bytes: 480 bits each.
+        let mut pattern = three_frames(TxCount::Continuous, Arc::new(PortCounters::new()));
+        pattern.rate = Some(Rate::Bps(48_000));
+
+        assert_eq!(pacer_for(&pattern).rate_pps, Some(100.0));
+    }
+
+    #[test]
+    fn counts_only_the_frames_the_port_really_sent() {
+        let worker = worker(5);
+        let flow_counters = Arc::new(PortCounters::new());
+        let pattern = three_frames(TxCount::Fixed(20), flow_counters.clone());
+        let mut progress = Progress::new(pattern.count);
+
+        let sent = worker.send_next_burst(&pattern, 16, &mut progress).unwrap();
+
+        assert_eq!(sent, 5);
+        for counters in [&worker.counters, &flow_counters] {
+            let s = counters.snapshot();
+            assert_eq!((s.tx_frames, s.tx_bytes), (5, 300));
+        }
+    }
+
+    #[test]
+    fn discarded_frames_still_use_up_a_fixed_count() {
+        let worker = worker(0);
+        let pattern = three_frames(TxCount::Fixed(20), Arc::new(PortCounters::new()));
+        let mut progress = Progress::new(pattern.count);
+
+        for expected_want in [16, 4] {
+            assert_eq!(progress.want(), expected_want);
+            let n = progress.want() as usize;
+            let sent = worker.send_next_burst(&pattern, n, &mut progress).unwrap();
+            assert_eq!(sent, 0);
+        }
+
+        assert_eq!(progress.remaining, Some(0));
+        // The cycle position moved on by the whole first burst.
+        assert_eq!(offered_frames(&worker), cycle_of(20));
+    }
 
     #[test]
     fn credit_accrues_with_time() {
