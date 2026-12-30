@@ -18,7 +18,7 @@ Read the surrounding code, not just the diff: whether a value is dangerous depen
 
 # Threat model
 
-- The process runs as root through `run.sh`, so a bug is worth more to an attacker than in an ordinary program.
+- `run.sh` runs the process as the current user with `CAP_NET_RAW` and `CAP_NET_ADMIN`, and it can also be started as root directly, so a bug is worth more to an attacker than in an ordinary program.
 - Untrusted: HTTP requests to the daemon (`src/daemon/`), which has no authentication, and every byte of a received frame (`src/worker/rx.rs`, the parsers in `src/proto/`).
 - Trusted: the operator who runs the process and writes its TOML config. A bad config value matters if it causes memory unsafety or an insecure default, not merely because it fails.
 - Sending arbitrary or malformed traffic is the purpose of the tool, so it is not a finding by itself.

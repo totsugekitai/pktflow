@@ -7,7 +7,7 @@ pktflow <config.toml>           one-shot mode
 pktflow daemon <config.toml>    daemon mode
 ```
 
-- The program normally runs through `run.sh`, which loads `vfio-pci`, reserves 2048 hugepages of 2 MB, and starts the binary with `sudo`. See `bash run.sh --help`.
+- The program normally runs through `run.sh`, which reserves at least 2048 hugepages of 2 MB and starts the binary as the current user with only `CAP_NET_RAW` and `CAP_NET_ADMIN`. It uses `sudo` for the preparation and to grant the capabilities. NICs that need `vfio-pci` are bound with `--bind`. See `bash run.sh --help`.
 - `RUST_LOG` sets the log filter (default: `info`). See [logging.md](../conventions/logging.md).
 - Ctrl-C (SIGINT) stops both modes cleanly.
 - The exit code is 0 on success and nonzero if the config is invalid or the run fails. Without a config file argument, the usage is printed and the exit code is 1.
@@ -82,7 +82,7 @@ What happens to `file` depends on what is there:
 - A symlink, including `/dev/stdout`: an error. Give the real path. Symlinks in the directory part are followed.
 - A device or FIFO, such as `/dev/null`: written to as it is. Its mode and owner do not change.
 
-Under sudo, as with `run.sh`, the new file belongs to the user who ran sudo. If that user may not create it there, or only through a supplementary group, pktflow logs a warning and creates it as root. Whoever chooses the config file of a pktflow that runs as root can therefore create and replace files as root.
+If pktflow itself is started with sudo, which `run.sh` does not do, the new file belongs to the user who ran sudo. If that user may not create it there, or only through a supplementary group, pktflow logs a warning and creates it as root. Whoever chooses the config file of a pktflow that runs as root can therefore create and replace files as root.
 
 ### `[daemon]`
 
