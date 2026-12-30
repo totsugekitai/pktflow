@@ -18,7 +18,7 @@ The configuration is declarative, as in OTG: `POST /config` compares the request
 
 - A port starts its link and an Rx worker as soon as it is added, and keeps them until it is removed. Only transmission and capture are started and stopped separately.
 - Changing the queue settings of an existing port is rejected. The port has to be removed and added again.
-- pktflow runs one Tx worker per port, not one per flow. Flows on the same port are sent one after another, and stopping only some of them is not supported.
+- pktflow runs one Tx worker per port, not one per flow. Flows on the same port are sent one after another.
 - Header fields can vary from packet to packet, so the frames of a flow are computed in advance as one repeating cycle. The length of that cycle is limited.
 - Received frames are not matched to flows, so the Rx side of flow metrics is missing.
 - Parts of OTG are not implemented. See [the unsupported features](../specs/daemon-api.md#unsupported-otg-features).

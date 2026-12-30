@@ -41,6 +41,7 @@ The daemon loop executes commands one at a time, which keeps every control call 
 
 - A port is an `Arc<RwLock<Port>>`. Sending and receiving both take the write lock for one burst, so the Tx and Rx workers of the same port take turns.
 - Workers are stopped through a `StopFlag`, which they check between bursts. SIGINT sets a process-wide flag that Tx and Rx workers and the daemon loop also check.
+- One flow of a running Tx worker is stopped through a `PatternStop`, checked at the same point. The worker goes on with its next flow and is not restarted, so the position of the others is kept. The worker holds the lock of a flow's frames while it is on that flow. The daemon loop takes that lock to wait until the worker has left the flow, then frees the frames, which no longer count toward the memory limit.
 - A Tx worker is paused through a `PauseFlag`, checked at the same point. It stays on its lcore and spins, which keeps its position in the flow, and its pacer accrues no credit meanwhile. The daemon loop does not reap a paused worker, even if it has just finished: its flows would then count as stopped, and a resume would send them again.
 - The capture worker has no flag. It finishes once the capture is detached from the port and the queue is empty.
 
