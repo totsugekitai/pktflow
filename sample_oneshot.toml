@@ -23,6 +23,7 @@ dst_ip = "10.0.0.2"
 count = 1000                  # optional: number of frames to send (default 1)
 # vlan = 100               # optional: insert 802.1Q tag with this VID
 # payload_len = 64         # optional: dummy payload length (default 64)
+#                          # (at most 1484 for ipv4, 1464 for ipv6; 4 less with vlan)
 # ttl = 64                 # optional (ipv4)
 # l4_protocol = 253        # optional: IPv4 protocol / IPv6 next header
 

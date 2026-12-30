@@ -133,6 +133,7 @@ curl -X POST localhost:7878/control/state -d '{
 - Starting a flow resets its flow metrics
 - Starting a flow on a port that is already transmitting restarts the flows running on that port from the beginning
 - Flows on the same port are sent one after another in the order of `flow_names`, or in no particular order if it is omitted (running flows that are not being started again go first). Flows after a `continuous` one are never sent
+- The frames of all running flows are kept in memory. If they would need more than a quarter of the memory that was available when the daemon started (`MemAvailable` in `/proc/meminfo`), the start fails. The limit is logged at startup. A flow with 65536 frames of the maximum size takes about 100 MB
 - If a flow cannot be built (for example, its `size` is too small for its headers), the start fails and running flows and flow metrics are left as they were
 
 ## 4. Get metrics
@@ -193,6 +194,10 @@ curl -X POST localhost:7878/control/state -d '{
 
 `state` is `up` or `down`. If `port_names` is omitted, the operation applies to all ports.
 
+- While a link is `down`, the port neither sends nor receives. Frames that arrive are discarded and appear in neither the metrics nor the capture
+- Flows keep running while the link is `down`, but their frames are discarded. `frames_tx` counts only the frames that were really sent, so a `fixed_packets` flow can finish with a smaller count
+- With some NICs, such as ConnectX-6 Dx, the peer still sees the link as up
+
 # Configuration reference
 
 ## ports
@@ -244,6 +249,8 @@ Each field takes one of these patterns:
 
 - The values repeat after `count` packets (default: 1, from 1 to 65536)
 - `values` takes at most 65536 entries
+- VLAN ids, including `start`, `step`, `min`, and `max`, must be at most 4095
+- `increment` and `decrement` wrap around at the width of the field (for example, 4095 is followed by 0 for a VLAN id)
 - `random` is not available for MAC addresses. A `seed` of 0 (default) gives a different sequence each time
 - The combined cycle of all fields in a flow (the least common multiple of their lengths) must not exceed 65536
 - Some errors, such as a `size` too small for the headers or a cycle that is too long, are only reported when the flow is started
@@ -256,4 +263,5 @@ Each field takes one of these patterns:
 
 - 400: invalid request, or the operation failed
 - 404: unknown endpoint
+- 500: the capture file could not be read
 - 503: the daemon is shutting down
