@@ -1,6 +1,6 @@
 //! Open Traffic Generator (OTG) REST API model and control logic for
-//! daemon mode. See `TODO.md` at the repository root for the parts of
-//! the spec intentionally left unimplemented.
+//! daemon mode. See `docs/daemon_api.md` for the parts of the spec that
+//! are not implemented.
 
 pub mod flow;
 pub mod model;

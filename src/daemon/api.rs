@@ -17,7 +17,7 @@
 //!
 //! `PATCH /config` (update/append/delete), `POST /control/action`,
 //! `POST /monitor/states` and `protocol` control state are not
-//! implemented; see `TODO.md`.
+//! implemented; see `docs/daemon_api.md`.
 
 use std::{
     fs::File,
