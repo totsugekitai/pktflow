@@ -1,6 +1,7 @@
 use std::{
     env,
-    path::Path,
+    ffi::OsString,
+    path::{Path, PathBuf},
     process::exit,
     sync::{Arc, RwLock},
 };
@@ -33,20 +34,39 @@ mod proto;
 mod signal;
 mod worker;
 
+#[derive(Debug, PartialEq)]
+struct CommandLine {
+    daemon_mode: bool,
+    config_path: PathBuf,
+}
+
+impl CommandLine {
+    /// `pktflow <config>` runs the one-shot mode; `pktflow daemon <config>`
+    /// starts idle and is driven through the REST API. Returns `None` if the
+    /// config file is missing. The first of `args` is the program name.
+    fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Self> {
+        let mut args = args.into_iter().skip(1);
+        let first = args.next()?;
+        let daemon_mode = first == "daemon";
+        let config_path = if daemon_mode { args.next()? } else { first };
+        Some(Self {
+            daemon_mode,
+            config_path: config_path.into(),
+        })
+    }
+}
+
 fn main() -> Result<()> {
-    let args: Vec<String> = env::args().collect();
-    // `pktflow <config>` runs the one-shot mode; `pktflow daemon <config>`
-    // starts idle and is driven through the REST API.
-    let (daemon_mode, tomlpath) = match args.get(1).map(String::as_str) {
-        Some("daemon") => (true, args.get(2)),
-        Some(_) => (false, args.get(1)),
-        None => (false, None),
-    };
-    let Some(tomlpath) = tomlpath else {
+    // Not `args()`, which panics on an argument that is not valid UTF-8.
+    let Some(CommandLine {
+        daemon_mode,
+        config_path,
+    }) = CommandLine::parse(env::args_os())
+    else {
         eprintln!("Usage: pktflow [daemon] <config.toml>");
         exit(1);
     };
-    let config = Config::parse(tomlpath)?;
+    let config = Config::parse(&config_path)?;
 
     // The TSC timer used by the logger requires an initialized EAL.
     let builder = DpdkBackend::builder(&config.eal_args, &config.lcores)?;
@@ -242,6 +262,8 @@ fn log_hw_stats<P: Port>(label: &str, port: &Arc<RwLock<P>>) {
 #[cfg(test)]
 mod tests {
     use std::{
+        ffi::OsStr,
+        os::unix::ffi::OsStrExt,
         sync::{
             Mutex,
             mpsc::{Receiver, RecvTimeoutError, Sender, channel},
@@ -254,6 +276,50 @@ mod tests {
 
     use super::*;
     use crate::backend::PortStats;
+
+    fn command_line_of(args: &[&[u8]]) -> Option<CommandLine> {
+        CommandLine::parse(args.iter().map(|arg| OsStr::from_bytes(arg).to_owned()))
+    }
+
+    #[test]
+    fn a_command_line_selects_the_mode_and_the_config_file() {
+        for (args, daemon_mode, config_path) in [
+            (
+                &[b"pktflow".as_slice(), b"a.toml"] as &[&[u8]],
+                false,
+                "a.toml",
+            ),
+            (&[b"pktflow", b"daemon", b"a.toml"], true, "a.toml"),
+            (&[b"pktflow", b"daemon", b"daemon"], true, "daemon"),
+        ] {
+            let expected = CommandLine {
+                daemon_mode,
+                config_path: config_path.into(),
+            };
+            assert_eq!(command_line_of(args), Some(expected), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_line_without_a_config_file_is_rejected() {
+        assert_eq!(command_line_of(&[]), None);
+        assert_eq!(command_line_of(&[b"pktflow"]), None);
+        assert_eq!(command_line_of(&[b"pktflow", b"daemon"]), None);
+    }
+
+    #[test]
+    fn a_config_path_that_is_not_utf8_is_kept_as_it_is() {
+        let path = b"/x\xff.toml".as_slice();
+        for (args, daemon_mode) in [
+            (&[b"pktflow".as_slice(), path] as &[&[u8]], false),
+            (&[b"pktflow", b"daemon", path], true),
+        ] {
+            let command_line = command_line_of(args).unwrap();
+
+            assert_eq!(command_line.daemon_mode, daemon_mode);
+            assert_eq!(command_line.config_path.as_os_str().as_bytes(), path);
+        }
+    }
 
     /// How long a stub waits for what should end it before giving up, so
     /// that broken code fails an assertion instead of hanging the tests.
