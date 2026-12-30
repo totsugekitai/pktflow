@@ -259,6 +259,14 @@ pub struct PortStart {
     pub new_counters: Vec<(String, Arc<PortCounters>)>,
 }
 
+/// What planning flows needs to know beyond them.
+pub struct Resources<'a> {
+    /// Most bytes the frame tables of all running flows may take.
+    pub table_bytes: u64,
+    /// The link speed in Mbit/s of the port of a name, `None` if not known.
+    pub link_speed: &'a dyn Fn(&str) -> Result<Option<u32>>,
+}
+
 /// Plans the Tx workers, in port name order, that transmit the `target`
 /// flows in addition to the ones already running on the same ports. Fails,
 /// before expanding any flow, if the frame tables of all flows then running
@@ -270,7 +278,7 @@ pub fn plan_start(
     running: &RunningFlows,
     flows: &HashMap<String, model::Flow>,
     counters: &HashMap<String, Arc<PortCounters>>,
-    limit: u64,
+    resources: &Resources,
     paused: &HashSet<&str>,
 ) -> Result<Vec<PortStart>> {
     plan_workers(
@@ -278,7 +286,7 @@ pub fn plan_start(
         running,
         flows,
         counters,
-        limit,
+        resources,
         paused,
         Operation::Start,
     )
@@ -300,7 +308,7 @@ fn plan_workers(
     running: &RunningFlows,
     flows: &HashMap<String, model::Flow>,
     counters: &HashMap<String, Arc<PortCounters>>,
-    limit: u64,
+    resources: &Resources,
     paused: &HashSet<&str>,
     operation: Operation,
 ) -> Result<Vec<PortStart>> {
@@ -314,7 +322,7 @@ fn plan_workers(
             entry.insert(parse_flow(flows, name)?);
         }
     }
-    check_table_size(&parsed, limit)?;
+    check_table_size(&parsed, resources.table_bytes)?;
     for name in target {
         let tx_name = parsed[name.as_str()].tx_name.as_str();
         let port_flows = started.entry(tx_name).or_default();
@@ -325,7 +333,11 @@ fn plan_workers(
     check_paused_flows(started.keys().copied(), target, running, paused)?;
     started
         .into_iter()
-        .map(|(port, started)| plan_port(port, &started, running, &parsed, counters, operation))
+        .map(|(port, started)| {
+            plan_port(
+                port, &started, running, &parsed, counters, resources, operation,
+            )
+        })
         .collect()
 }
 
@@ -346,7 +358,7 @@ pub fn plan_resume(
     running: &RunningFlows,
     flows: &HashMap<String, model::Flow>,
     counters: &HashMap<String, Arc<PortCounters>>,
-    limit: u64,
+    resources: &Resources,
 ) -> Result<ResumePlan> {
     let stopped: Vec<String> = target
         .iter()
@@ -358,7 +370,7 @@ pub fn plan_resume(
         running,
         flows,
         counters,
-        limit,
+        resources,
         // A resume restarts no worker.
         &HashSet::new(),
         Operation::Resume,
@@ -432,6 +444,7 @@ fn plan_port(
     running: &RunningFlows,
     parsed: &BTreeMap<&str, FlowConfig>,
     counters: &HashMap<String, Arc<PortCounters>>,
+    resources: &Resources,
     operation: Operation,
 ) -> Result<PortStart> {
     let running_flows = running
@@ -456,7 +469,15 @@ fn plan_port(
                 fresh
             }
         };
-        patterns.push(parsed[name.as_str()].expand(flow_counters)?);
+        let flow = &parsed[name.as_str()];
+        let link_speed = if flow.needs_link_speed() {
+            (resources.link_speed)(port).with_context(|| {
+                format!("flow {name:?}: failed to read the link speed of port {port:?}")
+            })?
+        } else {
+            None
+        };
+        patterns.push(flow.expand(flow_counters, link_speed)?);
     }
     Ok(PortStart {
         port: port.to_string(),
@@ -473,7 +494,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::worker::tx::TxCount;
+    use crate::{proto::stream::Rate, worker::tx::TxCount};
 
     fn flow(name: &str, tx: &str, pps: u64) -> model::Flow {
         serde_json::from_value(json!({
@@ -483,6 +504,14 @@ mod tests {
             "rate": {"choice": "pps", "pps": pps},
         }))
         .unwrap()
+    }
+
+    /// Flows of at most `table_bytes`, none of which may need a link speed.
+    fn limited(table_bytes: u64) -> Resources<'static> {
+        Resources {
+            table_bytes,
+            link_speed: &|port| panic!("the link speed of port {port:?} was read"),
+        }
     }
 
     fn flows(list: &[model::Flow]) -> HashMap<String, model::Flow> {
@@ -789,7 +818,7 @@ mod tests {
                 &running,
                 &current,
                 &HashMap::new(),
-                u64::MAX,
+                &limited(u64::MAX),
                 &paused,
             )
             .map(|_| ())
@@ -941,6 +970,7 @@ mod tests {
             size: Some(model::Size {
                 choice: "fixed".into(),
                 fixed: Some(size),
+                ..Default::default()
             }),
             ..flow(name, tx, 10)
         }
@@ -961,7 +991,7 @@ mod tests {
                 &running,
                 &current,
                 &HashMap::new(),
-                limit,
+                &limited(limit),
                 &HashSet::new(),
             )
         };
@@ -991,7 +1021,7 @@ mod tests {
             &running,
             &current,
             &HashMap::new(),
-            needed,
+            &limited(needed),
             &HashSet::new(),
         )
         .unwrap();
@@ -1014,7 +1044,7 @@ mod tests {
                 &running,
                 &current,
                 &HashMap::new(),
-                limit,
+                &limited(limit),
                 &HashSet::new(),
             ) {
                 Ok(_) => panic!("expected an error"),
@@ -1056,7 +1086,7 @@ mod tests {
                 &running,
                 &current,
                 &HashMap::new(),
-                u64::MAX,
+                &limited(u64::MAX),
                 &HashSet::new(),
             ) else {
                 panic!("{cause}: expected an error");
@@ -1170,7 +1200,7 @@ mod tests {
             &running,
             &current,
             &old,
-            u64::MAX,
+            &limited(u64::MAX),
             &HashSet::new(),
         )
         .unwrap();
@@ -1201,7 +1231,7 @@ mod tests {
             &running,
             &current,
             &counters(&["f1"]),
-            u64::MAX,
+            &limited(u64::MAX),
             &HashSet::new(),
         )
         .unwrap();
@@ -1218,7 +1248,7 @@ mod tests {
             &RunningFlows::new(),
             &current,
             &HashMap::new(),
-            u64::MAX,
+            &limited(u64::MAX),
             &HashSet::new(),
         ) else {
             panic!("expected an error");
@@ -1235,6 +1265,7 @@ mod tests {
         too_small.size = Some(model::Size {
             choice: "fixed".into(),
             fixed: Some(1),
+            ..Default::default()
         });
         let current = flows(&[flow("f1", "p1", 10), flow("f2", "p1", 10), too_small]);
         let old = counters(&["f1", "f2", "f3"]);
@@ -1245,7 +1276,7 @@ mod tests {
             &running,
             &current,
             &old,
-            u64::MAX,
+            &limited(u64::MAX),
             &HashSet::new(),
         ) else {
             panic!("expected an error");
@@ -1269,7 +1300,7 @@ mod tests {
             &running,
             &flows(&[ranged]),
             &HashMap::new(),
-            u64::MAX,
+            &limited(u64::MAX),
             &HashSet::new(),
         ) else {
             panic!("expected an error");
@@ -1290,7 +1321,7 @@ mod tests {
             &running,
             &current,
             &HashMap::new(),
-            u64::MAX,
+            &limited(u64::MAX),
             &HashSet::new(),
         )
         .unwrap();
@@ -1310,7 +1341,7 @@ mod tests {
             &running,
             &current,
             &HashMap::new(),
-            u64::MAX,
+            &limited(u64::MAX),
             &HashSet::new(),
         )
         .unwrap();
@@ -1337,7 +1368,7 @@ mod tests {
             &running,
             &current,
             &counters(&["z", "m"]),
-            u64::MAX,
+            &limited(u64::MAX),
             &HashSet::new(),
         )
         .unwrap();
@@ -1361,7 +1392,7 @@ mod tests {
             &running,
             &current,
             &old,
-            u64::MAX,
+            &limited(u64::MAX),
             &HashSet::new(),
         )
         .unwrap();
@@ -1436,7 +1467,7 @@ mod tests {
         // Both are flows that can be started, not merely parsable ones.
         for f in [&terse, &spelled_out] {
             FlowConfig::try_from(f.clone())
-                .and_then(|c| c.expand(Arc::new(PortCounters::new())))
+                .and_then(|c| c.expand(Arc::new(PortCounters::new()), None))
                 .unwrap();
         }
         check(&terse, &spelled_out).unwrap();
@@ -1451,6 +1482,7 @@ mod tests {
             size: Some(model::Size {
                 choice: "fixed".into(),
                 fixed: Some(64),
+                ..Default::default()
             }),
             ..terse.clone()
         };
@@ -1512,7 +1544,7 @@ mod tests {
                 &running,
                 &current,
                 &counters(&["a", "b", "c"]),
-                u64::MAX,
+                &limited(u64::MAX),
             )
             .unwrap();
 
@@ -1537,7 +1569,7 @@ mod tests {
             &running,
             &current,
             &old,
-            u64::MAX,
+            &limited(u64::MAX),
         )
         .unwrap();
 
@@ -1560,8 +1592,15 @@ mod tests {
         let (f1, f2) = (sized("f1", "p2", 1000), sized("f2", "p1", 100));
         let needed = table_bytes(&f1) + table_bytes(&f2);
         let current = flows(&[f1, f2]);
-        let resume =
-            |limit| plan_resume(&names(&["f2"]), &running, &current, &HashMap::new(), limit);
+        let resume = |limit| {
+            plan_resume(
+                &names(&["f2"]),
+                &running,
+                &current,
+                &HashMap::new(),
+                &limited(limit),
+            )
+        };
 
         assert_eq!(resume(needed).unwrap().starts.len(), 1);
         let Err(err) = resume(needed - 1) else {
@@ -1592,7 +1631,7 @@ mod tests {
             &running,
             &current,
             &old,
-            u64::MAX,
+            &limited(u64::MAX),
         )
         .unwrap();
 
@@ -1619,8 +1658,15 @@ mod tests {
         let (f1, f2) = (sized("f1", "p1", 1000), sized("f2", "p1", 100));
         let needed = table_bytes(&f1) + table_bytes(&f2);
         let current = flows(&[f1, f2]);
-        let resume =
-            |limit| plan_resume(&names(&["f2"]), &running, &current, &HashMap::new(), limit);
+        let resume = |limit| {
+            plan_resume(
+                &names(&["f2"]),
+                &running,
+                &current,
+                &HashMap::new(),
+                &limited(limit),
+            )
+        };
 
         assert_eq!(resume(needed).unwrap().adds.len(), 1);
         let Err(err) = resume(needed - 1) else {
@@ -1649,7 +1695,7 @@ mod tests {
                 &running,
                 &current,
                 &HashMap::new(),
-                u64::MAX,
+                &limited(u64::MAX),
                 &paused.iter().copied().collect(),
             )
             .map(|_| ())
@@ -1693,7 +1739,7 @@ mod tests {
                 &running,
                 &current,
                 &HashMap::new(),
-                u64::MAX,
+                &limited(u64::MAX),
                 &HashSet::from(["b", "c", "e"]),
             )
             .map(|_| ())
@@ -1739,7 +1785,7 @@ mod tests {
             &running,
             &current,
             &HashMap::new(),
-            u64::MAX,
+            &limited(u64::MAX),
             &HashSet::from(["b", "c"]),
         ) else {
             panic!("expected an error");
@@ -1766,7 +1812,7 @@ mod tests {
             &running,
             &current,
             &HashMap::new(),
-            u64::MAX,
+            &limited(u64::MAX),
             &HashSet::from(["a"]),
         ) else {
             panic!("expected an error");
@@ -1774,5 +1820,119 @@ mod tests {
 
         let msg = format!("{err:#}");
         assert!(msg.contains("flow \"a\" is paused"), "{msg}");
+    }
+
+    /// A flow at 10 % of the line rate.
+    fn percent(name: &str, tx: &str) -> model::Flow {
+        model::Flow {
+            rate: Some(
+                serde_json::from_value(json!({"choice": "percentage", "percentage": 10})).unwrap(),
+            ),
+            ..flow(name, tx, 10)
+        }
+    }
+
+    fn rates(plan: &[PortStart]) -> Vec<Option<Rate>> {
+        plan.iter()
+            .flat_map(|start| start.patterns.iter().map(TxPattern::rate))
+            .collect()
+    }
+
+    /// 1 Gbit/s on p1 and 10 Gbit/s on any other port.
+    fn speeds(port: &str) -> Result<Option<u32>> {
+        Ok(Some(if port == "p1" { 1_000 } else { 10_000 }))
+    }
+
+    #[test]
+    fn started_and_resumed_flows_take_the_link_speed_of_their_own_port() {
+        let (idle, on_p2) = (names(&[]), names(&["c"]));
+        let running = RunningFlows::from([("p1", idle.as_slice()), ("p2", on_p2.as_slice())]);
+        let current = flows(&[percent("a", "p1"), percent("b", "p2"), percent("c", "p2")]);
+        let resources = Resources {
+            table_bytes: u64::MAX,
+            link_speed: &speeds,
+        };
+        let target = names(&["a", "b"]);
+
+        let started = plan_start(
+            &target,
+            &running,
+            &current,
+            &HashMap::new(),
+            &resources,
+            &HashSet::new(),
+        )
+        .unwrap();
+        let resumed =
+            plan_resume(&target, &running, &current, &HashMap::new(), &resources).unwrap();
+
+        let (slow, fast) = (
+            Some(Rate::LineBps(100_000_000)),
+            Some(Rate::LineBps(1_000_000_000)),
+        );
+        // The restart of p2 reads the speed for c again.
+        assert_eq!(rates(&started), [slow, fast, fast]);
+        assert_eq!(rates(&resumed.starts), [slow]);
+        assert_eq!(rates(&resumed.adds), [fast]);
+    }
+
+    type LinkSpeed = dyn Fn(&str) -> Result<Option<u32>>;
+
+    #[test]
+    fn a_link_speed_that_is_needed_but_not_known_fails_the_start() {
+        let idle = names(&[]);
+        let running = RunningFlows::from([("p1", idle.as_slice())]);
+        let current = flows(&[percent("a", "p1")]);
+        let unknown = |_: &str| Ok(None);
+        let unreadable = |_: &str| -> Result<Option<u32>> { bail!("the device is gone") };
+        let lookups: [(&LinkSpeed, &str); 2] = [
+            (&unknown, "e.g. because the link is down"),
+            (&unreadable, "the device is gone"),
+        ];
+
+        for (link_speed, cause) in lookups {
+            let resources = Resources {
+                table_bytes: u64::MAX,
+                link_speed,
+            };
+            let a = names(&["a"]);
+            let start = plan_start(
+                &a,
+                &running,
+                &current,
+                &HashMap::new(),
+                &resources,
+                &HashSet::new(),
+            )
+            .map(|_| ());
+            let resume =
+                plan_resume(&a, &running, &current, &HashMap::new(), &resources).map(|_| ());
+
+            for err in [start.unwrap_err(), resume.unwrap_err()] {
+                let msg = format!("{err:#}");
+                for part in ["flow \"a\"", "port \"p1\"", cause] {
+                    assert!(msg.contains(part), "{msg}");
+                }
+                assert_eq!(msg.matches("flow \"a\"").count(), 1, "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn flows_without_a_percentage_start_without_the_link_speed_being_read() {
+        let (idle, on_p2) = (names(&[]), names(&["c"]));
+        let running = RunningFlows::from([("p1", idle.as_slice()), ("p2", on_p2.as_slice())]);
+        // c stays in its worker, which this start does not touch.
+        let current = flows(&[flow("a", "p1", 10), percent("c", "p2")]);
+
+        plan_start(
+            &names(&["a"]),
+            &running,
+            &current,
+            &HashMap::new(),
+            &limited(u64::MAX),
+            &HashSet::new(),
+        )
+        .unwrap();
     }
 }

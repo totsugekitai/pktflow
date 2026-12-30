@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::proto::{
     arp::{ArpHdr, ArpOp},
-    ether::{EtherHdr, EtherType, MacAddr},
+    ether::{EtherHdr, EtherType, FCS_LEN, MacAddr},
     ipv4::Ipv4Hdr,
     ipv6::Ipv6Hdr,
     vlan::{VlanId, VlanTag},
@@ -30,24 +30,42 @@ pub enum L3Spec {
     },
 }
 
+/// Bytes a frame takes on the wire beyond those built: the FCS (4), preamble
+/// and SFD (8) and inter-frame gap (12).
+const LINE_OVERHEAD: usize = FCS_LEN + 8 + 12;
+
+/// Shortest frame on the wire, without the FCS. A shorter one is padded to
+/// this before it is sent.
+const MIN_WIRE_FRAME_LEN: usize = 60;
+
 /// Target transmit rate of a stream. `Bps` counts the bits of the L2
 /// frame as built (FCS, preamble and IFG excluded), so the achieved
-/// rate matches the byte counters reported by the stats API.
+/// rate matches the byte counters reported by the stats API; `LineBps` counts
+/// everything the frame takes on the wire, as a share of a link speed does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rate {
     /// Frames per second.
     Pps(u64),
     /// Bits per second.
     Bps(u64),
+    /// Bits per second on the wire.
+    LineBps(u64),
 }
 
 impl Rate {
-    /// Resolves the rate into frames per second for frames of
-    /// `frame_len` bytes. May be fractional for low bit rates.
-    pub fn to_pps(self, frame_len: usize) -> f64 {
+    /// Units of the rate that accrue in a second.
+    pub fn units_per_second(self) -> u64 {
         match self {
-            Rate::Pps(pps) => pps as f64,
-            Rate::Bps(bps) => bps as f64 / (frame_len as f64 * 8.0),
+            Rate::Pps(units) | Rate::Bps(units) | Rate::LineBps(units) => units,
+        }
+    }
+
+    /// Units that sending a frame of `len` bytes uses up.
+    pub fn frame_cost(self, len: usize) -> u64 {
+        match self {
+            Rate::Pps(_) => 1,
+            Rate::Bps(_) => len as u64 * 8,
+            Rate::LineBps(_) => (len.max(MIN_WIRE_FRAME_LEN) + LINE_OVERHEAD) as u64 * 8,
         }
     }
 }
@@ -169,10 +187,27 @@ mod tests {
     const DST_MAC: MacAddr = MacAddr::new([0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB]);
 
     #[test]
-    fn rate_resolves_to_pps() {
-        assert_eq!(Rate::Pps(100).to_pps(1000), 100.0);
+    fn a_frame_or_bit_rate_gives_the_frames_of_a_second() {
+        let pps = |rate: Rate, len| rate.units_per_second() as f64 / rate.frame_cost(len) as f64;
+        assert_eq!(pps(Rate::Pps(100), 1000), 100.0);
         // 8000 bits/s over 100-byte (800-bit) frames = 10 frames/s.
-        assert_eq!(Rate::Bps(8_000).to_pps(100), 10.0);
+        assert_eq!(pps(Rate::Bps(8_000), 100), 10.0);
+    }
+
+    #[test]
+    fn a_line_rate_counts_fcs_preamble_and_gap_with_every_frame() {
+        // 60 bytes, 4 of FCS, 8 of preamble and SFD and 12 of gap.
+        assert_eq!(Rate::LineBps(1).frame_cost(60), 84 * 8);
+        assert_eq!(Rate::LineBps(100_000).units_per_second(), 100_000);
+    }
+
+    #[test]
+    fn a_line_rate_counts_a_short_frame_as_padded_on_the_wire() {
+        for (len, cost) in [(42, 672), (59, 672), (60, 672), (61, 680)] {
+            assert_eq!(Rate::LineBps(1).frame_cost(len), cost, "{len}");
+        }
+        // A bit rate counts the frame as built.
+        assert_eq!(Rate::Bps(1).frame_cost(42), 42 * 8);
     }
 
     #[test]

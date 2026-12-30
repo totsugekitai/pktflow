@@ -34,18 +34,18 @@ pktflow is one process with two modes. One-shot mode sends the streams of a conf
 | `src/daemon/api.rs` | OTG endpoints: turns requests into commands and replies into responses |
 | `src/daemon/access.rs` | Decides from the headers of a request whether the API accepts it |
 | `src/daemon/http.rs` | HTTP transport: connections, limits, timeouts, shutdown |
-| `src/daemon/otg/` | OTG data model, header field patterns, and expansion of flows into frames |
+| `src/daemon/otg/` | OTG data model, header field patterns, frame sizes, and expansion of flows into frames |
 
 ## Dependency rules
 
 - `proto` depends on no other module of pktflow.
-- `backend` and `worker` do not depend on `daemon`.
+- `backend` and `worker` do not depend on `daemon`. `backend` uses only the header lengths of `proto`.
 - Only `backend/dpdk` uses the generated FFI bindings, which are private to it.
 - `TxWorker` and `RxWorker` reach ports only through the `backend::Port` trait. `PcapWorker` is the exception: it uses the DPDK pcapng types directly.
 - `daemon/api.rs` and `daemon/http.rs` never touch DPDK. They talk to the daemon loop through a channel.
 - `async` code stays inside the API thread (see [ADR 0005](../adr/0005-hyper-http-server.md)).
 
-`config` and `backend` depend on each other: `config` needs the frame length limit `MAX_FRAME_LEN`, and the DPDK backend takes a `PortConfig`.
+`config` and `backend` depend on each other: `config` needs the default MTU and the frame length limit `MAX_FRAME_LEN`, and the DPDK backend takes a `PortConfig`.
 
 ## The boundary between Rust, C, and DPDK
 

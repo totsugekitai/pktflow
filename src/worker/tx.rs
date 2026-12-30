@@ -1,4 +1,5 @@
 use std::{
+    num::{NonZeroU32, NonZeroU64},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -18,57 +19,130 @@ use crate::{
 
 const BURST_LEN: usize = 16;
 
-/// Frames allowed beyond the `sent` total after `elapsed_secs` at
-/// `rate_pps` frames per second (the credit accrued so far).
-fn credit(elapsed_secs: f64, rate_pps: f64, sent: u64) -> u64 {
-    ((elapsed_secs * rate_pps) as u64).saturating_sub(sent)
+/// Units of a rate allowed beyond the `sent` ones after `elapsed` at
+/// `units_per_second` (the credit accrued so far).
+fn credit(elapsed: Duration, units_per_second: u64, sent: u128) -> u128 {
+    // Integers, so that what is due at a time limit is not lost to rounding.
+    // The product overflows only after centuries at the highest rate.
+    let accrued = elapsed.as_nanos().saturating_mul(units_per_second.into()) / 1_000_000_000;
+    accrued.saturating_sub(sent)
 }
 
 /// Credit-based pacer: frames become sendable as wall-clock time
 /// accrues, so bursts never run ahead of the target rate.
 struct Pacer {
-    /// Target rate in frames per second; `None` disables pacing.
-    rate_pps: Option<f64>,
+    /// Target rate; `None` disables pacing.
+    rate: Option<Rate>,
     start: Instant,
-    sent: u64,
+    /// Units of the rate used up by the frames granted.
+    sent: u128,
+    /// Nothing is granted before this, the end of a gap between bursts.
+    held_until: Option<Instant>,
 }
 
 impl Pacer {
-    fn new(rate_pps: Option<f64>) -> Self {
+    fn new(rate: Option<Rate>) -> Self {
         Self {
-            rate_pps,
+            rate,
             start: Instant::now(),
             sent: 0,
+            held_until: None,
         }
     }
 
-    /// Returns how many of `want` frames may be sent now, counting them
-    /// as sent; `0` means the caller should poll again later.
-    fn grant(&mut self, want: u64) -> u64 {
-        let granted = match self.rate_pps {
-            Some(rate) => want.min(credit(self.start.elapsed().as_secs_f64(), rate, self.sent)),
-            None => want,
+    /// Returns how many of the next frames, of the lengths `lens` in the order
+    /// they will be sent, may be sent now, counting them as sent; `0` means
+    /// the caller should poll again later.
+    fn grant(&mut self, lens: impl Iterator<Item = usize>) -> usize {
+        // An unpaced pattern that is not held does not read the clock.
+        if self.rate.is_none() && self.held_until.is_none() {
+            return lens.count();
+        }
+        self.grant_now(Instant::now(), lens)
+    }
+
+    /// [`Self::grant`] at `now`.
+    fn grant_now(&mut self, now: Instant, lens: impl Iterator<Item = usize>) -> usize {
+        if self.is_held(now) {
+            return 0;
+        }
+        self.grant_at(now.saturating_duration_since(self.start), lens)
+    }
+
+    /// Holds every frame back until `gap` after `now`, a time during which no
+    /// credit accrues.
+    fn hold(&mut self, now: Instant, gap: Duration) {
+        // Neither can overflow with a gap of at most `u32::MAX` seconds.
+        self.held_until = now.checked_add(gap);
+        self.start = self.start.checked_add(gap).unwrap_or(self.start);
+    }
+
+    fn is_held(&mut self, now: Instant) -> bool {
+        self.held_until = self.held_until.filter(|&until| now < until);
+        self.held_until.is_some()
+    }
+
+    /// [`Self::grant`] when `elapsed` has accrued credit since the start.
+    fn grant_at(&mut self, elapsed: Duration, lens: impl Iterator<Item = usize>) -> usize {
+        let Some(rate) = self.rate else {
+            return lens.count();
         };
-        self.sent += granted;
+        let mut credit = credit(elapsed, rate.units_per_second(), self.sent);
+        let mut granted = 0;
+        for len in lens {
+            let cost = u128::from(rate.frame_cost(len));
+            let Some(left) = credit.checked_sub(cost) else {
+                break;
+            };
+            credit = left;
+            self.sent += cost;
+            granted += 1;
+        }
         granted
+    }
+
+    /// [`Self::grant`] for a pattern that is sent for `limit` only, if any.
+    /// Once that has passed, grants what was due by then and returns `true`
+    /// with it.
+    fn grant_until(
+        &mut self,
+        limit: Option<Duration>,
+        lens: impl Iterator<Item = usize>,
+    ) -> (usize, bool) {
+        let Some(limit) = limit else {
+            return (self.grant(lens), false);
+        };
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.start);
+        let over = elapsed >= limit;
+        // An unpaced pattern has nothing left that is due at the end.
+        let granted = if self.is_held(now) || (over && self.rate.is_none()) {
+            0
+        } else {
+            self.grant_at(elapsed.min(limit), lens)
+        };
+        (granted, over)
     }
 
     /// Takes `away`, time the pattern was not being sent, out of the time that
     /// accrues credit.
     fn skip(&mut self, away: Duration) {
         self.start += away;
+        self.held_until = self
+            .held_until
+            .map(|until| until.checked_add(away).unwrap_or(until));
     }
 }
 
-/// The pacer for `pattern`'s rate.
-fn pacer_for(pattern: &TxPattern) -> Pacer {
-    Pacer::new(pattern.rate.map(|r| r.to_pps(pattern.frame_len)))
-}
-
-/// How many frames a [`TxPattern`] sends before stopping on its own.
+/// What ends a [`TxPattern`] on its own: a number of frames handed to the
+/// port, a time for which it has been sent, or nothing. Bursts do not end a
+/// pattern; a number of bursts is a [`TxCount::Fixed`] of their frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxCount {
     Fixed(u64),
+    /// Runs until it has been sent for this long, not counting any time during
+    /// which it is paused or waiting for its turn.
+    Time(Duration),
     /// Runs until the pattern is stopped ([`QueueChange::stop`]) or the worker
     /// is (SIGINT or its `StopFlag`).
     Continuous,
@@ -275,20 +349,44 @@ impl SignaledStop {
     }
 }
 
-/// A precomputed cycle of on-wire frames sent at a target rate for a
-/// fixed count or continuously. One `TxPattern` corresponds to one
+/// Frames sent together, at the rate of their pattern, and the time that
+/// passes after them. This is a burst of an OTG flow, not one of the at most
+/// [`BURST_LEN`] frames handed to the port in one call.
+#[derive(Debug, Clone, Copy)]
+struct Burst {
+    packets: NonZeroU32,
+    gap: Duration,
+}
+
+impl Burst {
+    /// Frames left of the current burst once `handed_over` frames are out; all
+    /// of them when it has just ended.
+    fn room(&self, handed_over: u64) -> u64 {
+        let packets = NonZeroU64::from(self.packets);
+        packets.get() - handed_over % packets
+    }
+}
+
+/// The next `n` frames of the cycle `frames` once `handed_over` frames are out.
+fn next_frames(frames: &[Vec<u8>], handed_over: u64, n: usize) -> impl Iterator<Item = &[u8]> {
+    let start = handed_over as usize;
+    (0..n).map(move |j| frames[(start + j) % frames.len()].as_slice())
+}
+
+/// A precomputed cycle of on-wire frames sent at a target rate, optionally in
+/// bursts with a gap after each, for a fixed count, for a time limit or
+/// continuously (see [`TxCount`]). One `TxPattern` corresponds to one
 /// `[[tx.streams]]` entry in one-shot mode, or one OTG `Flow` in
-/// daemon mode; every frame of its table has the same length.
+/// daemon mode; the frames of its table may differ in length.
 #[derive(Debug)]
 pub struct TxPattern {
     /// Number of frames in the cycle. Kept for the log of the worker, which
     /// can read it without the lock of the frame table and after the frames
     /// are freed.
     period: usize,
-    /// Length of every frame.
-    frame_len: usize,
     count: TxCount,
     rate: Option<Rate>,
+    burst: Option<Burst>,
     /// Per-flow counters, kept alongside the port-wide counters the
     /// `TxWorker` already updates. Only used in daemon mode, where OTG
     /// flow metrics must be reported separately from port metrics.
@@ -306,7 +404,7 @@ impl TxPattern {
 
     /// A pattern that cycles through several precomputed frame
     /// variants (daemon mode: an OTG Flow whose header fields vary
-    /// across packets). All `frames` must have the same length.
+    /// across packets).
     pub fn cycle(
         frames: Vec<Vec<u8>>,
         count: TxCount,
@@ -324,15 +422,24 @@ impl TxPattern {
     ) -> Self {
         Self {
             period: frames.len(),
-            frame_len: frames.first().map_or(0, Vec::len),
             count,
             rate,
+            burst: None,
             flow_counters,
             handle: PatternHandle {
                 stop: StopFlag::new(),
                 pause: PauseFlag::new(),
                 frames: Arc::new(Mutex::new(Some(frames))),
             },
+        }
+    }
+
+    /// Sends the pattern in bursts of `packets` frames, waiting `gap` after
+    /// each.
+    pub fn with_burst(self, packets: NonZeroU32, gap: Duration) -> Self {
+        Self {
+            burst: Some(Burst { packets, gap }),
+            ..self
         }
     }
 
@@ -343,6 +450,22 @@ impl TxPattern {
     #[cfg(test)]
     pub fn frame_count(&self) -> usize {
         self.handle.frame_count()
+    }
+
+    #[cfg(test)]
+    pub fn rate(&self) -> Option<Rate> {
+        self.rate
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> TxCount {
+        self.count
+    }
+
+    /// Frames of each burst and the gap after them.
+    #[cfg(test)]
+    pub fn burst(&self) -> Option<(u32, Duration)> {
+        self.burst.map(|b| (b.packets.get(), b.gap))
     }
 
     #[cfg(test)]
@@ -365,7 +488,7 @@ impl Progress {
             handed_over: 0,
             remaining: match count {
                 TxCount::Fixed(n) => Some(n),
-                TxCount::Continuous => None,
+                TxCount::Time(_) | TxCount::Continuous => None,
             },
         }
     }
@@ -379,6 +502,11 @@ impl Progress {
     /// Whether every frame of a fixed count has been handed over.
     fn is_complete(&self) -> bool {
         self.remaining == Some(0)
+    }
+
+    /// Completes a pattern whose time is over, for good.
+    fn finish(&mut self) {
+        self.remaining = Some(0);
     }
 
     fn advance(&mut self, n: u64) {
@@ -419,7 +547,7 @@ impl Entry {
             number,
             away_since: Instant::now(),
             progress: Progress::new(pattern.count),
-            pacer: pacer_for(&pattern),
+            pacer: Pacer::new(pattern.rate),
             pattern,
         }
     }
@@ -551,12 +679,31 @@ impl<P: Port> TxWorker<P> {
             if self.queue.changed() {
                 break Outcome::Changed;
             }
-            let n = pacer.grant(progress.want()) as usize;
-            if n == 0 {
-                std::hint::spin_loop();
-                continue;
+            // Without a gap the bursts make no difference to the sending.
+            let gapped = pattern.burst.filter(|burst| !burst.gap.is_zero());
+            let want = gapped.map_or(progress.want(), |burst| {
+                progress.want().min(burst.room(progress.handed_over))
+            });
+            let lens = next_frames(frames, progress.handed_over, want as usize).map(<[u8]>::len);
+            let limit = match pattern.count {
+                TxCount::Time(limit) => Some(limit),
+                TxCount::Fixed(_) | TxCount::Continuous => None,
+            };
+            let (n, over) = pacer.grant_until(limit, lens);
+            if n > 0 {
+                *total += self.send_next_burst(pattern, frames, n, progress)?;
+                if let Some(burst) = gapped
+                    && burst.room(progress.handed_over) == u64::from(burst.packets.get())
+                    && !progress.is_complete()
+                {
+                    pacer.hold(Instant::now(), burst.gap);
+                }
             }
-            *total += self.send_next_burst(pattern, frames, n, progress)?;
+            if over {
+                progress.finish();
+            } else if n == 0 {
+                std::hint::spin_loop();
+            }
         };
         *away_since = Instant::now();
         Ok(outcome)
@@ -604,13 +751,15 @@ impl<P: Port> TxWorker<P> {
         n: usize,
         progress: &mut Progress,
     ) -> Result<u64> {
-        let start = progress.handed_over as usize;
-        let burst: Vec<&[u8]> = (0..n)
-            .map(|j| frames[(start + j) % frames.len()].as_slice())
-            .collect();
+        let burst: Vec<&[u8]> = next_frames(frames, progress.handed_over, n).collect();
         let sent = self.port.write().unwrap().send_frames(&burst)? as u64;
         progress.advance(n as u64);
-        let bytes = sent * pattern.frame_len as u64;
+        // Those sent are the first ones of the burst.
+        let bytes = burst
+            .iter()
+            .take(sent as usize)
+            .map(|frame| frame.len() as u64)
+            .sum();
         self.counters.add_tx(sent, bytes);
         if let Some(flow_counters) = &pattern.flow_counters {
             flow_counters.add_tx(sent, bytes);
@@ -645,6 +794,8 @@ mod tests {
     struct FakePort {
         accepts: usize,
         offered: Vec<Vec<u8>>,
+        /// The number of frames of every call.
+        calls: Vec<usize>,
         /// Sending fails.
         fail: bool,
         /// Signaled while a burst is being sent, like a stop requested
@@ -672,11 +823,15 @@ mod tests {
         fn link_up(&self) -> Result<bool> {
             unimplemented!()
         }
+        fn link_speed(&self) -> Result<Option<u32>> {
+            unimplemented!()
+        }
         fn set_link(&mut self, _up: bool) -> Result<()> {
             unimplemented!()
         }
         fn send_frames(&mut self, frames: &[&[u8]]) -> Result<usize> {
             self.offered.extend(frames.iter().map(|f| f.to_vec()));
+            self.calls.push(frames.len());
             if let Some((started, release)) = self.hold_next_send.take() {
                 // Errors mean that the test has given up, so the port goes on.
                 let _ = started.send(());
@@ -817,12 +972,136 @@ mod tests {
     }
 
     #[test]
-    fn a_bit_rate_is_paced_by_the_length_of_one_frame() {
+    fn a_bit_rate_counts_the_bits_of_each_frame() {
         // Three frames of 60 bytes: 480 bits each.
         let mut pattern = three_frames(TxCount::Continuous, Arc::new(PortCounters::new()));
         pattern.rate = Some(Rate::Bps(48_000));
 
-        assert_eq!(pacer_for(&pattern).rate_pps, Some(100.0));
+        let lens = [60; 200].into_iter();
+        assert_eq!(Entry::new(0, pattern).pacer.grant_at(secs(1), lens), 100);
+    }
+
+    /// An entry whose pattern, of the three frames, has been sent for `sent_for`
+    /// with `frames_sent` frames granted.
+    fn timed_entry(rate: Option<Rate>, sent_for: Duration, frames_sent: u128) -> Entry {
+        let limit = TxCount::Time(secs(10));
+        let mut pattern = three_frames(limit, Arc::new(PortCounters::new()));
+        pattern.rate = rate;
+        let mut entry = Entry::new(0, pattern);
+        entry.pacer.start = entry.pacer.start.checked_sub(sent_for).unwrap();
+        entry.pacer.sent = frames_sent;
+        // No time away but what a test adds.
+        entry.away_since = Instant::now();
+        entry
+    }
+
+    /// Sends the pattern of `entry`, returning the outcome and the total.
+    fn send(worker: &TxWorker<FakePort>, entry: &mut Entry) -> (Outcome, u64) {
+        let mut total = 0;
+        let outcome = worker
+            .send_pattern(entry, &mut total, interrupted_after(3))
+            .unwrap();
+        (outcome, total)
+    }
+
+    #[test]
+    fn a_paced_pattern_sends_exactly_the_frames_due_by_its_time_limit() {
+        // 10000 frames are due in 10 s at 1000 pps.
+        for past_the_end in [Duration::ZERO, Duration::from_millis(5)] {
+            let worker = worker(BURST_LEN);
+            let mut entry = timed_entry(Some(Rate::Pps(1000)), secs(10) + past_the_end, 9990);
+
+            assert_eq!(send(&worker, &mut entry), (Outcome::Completed, 10));
+            assert_eq!(offered_frames(&worker), cycle_of(10));
+        }
+    }
+
+    #[test]
+    fn a_pattern_behind_its_rate_sends_only_one_last_burst_at_its_time_limit() {
+        let worker = worker(BURST_LEN);
+        let mut entry = timed_entry(Some(Rate::Pps(1000)), secs(20), 0);
+
+        assert_eq!(send(&worker, &mut entry), (Outcome::Completed, 16));
+    }
+
+    #[test]
+    fn an_unpaced_pattern_ends_at_its_time_limit() {
+        let timed_out = worker(BURST_LEN);
+        // A second past the limit, whatever the instants of the entry.
+        let mut entry = timed_entry(None, secs(11), 0);
+        assert_eq!(send(&timed_out, &mut entry), (Outcome::Completed, 0));
+
+        let running = worker(BURST_LEN);
+        let mut entry = timed_entry(None, secs(1), 0);
+        assert_eq!(send(&running, &mut entry), (Outcome::Interrupted, 48));
+    }
+
+    #[test]
+    fn time_away_does_not_count_toward_the_time_limit() {
+        let worker = worker(BURST_LEN);
+        let mut entry = timed_entry(None, secs(20), 0);
+        entry.away_since = entry.away_since.checked_sub(secs(15)).unwrap();
+
+        assert_eq!(send(&worker, &mut entry), (Outcome::Interrupted, 48));
+    }
+
+    #[test]
+    fn a_pattern_completed_by_its_time_limit_stays_complete() {
+        let worker = worker(BURST_LEN);
+        let mut entry = timed_entry(None, secs(11), 0);
+        assert_eq!(send(&worker, &mut entry), (Outcome::Completed, 0));
+
+        // As after a pause: none of the time away counts, but it has ended.
+        entry.away_since = entry.away_since.checked_sub(secs(15)).unwrap();
+
+        assert!(entry.state().complete);
+        assert_eq!(send(&worker, &mut entry), (Outcome::Completed, 0));
+    }
+
+    #[test]
+    fn a_time_limit_passes_while_the_pattern_is_sent() {
+        let limit = TxCount::Time(Duration::from_millis(50));
+        let mut pattern = three_frames(limit, Arc::new(PortCounters::new()));
+        pattern.rate = Some(Rate::Pps(100));
+        let worker = worker(BURST_LEN);
+        let deadline = Instant::now() + secs(5);
+        let mut total = 0;
+
+        let outcome = worker
+            .send_pattern(&mut Entry::new(0, pattern), &mut total, || {
+                Instant::now() > deadline
+            })
+            .unwrap();
+
+        // The five frames due within 50 ms.
+        assert_eq!((outcome, total), (Outcome::Completed, 5));
+    }
+
+    #[test]
+    fn frames_are_paced_by_the_length_at_their_place_in_the_cycle() {
+        let frames = [100, 300, 1000].map(|len| vec![0; len]).to_vec();
+        let mut pattern = TxPattern::cycle(frames, TxCount::Continuous, None, Arc::default());
+        // 1 byte a second, so that the time the test takes adds no frame.
+        pattern.rate = Some(Rate::Bps(8));
+        let mut entry = Entry::new(0, pattern);
+        let worker = worker(BURST_LEN);
+
+        // (More bytes falling due, lengths of all frames sent by then.)
+        for (bytes, expected) in [
+            (150, &[100][..]),
+            // 200 bytes are left, too few for the second frame.
+            (150, &[100]),
+            (200, &[100, 300]),
+            // 1050 bytes are left, enough for the third frame only.
+            (950, &[100, 300, 1000]),
+        ] {
+            entry.pacer.start = entry.pacer.start.checked_sub(secs(bytes)).unwrap();
+            send(&worker, &mut entry);
+
+            let port = worker.port.read().unwrap();
+            let sent: Vec<usize> = port.offered.iter().map(Vec::len).collect();
+            assert_eq!(sent, expected);
+        }
     }
 
     #[test]
@@ -842,6 +1121,34 @@ mod tests {
         for counters in [&worker.counters, &flow_counters] {
             let s = counters.snapshot();
             assert_eq!((s.tx_frames, s.tx_bytes), (5, 300));
+        }
+    }
+
+    /// Frames of 60, 100 and 200 bytes.
+    fn mixed_frames(count: TxCount, flow_counters: Arc<PortCounters>) -> TxPattern {
+        let frames = [60, 100, 200].map(|len| vec![0; len]).to_vec();
+        TxPattern::cycle(frames, count, None, flow_counters)
+    }
+
+    #[test]
+    fn counts_the_bytes_of_the_frames_really_sent() {
+        let worker = worker(2);
+        let flow_counters = Arc::new(PortCounters::new());
+        let pattern = mixed_frames(TxCount::Fixed(20), flow_counters.clone());
+        let mut progress = Progress::new(pattern.count);
+        let frames = frames_of(&pattern);
+
+        // The port sends the first two of each burst: 60 and 100 bytes, then,
+        // from the second frame of the cycle on, 100 and 200.
+        for n in [4, 3] {
+            worker
+                .send_next_burst(&pattern, &frames, n, &mut progress)
+                .unwrap();
+        }
+
+        for counters in [&worker.counters, &flow_counters] {
+            let s = counters.snapshot();
+            assert_eq!((s.tx_frames, s.tx_bytes), (4, 160 + 300));
         }
     }
 
@@ -1751,29 +2058,252 @@ mod tests {
         }
     }
 
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    /// The lengths of `n` frames of 60 bytes.
+    fn lens_of(n: usize) -> impl Iterator<Item = usize> {
+        std::iter::repeat_n(60, n)
+    }
+
     #[test]
     fn credit_accrues_with_time() {
-        assert_eq!(credit(0.0, 100.0, 0), 0);
-        assert_eq!(credit(1.0, 100.0, 0), 100);
-        assert_eq!(credit(0.5, 100.0, 40), 10);
+        assert_eq!(credit(Duration::ZERO, 100, 0), 0);
+        assert_eq!(credit(secs(1), 100, 0), 100);
+        assert_eq!(credit(Duration::from_millis(500), 100, 40), 10);
     }
 
     #[test]
     fn credit_never_underflows_when_ahead_of_schedule() {
-        assert_eq!(credit(0.1, 100.0, 50), 0);
+        assert_eq!(credit(Duration::from_millis(100), 100, 50), 0);
     }
 
     #[test]
-    fn credit_handles_fractional_pps() {
-        assert_eq!(credit(1.0, 0.5, 0), 0);
-        assert_eq!(credit(10.0, 0.5, 0), 5);
+    fn a_rate_below_one_frame_a_second_accrues_over_several() {
+        // Half a frame of 480 bits per second.
+        let mut pacer = Pacer::new(Some(Rate::Bps(240)));
+        assert_eq!(pacer.grant_at(secs(1), lens_of(16)), 0);
+        assert_eq!(pacer.grant_at(secs(10), lens_of(16)), 5);
+    }
+
+    #[test]
+    fn frames_are_granted_as_the_bits_of_each_allow() {
+        let mut pacer = Pacer::new(Some(Rate::Bps(8_000)));
+        let cycle = |from| [60, 1514].into_iter().cycle().skip(from).take(100);
+        // 80000 bits: six pairs of 12592 bits and one more frame of 480.
+        assert_eq!(pacer.grant_at(secs(10), cycle(0)), 13);
+        // 160000 bits, 76032 of them used: six more pairs.
+        assert_eq!(pacer.grant_at(secs(20), cycle(13)), 12);
+        assert_eq!(pacer.sent, 76032 + 6 * 12592);
+    }
+
+    #[test]
+    fn a_frame_not_yet_due_holds_back_the_ones_after_it() {
+        let mut pacer = Pacer::new(Some(Rate::Bps(8_000)));
+        assert_eq!(pacer.grant_at(secs(1), [1514, 60].into_iter()), 0);
+    }
+
+    #[test]
+    fn a_line_rate_of_100_gbit_sends_148809523_smallest_frames_a_second() {
+        let mut pacer = Pacer {
+            // All but the last, at 84 bytes each on the wire.
+            sent: 148_809_522 * 672,
+            ..Pacer::new(Some(Rate::LineBps(100_000_000_000)))
+        };
+        assert_eq!(pacer.grant_at(secs(1), lens_of(16)), 1);
+    }
+
+    fn millis(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn nothing_is_granted_until_the_gap_is_over() {
+        let mut pacer = Pacer::new(None);
+        let now = pacer.start;
+        pacer.hold(now, secs(1));
+        assert_eq!(pacer.grant_now(now + millis(999), lens_of(16)), 0);
+        assert_eq!(pacer.grant_now(now + secs(1), lens_of(16)), 16);
+    }
+
+    #[test]
+    fn a_gap_comes_on_top_of_the_time_of_the_rate() {
+        // On schedule after 10 s.
+        let mut pacer = Pacer {
+            sent: 100,
+            ..Pacer::new(Some(Rate::Pps(10)))
+        };
+        let now = pacer.start + secs(10);
+        pacer.hold(now, secs(1));
+        assert_eq!(pacer.grant_now(now + millis(1099), lens_of(16)), 0);
+        assert_eq!(pacer.grant_now(now + millis(1100), lens_of(16)), 1);
+    }
+
+    #[test]
+    fn a_gap_holds_a_pattern_behind_its_rate_and_accrues_no_credit() {
+        // 100 frames behind.
+        let mut pacer = Pacer::new(Some(Rate::Pps(10)));
+        let now = pacer.start + secs(10);
+        pacer.hold(now, secs(1));
+        assert_eq!(pacer.grant_now(now + millis(500), lens_of(200)), 0);
+        assert_eq!(pacer.grant_now(now + secs(1), lens_of(200)), 100);
+    }
+
+    #[test]
+    fn time_away_does_not_shorten_a_gap() {
+        for rate in [None, Some(Rate::Pps(1000))] {
+            let mut pacer = Pacer::new(rate);
+            let now = pacer.start + secs(1);
+            pacer.hold(now, secs(1));
+            pacer.skip(secs(10));
+            assert_eq!(
+                pacer.grant_now(now + millis(10_999), lens_of(16)),
+                0,
+                "{rate:?}"
+            );
+            assert_eq!(
+                pacer.grant_now(now + millis(11_001), lens_of(16)),
+                16,
+                "{rate:?}"
+            );
+        }
+    }
+
+    /// A pattern of the three frames sent in bursts.
+    fn bursts(count: TxCount, rate: Option<Rate>, packets: u32, gap: Duration) -> TxPattern {
+        let packets = NonZeroU32::new(packets).unwrap();
+        let mut pattern =
+            three_frames(count, Arc::new(PortCounters::new())).with_burst(packets, gap);
+        pattern.rate = rate;
+        pattern
+    }
+
+    fn calls(worker: &TxWorker<FakePort>) -> Vec<usize> {
+        worker.port.read().unwrap().calls.clone()
+    }
+
+    /// Sends the pattern to its end, giving up after 5 s, and returns how long
+    /// that took.
+    fn send_all(worker: &TxWorker<FakePort>, pattern: TxPattern) -> Duration {
+        let started = Instant::now();
+        let outcome = worker
+            .send_pattern(&mut Entry::new(0, pattern), &mut 0, || {
+                started.elapsed() > secs(5)
+            })
+            .unwrap();
+        assert_eq!(outcome, Outcome::Completed);
+        started.elapsed()
+    }
+
+    #[test]
+    fn bursts_are_sent_with_the_gap_between_them() {
+        for rate in [None, Some(Rate::Pps(1000))] {
+            let worker = worker(BURST_LEN);
+            let pattern = bursts(TxCount::Fixed(20), rate, 5, millis(20));
+
+            let took = send_all(&worker, pattern);
+
+            assert!(took >= millis(60), "{rate:?}: {took:?}");
+            assert_eq!(offered_frames(&worker), cycle_of(20), "{rate:?}");
+            if rate.is_none() {
+                assert_eq!(calls(&worker), [5, 5, 5, 5]);
+            }
+        }
+    }
+
+    #[test]
+    fn no_call_to_the_port_spans_two_bursts_with_a_gap_between_them() {
+        for (gap, expected) in [
+            (Duration::from_nanos(1), &[16, 4, 16, 4][..]),
+            // Without a gap the bursts do not show.
+            (Duration::ZERO, &[16, 16, 8][..]),
+        ] {
+            // Boundaries count the frames handed over, not those sent.
+            for accepts in [BURST_LEN, 0] {
+                let worker = worker(accepts);
+                send_all(&worker, bursts(TxCount::Fixed(40), None, 20, gap));
+                assert_eq!(calls(&worker), expected, "{gap:?}, accepts {accepts}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gap_starts_only_once_the_whole_burst_is_out() {
+        let worker = worker(BURST_LEN);
+        let pattern = bursts(TxCount::Continuous, None, 20, secs(3600));
+        let mut total = 0;
+
+        let outcome = worker
+            .send_pattern(
+                &mut Entry::new(0, pattern),
+                &mut total,
+                interrupted_after(100),
+            )
+            .unwrap();
+
+        assert_eq!((outcome, total), (Outcome::Interrupted, 20));
+        assert_eq!(calls(&worker), [16, 4]);
+    }
+
+    #[test]
+    fn there_is_no_wait_after_the_last_burst() {
+        let worker = worker(BURST_LEN);
+        let took = send_all(&worker, bursts(TxCount::Fixed(5), None, 5, secs(3600)));
+        assert!(took < secs(1), "{took:?}");
+    }
+
+    #[test]
+    fn an_interruption_ends_the_wait_for_a_gap() {
+        let worker = worker(BURST_LEN);
+        let pattern = bursts(TxCount::Continuous, None, 5, secs(3600));
+        let mut total = 0;
+
+        let outcome = worker
+            .send_pattern(
+                &mut Entry::new(0, pattern),
+                &mut total,
+                interrupted_after(100),
+            )
+            .unwrap();
+
+        assert_eq!((outcome, total), (Outcome::Interrupted, 5));
+    }
+
+    #[test]
+    fn a_stop_or_pause_ends_the_wait_for_a_gap() {
+        for stop in [false, true] {
+            let waiting = bursts(TxCount::Continuous, None, 5, secs(3600));
+            let handle = waiting.handle();
+            let next = three_other_frames(TxCount::Fixed(20));
+            let worker = worker_of(BURST_LEN, vec![waiting, next]);
+            let calls = std::cell::Cell::new(0);
+            let interrupted = || {
+                calls.set(calls.get() + 1);
+                // A few checks into the gap.
+                if calls.get() == 5 {
+                    if stop {
+                        worker.queue.change().stop(&handle);
+                    } else {
+                        pause(&worker.queue, &handle);
+                    }
+                }
+                offered_frames(&worker).len() == 25 || calls.get() > 1000
+            };
+            let mut total = 0;
+
+            worker.send_queue(&mut total, interrupted).unwrap();
+
+            let expected = [cycle_of(5), other_cycle_of(20)].concat();
+            assert_eq!(offered_frames(&worker), expected, "stop: {stop}");
+        }
     }
 
     #[test]
     fn unpaced_grant_passes_want_through() {
         let mut pacer = Pacer::new(None);
-        assert_eq!(pacer.grant(16), 16);
-        assert_eq!(pacer.grant(16), 16);
+        assert_eq!(pacer.grant(lens_of(16)), 16);
+        assert_eq!(pacer.grant(lens_of(16)), 16);
     }
 
     /// A pacer at 1 pps that started 10 s ago and has sent 4 frames.
@@ -1781,28 +2311,28 @@ mod tests {
         Pacer {
             start: Instant::now().checked_sub(Duration::from_secs(10)).unwrap(),
             sent: 4,
-            ..Pacer::new(Some(1.0))
+            ..Pacer::new(Some(Rate::Pps(1)))
         }
     }
 
     #[test]
     fn a_pause_accrues_no_credit() {
         for paused in [Duration::ZERO, Duration::from_secs(60)] {
-            let mut pacer = Pacer::new(Some(1.0));
+            let mut pacer = Pacer::new(Some(Rate::Pps(1)));
             pacer.start = pacer.start.checked_sub(paused).unwrap();
             pacer.skip(paused);
-            assert_eq!(pacer.grant(16), 0, "paused {paused:?}");
+            assert_eq!(pacer.grant(lens_of(16)), 0, "paused {paused:?}");
         }
-        let mut pacer = Pacer::new(Some(1.0));
+        let mut pacer = Pacer::new(Some(Rate::Pps(1)));
         pacer.skip(Duration::from_secs(60));
-        assert_eq!(pacer.grant(16), 0);
+        assert_eq!(pacer.grant(lens_of(16)), 0);
     }
 
     #[test]
     fn credit_outstanding_at_a_pause_is_kept() {
         let mut pacer = pacer_10_s_old();
         pacer.skip(Duration::from_secs(4));
-        assert_eq!(pacer.grant(16), 2);
+        assert_eq!(pacer.grant(lens_of(16)), 2);
     }
 
     #[test]
@@ -1810,14 +2340,14 @@ mod tests {
         let mut pacer = pacer_10_s_old();
         pacer.skip(Duration::from_secs(3));
         pacer.skip(Duration::from_secs(2));
-        assert_eq!(pacer.grant(16), 1);
+        assert_eq!(pacer.grant(lens_of(16)), 1);
     }
 
     #[test]
     fn a_pause_does_not_limit_an_unpaced_pacer() {
         let mut pacer = Pacer::new(None);
         pacer.skip(Duration::from_secs(60));
-        assert_eq!(pacer.grant(16), 16);
+        assert_eq!(pacer.grant(lens_of(16)), 16);
     }
 }
 

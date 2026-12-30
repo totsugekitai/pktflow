@@ -121,12 +121,13 @@ curl -X POST localhost:7878/config -d '{
 # → {"warnings":[]}
 ```
 
+- `warnings` names the settings that were accepted but have no effect: `metric_tags`, `gap` and `delay` of a duration, `filters` of a capture, and all of `layer1` but `mtu` (and `promiscuous`: `true`). They are also logged, and `GET /config` returns them as they were sent
 - `POST /config` replaces the whole configuration. Always send every port, capture, and flow you want to keep; `{}` removes everything
-- If the request fails, the previous configuration stays in effect. Ports that had already been removed are brought up again, so reception on them is briefly interrupted and a link set `down` is up again. If a port cannot be brought back, the error names it and `GET /config` no longer lists it (flows and captures may still refer to it)
+- If the request fails, the previous configuration stays in effect. Ports that had already been removed are brought up again, so reception on them is briefly interrupted and a link set `down` is up again. If a port cannot be brought back, the error names it and `GET /config` no longer lists it (flows, captures, and `layer1` may still refer to it)
 - Adding a port brings it up and starts receiving immediately. There is no separate operation to start or stop Rx
 - Stop traffic and captures before changing the configuration. Removing a port that is still transmitting, paused, or capturing is an error
 - Changing or removing a flow that is transmitting or paused is also an error. To keep it, send it as returned by `GET /config`; writing out some omitted defaults (such as `size`) counts as a change. A flow that has not been stopped counts as transmitting until all flows running on its port have finished
-- To change the `location` of an existing port, remove the port from the configuration first, then add it again
+- To change the `location` or the MTU of an existing port, remove the port from the configuration first, then add it again
 
 Check the current configuration:
 
@@ -159,9 +160,10 @@ curl -X POST localhost:7878/control/state -d '{
 - Use `"flow_names": ["ipv4-flow"]` to select flows. If omitted, all flows are started
 - Starting a flow resets its flow metrics
 - Starting a flow on a port that is already transmitting restarts the flows running on that port from the beginning. The request must include those of them that are paused, otherwise it is an error
-- Flows on the same port are sent one after another in the order of `flow_names`, or in no particular order if it is omitted (running flows that are not being started again go first). Flows after a `continuous` one are not sent until that one is stopped or paused
-- The frames of all running flows are kept in memory. If they would need more than a quarter of the memory that was available when the daemon started (`MemAvailable` in `/proc/meminfo`), the start fails. The limit is logged at startup. A flow with 65536 frames of the maximum size takes about 100 MB
+- Flows on the same port are sent one after another in the order of `flow_names`, or in no particular order if it is omitted (running flows that are not being started again go first). Flows after one without an end (`continuous`, or `burst` with 0 `bursts`) are not sent until that one is stopped or paused
+- The frames of all running flows are kept in memory. If they would need more than a quarter of the memory that was available when the daemon started (`MemAvailable` in `/proc/meminfo`), the start fails. The limit is logged at startup. A flow with 65536 frames of 1522 bytes takes about 100 MB
 - If a flow cannot be built (for example, its `size` is too small for its headers), the start fails and running flows and flow metrics are left as they were
+- A flow whose `rate` is a `percentage`, or whose `inter_burst_gap` is in `bytes`, uses the link speed that its Tx port has at the start, so the start fails while the link is down. The link may take a few seconds to come up after a port is added. A later change of the speed does not affect a running flow
 
 ## 4. Get metrics
 
@@ -193,7 +195,7 @@ Notes:
 
 ## 5. Stop the traffic
 
-Flows with `fixed_packets` stop by themselves. Use this to stop `continuous` flows or to stop early.
+Flows with `fixed_packets` or `fixed_seconds`, and those with a number of `bursts`, stop by themselves. Use this to stop other flows or to stop early.
 
 ```shell
 curl -X POST localhost:7878/control/state -d '{
@@ -218,11 +220,11 @@ curl -X POST localhost:7878/control/state -d '{
 }'
 ```
 
-- A resumed flow continues with the next frame of its pattern and at its configured rate. Frames sent before the pause count toward `fixed_packets`, and the time spent paused is not caught up on
+- A resumed flow continues with the next frame of its pattern and at its configured rate. Frames sent before the pause count toward `fixed_packets` and the current burst. The time spent paused is not caught up on, and counts neither toward `fixed_seconds` nor toward a gap between bursts
 - Neither operation resets flow metrics
 - Use `"flow_names": ["ipv4-flow"]` to select flows. If omitted, all flows are paused or resumed. Pausing a stopped or already paused flow, or resuming one that is `started`, has no effect. This includes a flow that has sent all its frames but is still `started` (see [Get metrics](#4-get-metrics)): a resume does not send it again, and it can be paused
 - The other flows running on the same port keep their state and position. As they are sent one after another, pausing the flow being sent lets the next one begin. Once resumed, it takes its turn back: a flow after it that is being sent waits, and later continues where it was
-- A burst that is being sent when the pause arrives is still completed
+- Up to 16 frames that are being sent when the pause arrives still go out. A `burst` of the flow can be cut in two by a pause; the resumed flow sends the rest of it
 - As OTG specifies, resuming a flow whose `transmit` is `stopped` starts it from the beginning without resetting its flow metrics. If other flows on its port are running or paused, they are not restarted, and the resumed flow is sent after them. Omitting `flow_names` also requests the stopped flows
 - Paused flows keep their lcore and count toward the memory limit. They can also be stopped, all together or only some of them; the others stay paused
 
@@ -259,21 +261,69 @@ curl -X POST localhost:7878/control/state -d '{
 - rxq, txq: number of Rx/Tx queues, at least 1 (default: 1)
 - rxd: number of descriptors per Rx queue, at least 64 (default: 1024). Increase it if packets are dropped during bursts. Adding the port fails if the NIC does not accept the value
 
+## layer1
+
+Optional settings of ports. A port can be listed in only one entry.
+
+- name: must be unique
+- port_names: the ports the settings apply to
+- mtu: from 64 to 14000 (default: 1500). It limits the `size` of the flows a port sends. Longer frames than that may not be received either, so set it on the receiving port too. Adding the port fails if the NIC does not accept the value
+- Other settings are ignored with a warning, except `promiscuous`: `true`, which is always the case
+
+A large MTU needs more hugepage memory, because each buffer of the port and of its capture holds a whole frame: about 55 MB for an MTU of 9000 with the default `rxd` and 8 lcores, and about 75 MB more while capturing.
+
+With some NICs, such as those using mlx5, the MTU is a setting of the kernel's network interface. While a port exists, that interface has the MTU of the port, also if it is the default. pktflow restores the previous value when the port is removed or the daemon exits, but not if the daemon is killed. Linux removes the IPv6 addresses of an interface with an MTU below 1280, and the IPv4 ones below 68; restoring the MTU does not bring back addresses that were set by hand. Use a smaller MTU only on an interface the host does not need.
+
 ## captures
 
 - port_names: ports to capture on
 - format: only `pcapng` (default)
-- filters: accepted but ignored
+- filters: ignored with a warning
 
 ## flows
 
 - tx_rx: only `port`. `tx_name` is the transmitting port. `rx_names` is optional; its first entry is reported as `port_rx`
 - packet: one `ethernet` header, an optional `vlan` header, and exactly one of `ipv4`, `ipv6`, or `arp`
-- size: only `fixed`. Frame length in bytes including the FCS (default: 64, at most 1522, because the port MTU stays at the default of 1500). Ignored for ARP, but the limit still applies
-- rate: `pps`, `bps`, `kbps`, `mbps`, or `gbps` (integers, at least 1). Sends at full speed if omitted. Bit rates count L2 frames without the FCS, preamble, and IFG. A `kbps` or `mbps` value must fit in an unsigned 64-bit integer when converted to bits per second
-- duration: `continuous` (default) or `fixed_packets`
+- size: frame length in bytes including the FCS, see [Frame sizes](#frame-sizes) (default: `fixed`, 64)
+- rate: `pps`, `bps`, `kbps`, `mbps`, or `gbps` (integers, at least 1), or `percentage` (above 0, at most 100). Sends at full speed if omitted. Bit rates count L2 frames without the FCS, preamble, and IFG. A `kbps` or `mbps` value must fit in an unsigned 64-bit integer when converted to bits per second
+- A `percentage` is that of the link speed, and so counts the FCS, preamble, and IFG too, and at least 64 bytes for a frame, because shorter ones are padded on the wire: 100 is the line rate. A single core sends the frames of a port, so small frames may not reach a high rate
+- duration: see [Durations](#durations) (default: `continuous`)
 
-Header fields (all optional):
+### Frame sizes
+
+```json
+{"choice": "fixed", "fixed": 128}
+{"choice": "increment", "increment": {"start": 64, "end": 1518, "step": 1}}
+{"choice": "random", "random": {"min": 64, "max": 1518}}
+{"choice": "weight_pairs", "weight_pairs": {"choice": "predefined", "predefined": "imix"}}
+{"choice": "weight_pairs", "weight_pairs": {"choice": "custom", "custom": [{"size": 64, "weight": 3}, {"size": 1518, "weight": 1}]}}
+```
+
+- The values shown for `increment`, `random`, and `predefined` are the defaults. In `custom`, `size` defaults to 64 and `weight` to 1; a weight of 0 leaves the size out
+- No frame may be longer than the MTU of the Tx port plus 22 bytes (Ethernet header, VLAN tag, and FCS), which is 1522 by default. Raise the MTU with [`layer1`](#layer1) to send jumbo frames
+- `increment` starts again at `start` instead of going beyond `end`. Its sizes count as a field in the combined cycle of the [header fields](#header-fields)
+- `predefined` is `imix`, `ipsec_imix`, `ipv6_imix`, `standard_imix`, or `tcp_imix`, with the sizes and weights given by OTG
+- `random` and `weight_pairs` give a different sequence at each start. It repeats after the combined cycle of the header fields, or after a multiple of it if that is shorter than 4096 frames (then 4096 to 8191). Within each repetition, the number of frames of each of the `weight_pairs` is within one of its exact share, so a size with a very small weight may never be sent
+- ARP ignores the size, but the limit still applies
+
+### Durations
+
+```json
+{"choice": "continuous"}
+{"choice": "fixed_packets", "fixed_packets": {"packets": 1}}
+{"choice": "fixed_seconds", "fixed_seconds": {"seconds": 1}}
+{"choice": "burst", "burst": {"bursts": 0, "packets": 1, "inter_burst_gap": {"choice": "microseconds", "microseconds": 100}}}
+```
+
+- `fixed_seconds`: above 0, fractions allowed. Counts only the time during which the flow is sent, not the time it is paused or waits for other flows of its port
+- `burst` sends `bursts` times `packets` frames; `bursts` of 0 (default) means without end. The frames of a burst follow the flow's `rate`, and the gap comes on top. 10 packets at 1000 pps with a gap of 50 ms make a burst every 60 ms
+- `inter_burst_gap` is given in `bytes`, `nanoseconds`, or `microseconds`; `bytes` are the time these take at the link speed. If omitted, there is no gap. Gaps are timed in software, so expect deviations of about a microsecond, more under load. Other flows of the port are not sent during a gap
+- A gap, like `seconds`, can be at most 4294967295 seconds long
+- `gap` and `delay` are ignored with a warning if they are not the default
+
+### Header fields
+
+All are optional:
 
 | Header   | Field                                        | Default             |
 |----------|----------------------------------------------|---------------------|
@@ -340,7 +390,9 @@ Not implemented yet:
 |---------|-------|
 | Rx side of flow metrics (`frames_rx`, `bytes_rx`, `frames_rx_rate`, `loss`) | [#8](https://github.com/totsugekitai/pktflow/issues/8) |
 | `PATCH /config`, `PATCH /config/append`, `PATCH /config/delete` | [#11](https://github.com/totsugekitai/pktflow/issues/11) |
-| Flow `size` other than `fixed` or above 1522, `duration` `fixed_seconds` and `burst`, `rate` `percentage`, pattern `metric_tags` | [#12](https://github.com/totsugekitai/pktflow/issues/12) |
+| Pattern `metric_tags` | [#12](https://github.com/totsugekitai/pktflow/issues/12) |
+| `gap` and `delay` of a flow `duration` | [#75](https://github.com/totsugekitai/pktflow/issues/75) |
+| `layer1` settings other than `mtu` and `promiscuous` | [#76](https://github.com/totsugekitai/pktflow/issues/76) |
 | Capture `filters`, `format` `pcap`, downloading a `slice` of the packets | [#13](https://github.com/totsugekitai/pktflow/issues/13) |
 | `POST /control/state` with the choice `protocol`, `devices` in the configuration | [#51](https://github.com/totsugekitai/pktflow/issues/51) |
 | `POST /monitor/states` | [#52](https://github.com/totsugekitai/pktflow/issues/52) |

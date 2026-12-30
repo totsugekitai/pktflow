@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Context, Result, bail, ensure};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::proto::{ether::MacAddr, vlan::VlanId};
 
@@ -244,6 +244,23 @@ pub struct RawPattern<S> {
     pub increment: Option<RawCounter<S>>,
     pub decrement: Option<RawCounter<S>>,
     pub random: Option<RawRandom<S>>,
+    /// Kept for `GET /config`; Rx-side metrics are not implemented.
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub metric_tags: Vec<serde_json::Value>,
+}
+
+/// Reads `null` as the default value, which `#[serde(default)]` alone does for
+/// an absent field only.
+pub(super) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 fn default_choice_value() -> String {

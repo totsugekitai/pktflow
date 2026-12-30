@@ -6,19 +6,24 @@ use std::{
 
 use anyhow::{Context, Error, Result, ensure};
 
-use crate::backend::{
-    MAX_FRAME_LEN,
-    dpdk::{ffi, mbuf::MbufBurst, queue::TX_DESC},
+use crate::{
+    backend::{
+        DEFAULT_MTU, MAX_FRAME_LEN,
+        dpdk::{ffi, mbuf::MbufBurst, queue::TX_DESC},
+        max_frame_len,
+    },
+    proto::ether::FCS_LEN,
 };
 
 /// Mbufs each lcore keeps in its local cache of a port pool.
 pub(super) const MBUF_CACHE_SIZE: u32 = 256;
-/// Data room of each mbuf in a port pool, headroom included. Rx buffers need
-/// more than the `MAX_FRAME_LEN` checked below.
-pub(super) const MBUF_DATA_ROOM: u16 = 2048;
+/// Smallest data room of each mbuf in a port pool, headroom included, which is
+/// the one for the default MTU. Rx buffers need more than the frame itself.
+const MIN_DATA_ROOM: u16 = 2048;
 const _: () = assert!(
-    ffi::DPDK_MBUF_HEADROOM as usize + MAX_FRAME_LEN <= MBUF_DATA_ROOM as usize,
-    "the longest frame does not fit in an mbuf"
+    data_room(DEFAULT_MTU) == MIN_DATA_ROOM
+        && ffi::DPDK_MBUF_HEADROOM as usize + MAX_FRAME_LEN + FCS_LEN <= MIN_DATA_ROOM as usize,
+    "the longest frame of the default MTU does not fit in an mbuf"
 );
 /// Mbufs reserved per lcore: DPDK lets a cache grow to 1.5x its size before
 /// flushing, and the rest covers bursts in flight.
@@ -80,6 +85,24 @@ impl Drop for Mempool {
 unsafe impl Send for Mempool {}
 unsafe impl Sync for Mempool {}
 
+/// Data room of each mbuf in the pool of a port with this MTU. Every received
+/// frame must fit in one mbuf, as [`super::mbuf::Mbuf::data`] shows only one
+/// segment. This is not guaranteed with the 2048-byte room (MTU up to 1898):
+/// drivers that round the buffer size down to a multiple of 1024 can still
+/// split frames above 1024 bytes there, see #77.
+pub(super) const fn data_room(mtu: u16) -> u16 {
+    let headroom = ffi::DPDK_MBUF_HEADROOM as usize;
+    let frame = max_frame_len(mtu) + FCS_LEN;
+    if headroom + frame <= MIN_DATA_ROOM as usize {
+        MIN_DATA_ROOM
+    } else {
+        // Some drivers (ixgbe) round the size without the headroom down to a
+        // multiple of 1024, so that part is rounded up. Fits for every MTU a
+        // port accepts.
+        (headroom + frame.next_multiple_of(1024)) as u16
+    }
+}
+
 /// Number of mbufs a port's own pool needs.
 pub(super) fn port_pool_size(
     nb_rxqs: u16,
@@ -111,6 +134,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn data_room_holds_a_whole_frame_of_the_mtu() {
+        // 128 of headroom and the MTU with 18 of L2 header and 4 of FCS, the
+        // latter two rounded up to a multiple of 1024, and at least 2048.
+        for (mtu, expected) in [
+            (64, 2048),
+            (1500, 2048),
+            (1898, 2048),
+            (1899, 2176),
+            (9000, 9344),
+            (14000, 14464),
+        ] {
+            assert_eq!(data_room(mtu), expected, "{mtu}");
+        }
+    }
+
+    #[test]
     fn port_pool_size_covers_rings_and_lcore_reserve() {
         assert_eq!(port_pool_size(1, 1024, 1, 8).unwrap(), 6144);
         assert_eq!(port_pool_size(2, 1024, 2, 8).unwrap(), 8192);
@@ -139,5 +178,25 @@ mod tests {
         // Rx and tx fit in u32; only adding the lcore reserve overflows.
         let err = port_pool_size(65535, 65535, 0, 128).unwrap_err();
         assert!(err.to_string().contains("exceeds u32"), "{err}");
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::config::{MAX_MTU, MIN_MTU};
+
+    // Every MTU a port accepts.
+    #[kani::proof]
+    fn a_whole_frame_of_every_mtu_fits_in_one_mbuf() {
+        let mtu: u16 = kani::any_where(|m| *m >= MIN_MTU && *m <= MAX_MTU);
+        let headroom = ffi::DPDK_MBUF_HEADROOM as usize;
+
+        let room = usize::from(data_room(mtu));
+
+        // The MTU, the Ethernet header, one VLAN tag and the FCS.
+        assert!(room >= headroom + usize::from(mtu) + 14 + 4 + 4);
+        assert!(room >= 2048);
+        assert!(room == 2048 || (room - headroom) % 1024 == 0);
     }
 }

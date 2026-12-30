@@ -57,11 +57,20 @@ uint16_t dpdk_port_get_id(const dpdk_port_t *p);
 int dpdk_port_configure(
         dpdk_port_t *p,
         const uint16_t nb_rxq,
-        const uint16_t nb_txq);
+        const uint16_t nb_txq,
+        const uint16_t mtu);
 int dpdk_port_start(dpdk_port_t *p);
+int dpdk_port_stop(dpdk_port_t *p);
+// The MTU of the device. Setting it needs a configured device.
+int dpdk_port_get_mtu(const dpdk_port_t *p, uint16_t *mtu);
+int dpdk_port_set_mtu(dpdk_port_t *p, uint16_t mtu);
 // Reads the link status without waiting for negotiation; *link_up is
-// set to 1 when the link is up, 0 otherwise.
-int dpdk_port_get_link(const dpdk_port_t *p, int *link_up);
+// set to 1 when the link is up, 0 otherwise. *link_speed is the speed in
+// Mbit/s as the driver reports it, RTE_ETH_SPEED_NUM_* included.
+int dpdk_port_get_link(
+        const dpdk_port_t *p,
+        int *link_up,
+        uint32_t *link_speed);
 // Forces the link administratively up or down (up != 0 means up).
 // Not every PHY/driver supports this; unsupported returns a negative
 // DPDK errno.

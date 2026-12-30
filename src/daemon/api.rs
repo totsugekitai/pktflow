@@ -132,6 +132,7 @@ impl Handler for Api {
         };
         match outcome {
             Ok(Reply::Empty) => json_response(StatusCode::OK, &Warning::none()),
+            Ok(Reply::Warnings(warnings)) => json_response(StatusCode::OK, &Warning { warnings }),
             Ok(Reply::Config(config)) => json_response(StatusCode::OK, &config),
             Ok(Reply::Metrics(metrics)) => json_response(StatusCode::OK, &metrics),
             Ok(Reply::Version(version)) => json_response(StatusCode::OK, &version),
@@ -462,6 +463,24 @@ mod tests {
         }
         let received: Vec<bool> = order.try_iter().collect();
         assert_eq!(received, [false, true].repeat(pairs));
+        server.stop.signal();
+    }
+
+    #[test]
+    fn the_warnings_of_a_request_are_in_its_reply() {
+        let server = start_server(|request| {
+            let warnings = vec!["a is ignored".to_string(), "b is ignored".to_string()];
+            let _ = request.reply.send(Ok(Reply::Warnings(warnings)));
+        });
+        let client = send(server.addr, GET_CONFIG);
+
+        let (status, _, body) = read_response(&mut BufReader::new(&client));
+
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            r#"{"warnings":["a is ignored","b is ignored"]}"#
+        );
         server.stop.signal();
     }
 

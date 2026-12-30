@@ -5,10 +5,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{Context, Error, Result};
+use anyhow::{Context, Error, Result, ensure};
 
 use crate::backend::{
-    self,
+    self, DEFAULT_MTU,
     dpdk::{
         ffi,
         mbuf::MbufBurst,
@@ -35,11 +35,19 @@ pub struct Port {
     /// Set by `set_link(false)`. Traffic is gated here because some drivers
     /// (mlx5) keep sending and receiving after `rte_eth_dev_set_link_down`.
     link_set_down: bool,
+    mtu: u16,
+    /// The MTU the device had before configuring changed it, to be restored on
+    /// drop.
+    restore_mtu: Option<u16>,
 }
 
 impl Port {
     pub(super) fn id(&self) -> u16 {
         unsafe { ffi::dpdk_port_get_id(self.ptr.as_ptr()) }
+    }
+
+    pub(super) fn mtu(&self) -> u16 {
+        self.mtu
     }
 
     pub(super) fn set_capture(&mut self, capture: Capture) {
@@ -59,6 +67,18 @@ impl Port {
     /// build detaches the device.
     pub(super) fn detach_on_drop(&mut self) {
         self.detach_on_drop = true;
+    }
+
+    /// Whether the link is up, and its speed in Mbit/s as the driver reports
+    /// it, without waiting for negotiation.
+    fn link(&self) -> Result<(bool, u32)> {
+        let mut up = 0;
+        let mut speed = 0;
+        let ret = unsafe { ffi::dpdk_port_get_link(self.ptr.as_ptr(), &mut up, &mut speed) };
+        if ret < 0 {
+            return Err(Error::msg(format!("Failed to read link status ({ret})")));
+        }
+        Ok((up != 0, speed))
     }
 
     fn send_burst<const N: usize>(&mut self, burst: &mut MbufBurst<N>) -> Result<()> {
@@ -102,12 +122,12 @@ impl backend::Port for Port {
     }
 
     fn link_up(&self) -> Result<bool> {
-        let mut up = 0;
-        let ret = unsafe { ffi::dpdk_port_get_link(self.ptr.as_ptr(), &mut up) };
-        if ret < 0 {
-            return Err(Error::msg(format!("Failed to read link status ({ret})")));
-        }
-        Ok(up != 0)
+        Ok(self.link()?.0)
+    }
+
+    fn link_speed(&self) -> Result<Option<u32>> {
+        let (up, speed) = self.link()?;
+        Ok(known_link_speed(up, speed))
     }
 
     fn set_link(&mut self, up: bool) -> Result<()> {
@@ -183,6 +203,17 @@ impl backend::Port for Port {
 impl Drop for Port {
     fn drop(&mut self) {
         unsafe {
+            if let Some(mtu) = self.restore_mtu {
+                // Some drivers cannot change the MTU of a started device.
+                let ret = ffi::dpdk_port_stop(self.ptr.as_ptr());
+                if ret < 0 {
+                    tracing::warn!("Failed to stop port before restoring its MTU ({ret})");
+                }
+                let ret = ffi::dpdk_port_set_mtu(self.ptr.as_ptr(), mtu);
+                if ret < 0 {
+                    tracing::warn!("Failed to restore the MTU of the port to {mtu} ({ret})");
+                }
+            }
             if self.detach_on_drop {
                 if ffi::dpdk_port_detach(self.ptr.as_ptr()) < 0 {
                     tracing::error!("Failed to detach port from the EAL");
@@ -199,13 +230,26 @@ unsafe impl Send for Port {}
 unsafe impl Sync for Port {}
 
 /// Judges the return value of `dpdk_port_configure`.
-fn check_configure(ret: i32, nb_rxqs: u16, nb_txqs: u16) -> Result<()> {
+fn check_configure(ret: i32, nb_rxqs: u16, nb_txqs: u16, mtu: u16) -> Result<()> {
     if ret != 0 {
         return Err(Error::msg(format!(
-            "Failed to configure port with {nb_rxqs} rx and {nb_txqs} tx queues ({ret})"
+            "Failed to configure port with {nb_rxqs} rx and {nb_txqs} tx queues and an MTU of \
+             {mtu} ({ret})"
         )));
     }
     Ok(())
+}
+
+/// The speed of a link in Mbit/s, if it is known.
+fn known_link_speed(up: bool, speed: u32) -> Option<u32> {
+    // DPDK reports RTE_ETH_SPEED_NUM_NONE (0) or _UNKNOWN (UINT32_MAX).
+    Some(speed).filter(|&speed| up && speed != 0 && speed != u32::MAX)
+}
+
+/// The MTU to give a device back on drop, if configuring it for `configured`
+/// changes the `previous` one.
+fn mtu_to_restore(previous: u16, configured: u16) -> Option<u16> {
+    (previous != configured).then_some(previous)
 }
 
 pub(super) struct PortBuilder {
@@ -214,6 +258,7 @@ pub(super) struct PortBuilder {
     nb_txqs: u16,
     nb_rxd: u16,
     nb_lcores: usize,
+    mtu: u16,
 }
 
 impl PortBuilder {
@@ -224,6 +269,7 @@ impl PortBuilder {
             nb_txqs: 0,
             nb_rxd: 0,
             nb_lcores: 0,
+            mtu: DEFAULT_MTU,
         }
     }
 
@@ -248,6 +294,11 @@ impl PortBuilder {
         self
     }
 
+    pub(super) fn mtu(mut self, mtu: u16) -> Self {
+        self.mtu = mtu;
+        self
+    }
+
     /// Number of lcores that may use the port; sizes its mempool.
     pub(super) fn lcores(mut self, n: usize) -> Self {
         self.nb_lcores = n;
@@ -269,7 +320,7 @@ impl PortBuilder {
             &format!("port-p{port_id}"),
             pool_size,
             mempool::MBUF_CACHE_SIZE,
-            mempool::MBUF_DATA_ROOM,
+            mempool::data_room(self.mtu),
         )
         .inspect_err(|_| {
             if unsafe { ffi::dpdk_port_detach(p.as_ptr()) } < 0 {
@@ -286,10 +337,33 @@ impl PortBuilder {
             capture: None,
             detach_on_drop: true,
             link_set_down: false,
+            mtu: self.mtu,
+            restore_mtu: None,
         };
         unsafe {
-            let ret = ffi::dpdk_port_configure(p.as_ptr(), self.nb_rxqs, self.nb_txqs);
-            check_configure(ret, self.nb_rxqs, self.nb_txqs)?;
+            // Read before configuring, which changes it: some drivers (mlx5)
+            // write the MTU to the kernel interface already then, also the
+            // default one.
+            let mut previous_mtu = 0;
+            let ret = ffi::dpdk_port_get_mtu(p.as_ptr(), &mut previous_mtu);
+            ensure!(ret == 0, "Failed to read the MTU of the port ({ret})");
+            let ret = ffi::dpdk_port_configure(p.as_ptr(), self.nb_rxqs, self.nb_txqs, self.mtu);
+            check_configure(ret, self.nb_rxqs, self.nb_txqs, self.mtu)?;
+            // At once, so that a failure of a later step restores it too.
+            port.restore_mtu = mtu_to_restore(previous_mtu, self.mtu);
+            // Configuring got the MTU already, as `rxmode.mtu`, which sizes
+            // the Rx side. Whether a driver also applies it to the device or
+            // its kernel interface differs between drivers, so it is set
+            // explicitly. Not for the default MTU: not every driver supports
+            // setting it, and ports with that MTU must keep working.
+            if self.mtu != DEFAULT_MTU {
+                let ret = ffi::dpdk_port_set_mtu(p.as_ptr(), self.mtu);
+                ensure!(
+                    ret == 0,
+                    "Failed to set the MTU of the port to {} ({ret})",
+                    self.mtu
+                );
+            }
             let mut pool = port.pool.lock().unwrap();
             for i in 0..self.nb_rxqs {
                 port.rxqs
@@ -310,15 +384,40 @@ mod tests {
 
     #[test]
     fn check_configure_reports_the_dpdk_error() {
-        let err = check_configure(-22, 2000, 1).expect_err("a failure was accepted");
+        let err = check_configure(-22, 2000, 1, 9000).expect_err("a failure was accepted");
         assert_eq!(
             err.to_string(),
-            "Failed to configure port with 2000 rx and 1 tx queues (-22)"
+            "Failed to configure port with 2000 rx and 1 tx queues and an MTU of 9000 (-22)"
         );
     }
 
     #[test]
+    fn a_link_speed_is_known_only_while_the_link_is_up_and_the_driver_names_it() {
+        assert_eq!(known_link_speed(true, 100_000), Some(100_000));
+        // RTE_ETH_SPEED_NUM_NONE and RTE_ETH_SPEED_NUM_UNKNOWN.
+        assert_eq!(known_link_speed(true, 0), None);
+        assert_eq!(known_link_speed(true, u32::MAX), None);
+        assert_eq!(known_link_speed(false, 100_000), None);
+    }
+
+    #[test]
+    fn a_changed_mtu_is_restored_whatever_the_configured_one_is() {
+        for (previous, configured, restored) in [
+            (1500, 1500, None),
+            (9000, 1500, Some(9000)),
+            (1500, 9000, Some(1500)),
+            (9000, 9000, None),
+        ] {
+            assert_eq!(
+                mtu_to_restore(previous, configured),
+                restored,
+                "{previous} -> {configured}"
+            );
+        }
+    }
+
+    #[test]
     fn check_configure_accepts_success() {
-        assert!(check_configure(0, 1, 1).is_ok());
+        assert!(check_configure(0, 1, 1, 1500).is_ok());
     }
 }
