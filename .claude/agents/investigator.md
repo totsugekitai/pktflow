@@ -19,7 +19,7 @@ You investigate questions about pktflow, a DPDK-based traffic generator and capt
 
 # pktflow specifics
 
-- `README.md` and `docs/daemon_api.md` describe how to run it; `sample_oneshot.toml` and `sample_daemon.toml` are example configs.
+- `README.md` and `docs/specs/` describe how to run it; `sample_oneshot.toml` and `sample_daemon.toml` are example configs.
 - `RUST_LOG` sets the log level. `RUST_LOG=info,pktflow::packet=trace` also dumps every received frame, which is very verbose under load.
 - Log timestamps are seconds since the program started, not wall-clock time.
 - `run.sh` uses `sudo`, allocates hugepages, and can rebind NICs. `cargo build`, `cargo test`, and `cargo clippy` need none of that.

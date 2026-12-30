@@ -1,0 +1,64 @@
+# Runtime behavior
+
+## Lcores and threads
+
+The `lcores` setting lists the cores DPDK may use. One of them becomes the EAL main lcore and runs `main`. Each worker occupies one of the others until it finishes, so the number of lcores limits what can run at once.
+
+| Runs on | One-shot mode | Daemon mode |
+|---------|---------------|-------------|
+| Main lcore | Startup, then waiting for the workers | The daemon loop |
+| Log worker | 1 | 1 |
+| Rx worker | 1 | 1 per configured port |
+| Tx worker | 1 | 1 per transmitting port |
+| Capture worker | 1 if `[capture]` is set | 1 per running capture |
+
+One-shot mode therefore needs 4 lcores, or 5 with a capture. In daemon mode, the lcore of a finished worker is reclaimed before the next command runs. If no lcore is free, starting a worker fails with `No available lcore`.
+
+The API server runs on its own OS thread, not on a worker lcore.
+
+## Data flow
+
+**Tx**: the frames of a stream or flow are built before the worker starts. The Tx worker takes as many as the pacer allows, up to 16, and passes them to `Port::send_frames`, which copies them into mbufs and polls until the NIC has accepted all of them. Streams or flows of one port are sent one after another.
+
+**Rx**: the Rx worker polls `Port::recv_frames` without pause and counts what arrives. Payloads are not kept.
+
+**Capture**: while a capture is attached, the port copies each received mbuf into a separate capture mempool on the Rx lcore, so that timestamps are taken on arrival, and queues the copy. The capture worker writes the queue to a pcapng file. If it falls behind, the capture pool runs dry and further packets are dropped from the capture. Rx never waits for the disk.
+
+**Logs**: a record is formatted on the core that emits it and sent over a channel. Only the log worker writes to stdout.
+
+**Statistics**: see [ADR 0002](../adr/0002-statistics-without-worker.md).
+
+**API requests** (daemon mode):
+
+```
+client -> http.rs -> api.rs --Command--> daemon loop --> backend
+client <- http.rs <- api.rs <---Reply--- (main lcore)
+```
+
+The daemon loop executes commands one at a time, which keeps every control call to DPDK on one thread. A slow command delays the ones after it.
+
+## Shared state
+
+- A port is an `Arc<RwLock<Port>>`. Sending and receiving both take the write lock for one burst, so the Tx and Rx workers of the same port take turns.
+- Workers are stopped through a `StopFlag`, which they check between bursts. SIGINT sets a process-wide flag that Tx and Rx workers and the daemon loop also check.
+- The capture worker has no flag. It finishes once the capture is detached from the port and the queue is empty.
+
+## Startup
+
+1. Parse the config file.
+2. Initialize the EAL. The log timestamps need its timer.
+3. Install the log subscriber and the SIGINT handler.
+4. Initialize the ports. In daemon mode there are none yet.
+5. Start the log worker.
+6. Run the selected mode. One-shot mode attaches the capture before the Rx worker starts, so that no received frame is missed.
+
+## Shutdown
+
+The order matters. `rte_eal_cleanup()` spins forever, with one core at 100 % and no message, if a worker is still running.
+
+1. In daemon mode, tell the API server to stop. Requests still waiting for the daemon loop are answered with 503.
+2. Stop and wait for the Tx, Rx, and capture workers. The capture is detached before its worker is waited for. In daemon mode, then wait for the API thread.
+3. Emit the last log record, then stop the log worker, which writes out its queue first.
+4. Drop the backend. The ports are dropped first and the EAL last.
+
+Once the log worker is running, no error may return before these steps are complete. This is why `main` keeps the result of the selected mode and returns it only at the end. A new worker must be part of this sequence too.
