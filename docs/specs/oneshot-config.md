@@ -95,7 +95,9 @@ Used by daemon mode.
 
 ## Errors
 
-Values that break the rules above are rejected before any device is touched. The path of `[capture]` is checked later, when the capture starts after link up. The message names the entry, counted from 0:
+A config file that cannot be read or parsed, including one that lacks a required key or has a value of the wrong type or an integer that is negative or too large for its key, such as `ttl = 300`, is an error that names the file and the cause.
+
+Other values that break the rules above are rejected before any device is touched. The path of `[capture]` is checked later, when the capture starts after link up. The message names the entry, counted from 0:
 
 ```
 invalid [[tx.streams]] entry #1: rate_pps and rate_mbps are mutually exclusive

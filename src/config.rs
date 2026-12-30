@@ -220,11 +220,10 @@ fn default_rx_desc() -> u16 {
 }
 
 impl Toml {
-    fn new(tomlpath: &str) -> Self {
-        let toml = fs::read_to_string(tomlpath).unwrap();
-        let config: Self = toml::from_str(toml.as_str()).unwrap();
-
-        config
+    fn new(tomlpath: &str) -> Result<Self> {
+        let toml = fs::read_to_string(tomlpath)
+            .with_context(|| format!("failed to read config file {tomlpath:?}"))?;
+        toml::from_str(&toml).with_context(|| format!("failed to parse config file {tomlpath:?}"))
     }
 }
 
@@ -314,7 +313,7 @@ impl Stream {
 
 impl Config {
     pub fn parse(tomlpath: &str) -> Result<Self> {
-        Self::from_toml(Toml::new(tomlpath))
+        Self::from_toml(Toml::new(tomlpath)?)
     }
 
     fn from_toml(toml: Toml) -> Result<Self> {
@@ -440,6 +439,48 @@ ports = []
     fn sample_config_parses() {
         let config = Config::parse("sample_oneshot.toml").unwrap();
         assert_eq!(config.tx_streams.len(), 3);
+    }
+
+    #[test]
+    fn unreadable_config_file_is_reported_with_its_path() {
+        let path = std::env::temp_dir().join(format!(
+            "pktflow-test-{}-no-such-config.toml",
+            std::process::id()
+        ));
+        let path = path.to_str().unwrap();
+
+        let err = Config::parse(path).unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&format!("failed to read config file {path:?}")),
+            "{msg}"
+        );
+        assert!(msg.contains("No such file or directory"), "{msg}");
+    }
+
+    #[test]
+    fn unparsable_config_file_is_reported_with_its_path_and_cause() {
+        let path = std::env::temp_dir().join(format!(
+            "pktflow-test-{}-unparsable-config.toml",
+            std::process::id()
+        ));
+        for (content, cause) in [
+            ("x = [", "unclosed array"),
+            ("[dpdk]\n", "missing field `lcores`"),
+            ("[dpdk]\nlcores = 1\n", "expected a string"),
+        ] {
+            fs::write(&path, content).unwrap();
+            let result = Config::parse(path.to_str().unwrap());
+            fs::remove_file(&path).unwrap();
+
+            let msg = format!("{:#}", result.unwrap_err());
+            assert!(
+                msg.contains(&format!("failed to parse config file {path:?}")),
+                "{msg}"
+            );
+            assert!(msg.contains(cause), "{msg}");
+        }
     }
 
     #[test]
