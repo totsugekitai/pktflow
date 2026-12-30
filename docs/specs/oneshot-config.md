@@ -55,7 +55,7 @@ Used by one-shot mode. Daemon mode does not use these entries, but still checks 
 | `vlan` | integer | no tag | VLAN id of an 802.1Q tag, at most 4095 |
 | `count` | integer | 1 | Number of frames, at least 1 |
 | `rate_pps` | integer | full speed | Frames per second, at least 1 |
-| `rate_mbps` | number | full speed | Megabits per second, greater than 0. Counts L2 frames without the FCS, preamble, and inter-frame gap |
+| `rate_mbps` | number | full speed | Megabits per second, at least 0.000001 (1 bit per second). Counts L2 frames without the FCS, preamble, and inter-frame gap |
 | `payload_len` | integer | 64 | Payload bytes after the IP header (`ipv4`, `ipv6`) |
 | `ttl` | integer | 64 | `ipv4` |
 | `hop_limit` | integer | 64 | `ipv6` |
