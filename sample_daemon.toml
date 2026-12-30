@@ -7,3 +7,4 @@ lcores = "11-17"
 # The API has no authentication: expose it only to trusted networks.
 listen = "127.0.0.1:7878" # optional: REST API listen address (default: 127.0.0.1:7878)
 # pcap_dir = "/tmp"       # optional: capture spool directory (default: temp dir)
+# allowed_hosts = ["dut1"] # optional: host names clients may use besides IP addresses and localhost

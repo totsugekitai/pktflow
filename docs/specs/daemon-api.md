@@ -19,6 +19,27 @@ The API has no authentication or encryption, by design. Anyone who can reach it 
 ssh -L 7878:127.0.0.1:7878 <host>
 ```
 
+## Accepted requests
+
+Web pages must not control the daemon through the browser of someone who can reach it, so the API does not accept requests from web pages. Every request is checked by its headers before its body is read, and one that fails a check is refused with status 403, without any effect:
+
+| Header | Accepted |
+|--------|----------|
+| `Host` | An IP address, `localhost`, or a name listed in [`allowed_hosts`](oneshot-config.md#daemon), with any port. A request without this header is also accepted |
+| `Origin` | Only requests without this header, whatever its value |
+| `Sec-Fetch-Site` | `none`, `same-origin`, or a request without this header |
+
+- `curl`, OTG client libraries, and other programs that are not browsers send neither `Origin` nor `Sec-Fetch-Site`, so only the check of `Host` matters to them. `Content-Type` is not checked
+- To address the daemon by a host name, such as `http://dut1:7878`, add the name to the config file and restart the daemon. IP addresses and SSH tunnels, whatever their local port, work without it:
+
+  ```toml
+  [daemon]
+  allowed_hosts = ["dut1"]
+  ```
+
+- The daemon does not support CORS, so preflight requests are refused as well. A web UI needs a server of its own that sends the requests to the daemon. That server must itself refuse requests that other web pages caused, because the daemon cannot recognize them behind it. Do not use a proxy that only removes or rewrites these headers
+- A browser does not say where a `GET` request comes from if it uses plain HTTP to an address other than the browser's own machine. Such a request may be answered, but `GET` changes nothing, and the browser does not let the page read the answer
+
 # Start the daemon
 
 ```shell
@@ -292,6 +313,7 @@ Each field takes one of these patterns:
 ```
 
 - 400: invalid request, or the operation failed
+- 403: the request is not accepted because of its `Host`, `Origin`, or `Sec-Fetch-Site` header (see [Accepted requests](#accepted-requests)). The message names the header
 - 404: unknown endpoint
 - 408: the request body did not arrive in time
 - 413: the request body is too large

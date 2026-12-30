@@ -21,7 +21,7 @@ use http_body_util::{BodyExt, Either, Full};
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
     body::{Body as HttpBody, Bytes, Frame, SizeHint},
-    header::{CONTENT_TYPE, HeaderValue},
+    header::{CONTENT_TYPE, HeaderMap, HeaderValue},
     server::conn::http1,
     service::service_fn,
 };
@@ -143,6 +143,10 @@ pub(super) enum Failure {
 
 /// What the server calls for the requests it receives.
 pub(super) trait Handler: Send + Sync + 'static {
+    /// Decides from the headers of a request whether it is handled at all, and
+    /// gives the reply to one that is not. Its body is not read.
+    fn admit(&self, headers: &HeaderMap) -> Result<(), HttpReply>;
+
     fn handle(
         &self,
         method: Method,
@@ -690,6 +694,11 @@ async fn answer<B: HttpBody<Data = Bytes, Error = hyper::Error> + Unpin>(
 ) -> Result<Response<Either<Full<Bytes>, FileBody>>, Infallible> {
     let (parts, incoming) = request.into_parts();
     debug!("API request: {} {}", parts.method, parts.uri);
+    // Before the body is touched: reading it would ask a client that sent
+    // `Expect: 100-continue` for it.
+    if let Err(refused) = handler.admit(&parts.headers) {
+        return Ok(response(refused));
+    }
     let read = read_body(incoming, limits.max_body_len);
     let body = body_within(limits.body_timeout, read).await;
     let reply = match body {
@@ -859,7 +868,21 @@ mod tests {
 
     struct Test(mpsc::Sender<Call>);
 
+    /// A request with this header is not admitted.
+    const REFUSE: &str = "x-refuse";
+
     impl Handler for Test {
+        fn admit(&self, headers: &HeaderMap) -> Result<(), HttpReply> {
+            if headers.contains_key(REFUSE) {
+                Err(HttpReply {
+                    status: StatusCode::FORBIDDEN,
+                    ..text("refused")
+                })
+            } else {
+                Ok(())
+            }
+        }
+
         async fn handle(&self, _method: Method, _uri: Uri, body: String) -> HttpReply {
             let (reply, answered) = oneshot::channel();
             let _ = self.0.send(Call { body, reply });
@@ -1094,6 +1117,61 @@ mod tests {
 
     fn post_head(extra: &str) -> Vec<u8> {
         format!("POST /a HTTP/1.1\r\nHost: pktflow\r\n{extra}\r\n").into_bytes()
+    }
+
+    #[test]
+    fn a_request_that_is_not_admitted_is_answered_without_asking_for_its_body() {
+        let (server, calls) = start(Limits::PRODUCTION);
+        // Nothing but the head is sent.
+        let client = send(
+            server.addr,
+            &post_head("X-Refuse: 1\r\nContent-Length: 3\r\nExpect: 100-continue\r\n"),
+        );
+
+        let head = read_head(&client);
+
+        assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
+        let mut body = [0; 7];
+        (&client).read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"refused");
+        assert!(calls.recv_timeout(QUIET).is_err(), "it was handled");
+
+        let mut admitted = send(server.addr, &post_head("Content-Length: 3\r\n"));
+        admitted.write_all(b"abc").unwrap();
+        let call = calls.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(call.body, "abc");
+        assert!(call.reply.send(text("")).is_ok());
+        assert_eq!(status(&admitted), "HTTP/1.1 200 OK");
+    }
+
+    #[test]
+    fn the_unread_body_of_a_request_that_is_not_admitted_is_not_taken_for_another_request() {
+        let (server, calls) = start(Limits::PRODUCTION);
+        let refused = |extra: &str| {
+            let mut request = post_head(&format!("X-Refuse: 1\r\n{extra}"));
+            request.extend_from_slice(GET.as_bytes());
+            send(server.addr, &request)
+        };
+        let read_refusal = |mut client: &TcpStream| {
+            let head = read_head(client);
+            assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
+            let mut body = [0; 7];
+            client.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"refused");
+        };
+
+        let client = refused(&format!("Content-Length: {}\r\n", GET.len()));
+        read_refusal(&client);
+        assert!(calls.recv_timeout(QUIET).is_err(), "it was handled");
+        client.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(read_to_close(&client), "");
+
+        // The same bytes are a request where no body is announced.
+        let client = refused("");
+        read_refusal(&client);
+        let call = calls.recv_timeout(TIMEOUT).expect("not handled");
+        assert!(call.reply.send(text("")).is_ok());
+        assert_eq!(status(&client), "HTTP/1.1 200 OK");
     }
 
     #[test]

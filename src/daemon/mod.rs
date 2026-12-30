@@ -11,6 +11,7 @@
 //! Only Tx (`traffic.flow_transmit`) and capture (`port.capture`) are
 //! separately start/stoppable, matching the OTG control model.
 
+mod access;
 mod api;
 mod flows;
 mod http;
@@ -204,7 +205,12 @@ pub fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
     info!("Frame tables of running flows are limited to {flow_table_limit} bytes.");
     let (cmd_tx, cmd_rx) = mpsc::channel::<Request>();
     let http_stop = StopFlag::new();
-    let server = api::spawn(&config.daemon.listen, cmd_tx, http_stop.clone())?;
+    let server = api::spawn(
+        &config.daemon.listen,
+        config.daemon.allowed_hosts.clone(),
+        cmd_tx,
+        http_stop.clone(),
+    )?;
     info!("Daemon listening on {}.", config.daemon.listen);
 
     let mut daemon = Daemon {

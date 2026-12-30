@@ -86,12 +86,13 @@ If pktflow itself is started with sudo, which `run.sh` does not do, the new file
 
 ### `[daemon]`
 
-Used by daemon mode.
+Used by daemon mode. One-shot mode ignores the section but still checks `allowed_hosts`.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `listen` | string | `"127.0.0.1:7878"` | Address of the REST API. It has no authentication, so expose it only to trusted networks |
 | `pcap_dir` | string | the system's temporary directory | Directory for capture files |
+| `allowed_hosts` | array of strings | `[]` | Host names that clients may use to address the REST API, without scheme or port and made of ASCII letters, digits, `-`, `_`, and `.`, in addition to IP addresses and `localhost`. See [Accepted requests](daemon-api.md#accepted-requests) |
 
 ## Errors
 
