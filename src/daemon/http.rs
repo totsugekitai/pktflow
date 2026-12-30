@@ -43,6 +43,9 @@ const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const FIRST_DRAIN_PAUSE: Duration = Duration::from_millis(1);
 /// The longest pause between looks at a draining send queue.
 const MAX_DRAIN_PAUSE: Duration = Duration::from_millis(100);
+/// How often the send queue is looked at while a write is pending. Both seeing
+/// progress and giving up can be late by this much.
+const STALL_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// Pause before accepting again after a failure, which may well persist (no
 /// file descriptors left, for instance).
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -350,7 +353,7 @@ async fn stopped(stop: &StopFlag) {
 /// A pending write alone does not say that nothing progresses: Linux reports a
 /// full socket writable again only after about a third of its send buffer has
 /// drained, which can take a slow reader far longer than `timeout`. So the send
-/// queue is looked at, too.
+/// queue is looked at, too, and often: progress is timed from when it is seen.
 struct GuardedStream {
     stream: TcpStream,
     timeout: Duration,
@@ -362,9 +365,9 @@ struct GuardedStream {
 }
 
 struct Stall {
+    /// Fires for the next look at the send queue.
     timer: Pin<Box<Sleep>>,
-    /// Length of the send queue when the timer was started.
-    queued: usize,
+    progress: Progress,
 }
 
 impl GuardedStream {
@@ -390,34 +393,57 @@ impl GuardedStream {
         let mut stall = match self.stall.take() {
             Some(stall) => stall,
             None => Stall {
-                timer: Box::pin(sleep(self.timeout)),
-                queued: send_queue_len(&self.stream)?,
+                timer: Box::pin(sleep(STALL_CHECK_INTERVAL)),
+                progress: Progress::new(send_queue_len(&self.stream)?, Instant::now()),
             },
         };
         // Until the timer is pending, which registers the waker.
         while stall.timer.as_mut().poll(cx).is_ready() {
             let queued = send_queue_len(&self.stream)?;
-            if no_progress(stall.queued, queued) {
+            let Some(progress) = stall.progress.next(queued, Instant::now(), self.timeout) else {
                 discard_unsent(&self.stream);
                 self.gave_up = true;
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     UNREAD_RESPONSE,
                 )));
-            }
-            stall = Stall {
-                timer: Box::pin(sleep(self.timeout)),
-                queued,
             };
+            stall.progress = progress;
+            let next_look = tokio::time::Instant::now() + STALL_CHECK_INTERVAL;
+            stall.timer.as_mut().reset(next_look);
         }
         self.stall = Some(stall);
         Poll::Pending
     }
 }
 
-/// Whether sending has made no progress between two lengths of the send queue.
-fn no_progress(before: usize, now: usize) -> bool {
-    now >= before
+/// How far a send queue has drained, to tell a slow client from one that has
+/// stopped reading. Both waits for a client to take a response, a pending write
+/// and [`deliver`], go by this, so that the rule is in one place.
+#[derive(Debug, Clone, Copy)]
+struct Progress {
+    /// The shortest the send queue has been.
+    shortest: usize,
+    /// Since when it has been that short.
+    since: Instant,
+}
+
+impl Progress {
+    fn new(queued: usize, now: Instant) -> Self {
+        Self {
+            shortest: queued,
+            since: now,
+        }
+    }
+
+    /// Takes in a look at the queue: `None` once it has not become shorter than
+    /// ever before for `timeout`.
+    fn next(self, queued: usize, now: Instant, timeout: Duration) -> Option<Self> {
+        if queued < self.shortest {
+            return Some(Self::new(queued, now));
+        }
+        (now.duration_since(self.since) < timeout).then_some(self)
+    }
 }
 
 /// Has `stream` reset when it is closed: after an orderly close the kernel
@@ -601,9 +627,8 @@ async fn deliver(mut stream: GuardedStream, shutdown: &mut watch::Receiver<bool>
         // A client that has reset the connection causes this.
         debug!("Failed to shut down an API connection: {e}");
     }
-    // The shortest the send queue has been, and since when.
-    let mut shortest = usize::MAX;
-    let mut since = Instant::now();
+    // Longer than any queue, so that the first look counts as progress.
+    let mut progress = Progress::new(usize::MAX, Instant::now());
     let mut pause = FIRST_DRAIN_PAUSE;
     loop {
         let looked = send_queue_len(&stream.stream)
@@ -618,14 +643,12 @@ async fn deliver(mut stream: GuardedStream, shutdown: &mut watch::Receiver<bool>
         if is_delivered(queued, state) {
             return;
         }
-        if !no_progress(shortest, queued) {
-            shortest = queued;
-            since = Instant::now();
-        } else if since.elapsed() >= stream.timeout {
+        let Some(next) = progress.next(queued, Instant::now(), stream.timeout) else {
             debug!("API connection closed: {UNREAD_RESPONSE}");
             discard_unsent(&stream.stream);
             return;
-        }
+        };
+        progress = next;
         tokio::select! {
             () = sleep(pause) => {}
             () = stopping(shutdown) => return leave_to_kernel(stream.stream),
@@ -1774,6 +1797,71 @@ mod tests {
         drop(peer);
     }
 
+    #[test]
+    fn a_shorter_send_queue_restarts_the_stall_time() {
+        let start = Instant::now();
+        let at = |after| start + Duration::from_millis(after);
+        let timeout = Duration::from_millis(1000);
+
+        let progress = Progress::new(100, at(0))
+            .next(99, at(900), timeout)
+            .expect("given up on early");
+
+        assert!(progress.next(99, at(1899), timeout).is_some());
+        assert!(progress.next(99, at(1900), timeout).is_none());
+    }
+
+    /// A look may come late, on a delayed runtime.
+    #[test]
+    fn a_shorter_send_queue_is_progress_however_late_it_is_seen() {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(1000);
+
+        let progress = Progress::new(100, start).next(99, start + timeout * 2, timeout);
+
+        assert!(progress.is_some());
+    }
+
+    #[test]
+    fn a_send_queue_is_given_up_on_exactly_after_the_timeout() {
+        let start = Instant::now();
+        let at = |after| start + Duration::from_millis(after);
+        let timeout = Duration::from_millis(1000);
+        let progress = Progress::new(100, at(0));
+
+        assert!(progress.next(100, at(999), timeout).is_some());
+        assert!(progress.next(100, at(1000), timeout).is_none());
+    }
+
+    #[test]
+    fn a_send_queue_that_has_not_become_shorter_does_not_restart_the_stall_time() {
+        let start = Instant::now();
+        let at = |after| start + Duration::from_millis(after);
+        let timeout = Duration::from_millis(1000);
+
+        for queued in [100, 101] {
+            let progress = Progress::new(100, at(0))
+                .next(queued, at(900), timeout)
+                .expect("given up on early");
+
+            assert!(progress.next(queued, at(1000), timeout).is_none());
+        }
+    }
+
+    #[test]
+    fn a_send_queue_that_only_shrinks_back_has_made_no_progress() {
+        let start = Instant::now();
+        let at = |after| start + Duration::from_millis(after);
+        let timeout = Duration::from_millis(1000);
+
+        let progress = Progress::new(100, at(0))
+            .next(200, at(300), timeout)
+            .and_then(|progress| progress.next(100, at(600), timeout))
+            .expect("given up on early");
+
+        assert!(progress.next(100, at(1000), timeout).is_none());
+    }
+
     fn set_send_buffer(stream: &tokio::net::TcpStream, len: libc::c_int) {
         // SAFETY: the descriptor is open, and the option value is an int of the
         // length passed.
@@ -1802,6 +1890,19 @@ mod tests {
             }
         })
         .await
+    }
+
+    /// Writes past any guard until the socket stays full: its send queue is
+    /// then long and no longer changing.
+    async fn fill_until_stuck(stream: &tokio::net::TcpStream) {
+        let chunk = vec![0; 64 * 1024];
+        loop {
+            while stream.try_write(&chunk).is_ok() {}
+            sleep(Duration::from_millis(20)).await;
+            if stream.try_write(&chunk).is_err() {
+                break;
+            }
+        }
     }
 
     /// A stall ends with the next write: a later one is timed and measured
@@ -1838,16 +1939,9 @@ mod tests {
             }
             sleep(SHORT * 2).await;
             set_send_buffer(&guarded.stream, 4 << 20);
-            // Filled past the guard, until it stays full: the queue is then long
-            // and no longer changing when the guard measures it.
+            // So that the guard measures a queue that is no longer changing.
+            fill_until_stuck(&guarded.stream).await;
             let chunk = vec![0; 64 * 1024];
-            loop {
-                while guarded.stream.try_write(&chunk).is_ok() {}
-                sleep(Duration::from_millis(20)).await;
-                if guarded.stream.try_write(&chunk).is_err() {
-                    break;
-                }
-            }
 
             let written = std::future::poll_fn(|cx| {
                 Poll::Ready(Pin::new(&mut guarded).poll_write(cx, &chunk))
@@ -1859,6 +1953,78 @@ mod tests {
                 "the earlier stall was still being timed: {written:?}"
             );
         });
+    }
+
+    /// The timeout counts from about when the progress was made. Looking at the
+    /// queue only once per timeout would give up on a stall up to twice as late.
+    #[test]
+    fn a_stalled_write_is_given_up_on_the_timeout_after_the_last_progress() {
+        let timeout = Duration::from_secs(2);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = connect_with_small_buffer(listener.local_addr().unwrap());
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        // Early in the stall reads enough for the send queue to shrink, but far
+        // less than the third of the send buffer that would have to drain for
+        // the socket to be writable again.
+        let (measured_tx, measured) = mpsc::channel();
+        let reading = thread::spawn(move || {
+            // Not before the queue has been measured, however long that takes.
+            measured.recv_timeout(TIMEOUT).unwrap();
+            thread::sleep(timeout / 4);
+            let read_at = Instant::now();
+            peer.read_exact(&mut [0; 32 * 1024]).unwrap();
+            (peer, read_at)
+        });
+
+        // Off the runtime for the deadline, so that nothing but the guard's
+        // timer wakes the task.
+        let (failed_tx, failed) = mpsc::channel();
+        thread::spawn(move || {
+            new_runtime().unwrap().block_on(async {
+                let stream = tokio::net::TcpStream::from_std(stream).unwrap();
+                set_send_buffer(&stream, 128 * 1024);
+                // So that the next write is pending from the start and none
+                // succeeds later.
+                fill_until_stuck(&stream).await;
+                let chunk = vec![0; 64 * 1024];
+                let queued_at_first = send_queue_len(&stream).unwrap();
+                measured_tx.send(()).unwrap();
+                let mut guard = GuardedStream::new(stream, timeout);
+                let mut polls = 0;
+                let write = |cx: &mut Context<'_>| {
+                    polls += 1;
+                    Pin::new(&mut guard).poll_write(cx, &chunk)
+                };
+                let written = std::future::poll_fn(write).await;
+                let failed_at = Instant::now();
+                let queued_at_last = send_queue_len(&guard.stream).unwrap();
+                let queued = (queued_at_first, queued_at_last);
+                let _ = failed_tx.send((written, failed_at, queued, polls));
+            });
+        });
+        let (_peer, read_at) = reading.join().unwrap();
+
+        let (written, failed_at, (queued_at_first, queued_at_last), polls) = failed
+            .recv_timeout(TIMEOUT)
+            .expect("the stalled write was not given up on");
+        let error = written.expect_err("the socket became writable");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            queued_at_last < queued_at_first,
+            "no progress: {queued_at_first} to {queued_at_last}"
+        );
+        let after = failed_at.duration_since(read_at);
+        assert!(after >= timeout, "given up on early: {after:?}");
+        assert!(after < timeout * 3 / 2, "given up on late: {after:?}");
+        // Woken about once per look at the queue: often enough to give up soon
+        // after the timeout, and not all the time, which would keep the only
+        // runtime thread of the server busy.
+        let looks = timeout.as_millis() / STALL_CHECK_INTERVAL.as_millis();
+        assert!(
+            (looks / 2..=looks * 2).contains(&polls),
+            "polled {polls} times"
+        );
     }
 
     /// What a client given up on has not taken must not stay in the kernel,

@@ -284,7 +284,7 @@ Requests whose request line or headers are not valid HTTP (400) or are too large
 - Connections per client address: 16 at a time. Further ones are closed without a response: at once, or, while all 64 connections are taken, when one of those becomes free. Clients behind the same NAT, proxy, or SSH tunnel share one address, and so this limit
 - A connection is closed if no complete request header arrives within 30 seconds, which includes idle keep-alive connections
 - The whole request body must arrive within 30 seconds
-- A connection is closed if the client stops reading the response for 30 to 60 seconds, for example when a download is paused. A slow download is not interrupted, unless it is so slow (a few KiB/s or less) that it looks stopped. All this also applies to a response the daemon has finished sending
+- A connection is closed about 30 seconds after the client stops reading the response, for example when a download is paused. A slow download is not interrupted, unless it is so slow (a few KiB/s or less) that it looks stopped. All this also applies to a response the daemon has finished sending, except that on a keep-alive connection the 30 seconds only start once the time to wait for the next request header is over
 
 # Unsupported OTG features
 
