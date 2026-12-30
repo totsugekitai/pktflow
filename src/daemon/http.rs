@@ -1987,6 +1987,15 @@ mod tests {
         });
     }
 
+    /// Checks that a client that has not read since `stalled_since` was given up
+    /// on `timeout` later: not before, and less than half a `timeout` after. An
+    /// instant before `stalled_since` counts as early.
+    fn assert_given_up_on_in_time(stalled_since: Instant, given_up_at: Instant, timeout: Duration) {
+        let after = given_up_at.duration_since(stalled_since);
+        assert!(after >= timeout, "given up on early: {after:?}");
+        assert!(after < timeout * 3 / 2, "given up on late: {after:?}");
+    }
+
     /// The timeout counts from about when the progress was made. Looking at the
     /// queue only once per timeout would give up on a stall up to twice as late.
     #[test]
@@ -2046,9 +2055,7 @@ mod tests {
             queued_at_last < queued_at_first,
             "no progress: {queued_at_first} to {queued_at_last}"
         );
-        let after = failed_at.duration_since(read_at);
-        assert!(after >= timeout, "given up on early: {after:?}");
-        assert!(after < timeout * 3 / 2, "given up on late: {after:?}");
+        assert_given_up_on_in_time(read_at, failed_at, timeout);
         // Woken about once per look at the queue: often enough to give up soon
         // after the timeout, and not all the time, which would keep the only
         // runtime thread of the server busy.
@@ -2385,16 +2392,21 @@ mod tests {
 
     #[test]
     fn a_response_left_unread_is_discarded_after_the_stall_timeout() {
+        // Half of it is left for a loaded machine before giving up counts as
+        // late.
+        let stall = Duration::from_secs(2);
         let (server, calls) = start(Limits {
-            write_stall_timeout: SHORT,
+            write_stall_timeout: stall,
             max_connections: 1,
             ..Limits::PRODUCTION
         });
+        let stalled_since = Instant::now();
         let client = leave_response_unread(&server, &calls, CLOSING_GET);
         let next = send(server.addr, GET.as_bytes());
 
         assert_served(&calls, &next);
 
+        assert_given_up_on_in_time(stalled_since, Instant::now(), stall);
         assert_reset(&client);
     }
 
@@ -2539,17 +2551,23 @@ mod tests {
     fn an_unread_response_is_discarded_after_the_header_timeout_and_the_stall() {
         // Long enough to cover a delayed test thread sending the request.
         let header_timeout = Duration::from_secs(1);
+        // Half of it is left for a loaded machine before giving up counts as
+        // late.
+        let stall = Duration::from_secs(2);
         let (server, calls) = start(Limits {
             header_timeout,
-            write_stall_timeout: SHORT,
+            write_stall_timeout: stall,
             max_connections: 1,
             ..Limits::PRODUCTION
         });
+        let started_at = Instant::now();
         let client = leave_response_unread(&server, &calls, GET);
         let next = send(server.addr, GET.as_bytes());
 
         assert_served(&calls, &next);
 
+        // The stall is timed from when hyper gives up on the connection.
+        assert_given_up_on_in_time(started_at + header_timeout, Instant::now(), stall);
         assert_reset(&client);
     }
 
