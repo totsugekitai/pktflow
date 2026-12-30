@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll, ready},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as aContext, Result};
@@ -36,8 +36,11 @@ use tracing::{debug, error, warn};
 
 use crate::worker::StopFlag;
 
-/// How often the stop flag is checked.
+/// How often the stop flag is checked, and the longest pause between looks at a
+/// send queue that is draining.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Pause before looking at a draining send queue again for the first time.
+const FIRST_DRAIN_PAUSE: Duration = Duration::from_millis(1);
 /// Pause before accepting again after a failure, which may well persist (no
 /// file descriptors left, for instance).
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -46,6 +49,11 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// some things, like a chunk size line, byte by byte: with large reads a
 /// flooding client holds the only runtime thread for long at a time.
 const READ_CAP: usize = 4 * 1024;
+/// `tcpi_state` of a connection that is gone, one the peer has reset for
+/// instance (`TCP_CLOSE` in `linux/tcp_states.h`).
+const TCP_STATE_CLOSE: u8 = 7;
+/// Why a client is given up on.
+const UNREAD_RESPONSE: &str = "the client does not read the response";
 /// How much of a file is read at once.
 const FILE_CHUNK_LEN: u64 = 64 * 1024;
 /// Threads for blocking file reads; more than one, so that a slow read does
@@ -260,6 +268,9 @@ struct GuardedStream {
     timeout: Duration,
     /// Set while a write is pending.
     stall: Option<Stall>,
+    /// Set once a stalled write has been given up on, and what was not sent
+    /// is to be discarded.
+    gave_up: bool,
 }
 
 struct Stall {
@@ -274,6 +285,7 @@ impl GuardedStream {
             stream,
             timeout,
             stall: None,
+            gave_up: false,
         }
     }
 
@@ -297,15 +309,12 @@ impl GuardedStream {
         // Until the timer is pending, which registers the waker.
         while stall.timer.as_mut().poll(cx).is_ready() {
             let queued = send_queue_len(&self.stream)?;
-            if queued >= stall.queued {
-                // Reset on close: after an orderly one the kernel would hold on
-                // to the unsent data, for as long as the client takes none.
-                if let Err(e) = self.stream.set_zero_linger() {
-                    warn!("Failed to discard the unsent data of a stalled connection: {e}");
-                }
+            if no_progress(stall.queued, queued) {
+                discard_unsent(&self.stream);
+                self.gave_up = true;
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "the client does not read the response",
+                    UNREAD_RESPONSE,
                 )));
             }
             stall = Stall {
@@ -318,6 +327,19 @@ impl GuardedStream {
     }
 }
 
+/// Whether sending has made no progress between two lengths of the send queue.
+fn no_progress(before: usize, now: usize) -> bool {
+    now >= before
+}
+
+/// Has `stream` reset when it is closed: after an orderly close the kernel
+/// would hold on to the unsent data, for as long as the client takes none.
+fn discard_unsent(stream: &TcpStream) {
+    if let Err(e) = stream.set_zero_linger() {
+        warn!("Failed to discard the unsent data of a stalled connection: {e}");
+    }
+}
+
 /// Bytes written to the socket that the peer has not acknowledged yet.
 fn send_queue_len(stream: &TcpStream) -> io::Result<usize> {
     let mut queued: libc::c_int = 0;
@@ -327,6 +349,28 @@ fn send_queue_len(stream: &TcpStream) -> io::Result<usize> {
         return Err(io::Error::last_os_error());
     }
     usize::try_from(queued).map_err(io::Error::other)
+}
+
+/// The state of the TCP connection, as `linux/tcp_states.h` numbers them.
+fn tcp_state(stream: &TcpStream) -> io::Result<u8> {
+    // SAFETY: all of its fields are integers, for which zero is a value.
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::tcp_info>() as libc::socklen_t;
+    // SAFETY: the descriptor is open for as long as `stream` is borrowed, and
+    // at most `len` bytes are written to `info`, which is that long.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&raw mut info).cast(),
+            &mut len,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.tcpi_state)
 }
 
 impl AsyncRead for GuardedStream {
@@ -384,9 +428,13 @@ async fn connection(
     slot: Slot,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let service =
-        service_fn(move |request| answer(request, handler.clone(), limits, Arc::clone(&slot)));
-    let connection = http1::Builder::new()
+    // The service's clone goes with hyper's connection, before the response is
+    // delivered. `slot` itself stays here for as long as the socket is open.
+    let service_slot = Arc::clone(&slot);
+    let service = service_fn(move |request| {
+        answer(request, handler.clone(), limits, Arc::clone(&service_slot))
+    });
+    let mut connection = http1::Builder::new()
         // A client that shuts down its sending side still gets its answer.
         .half_close(true)
         .title_case_headers(true)
@@ -400,16 +448,12 @@ async fn connection(
             TokioIo::new(GuardedStream::new(stream, limits.write_stall_timeout)),
             service,
         );
-    tokio::pin!(connection);
-    let stopping = async {
-        // A closed channel means that the server is gone, too.
-        let _ = shutdown.wait_for(|&stopping| stopping).await;
-    };
+    // Polled by reference, to take the socket back afterwards.
     let served = tokio::select! {
-        served = connection.as_mut() => served,
-        () = stopping => {
-            connection.as_mut().graceful_shutdown();
-            connection.await
+        served = &mut connection => served,
+        () = stopping(&mut shutdown) => {
+            Pin::new(&mut connection).graceful_shutdown();
+            (&mut connection).await
         }
     };
     if let Err(e) = served {
@@ -421,6 +465,79 @@ async fn connection(
         } else {
             debug!("API connection closed: {}", with_causes(e));
         }
+    }
+    // Also after an error, where hyper leaves the socket open. The rest of
+    // the parts, the service and hyper's buffer, is dropped before waiting.
+    let stream = connection.into_parts().io.into_inner();
+    deliver(stream, &mut shutdown).await;
+    // `deliver` has closed the socket, so the connection no longer counts.
+    drop(slot);
+}
+
+/// Returns once the server is stopping.
+async fn stopping(shutdown: &mut watch::Receiver<bool>) {
+    // A closed channel means that the server is gone, too.
+    let _ = shutdown.wait_for(|&stopping| stopping).await;
+}
+
+/// Whether a response has been delivered, going by the send queue and the state
+/// of a connection whose sending side has been shut down.
+///
+/// The FIN counts as one byte and is last, so with no more than that queued all
+/// data has been acknowledged. Waiting for the FIN's own acknowledgement would
+/// slow down every short connection. A connection that is gone, after a reset
+/// by the peer, keeps reporting the length it had.
+fn is_delivered(queued: usize, state: u8) -> bool {
+    queued <= 1 || state == TCP_STATE_CLOSE
+}
+
+/// The pause before the next look at a draining send queue, after `pause`.
+fn next_pause(pause: Duration) -> Duration {
+    (pause * 2).min(POLL_INTERVAL)
+}
+
+/// Shuts down the sending side and waits until what was sent has been
+/// delivered, so that the connection counts for as long as the kernel holds
+/// data for it. If the server is stopping, the kernel is left to deliver it.
+async fn deliver(mut stream: GuardedStream, shutdown: &mut watch::Receiver<bool>) {
+    if stream.gave_up {
+        return;
+    }
+    let shut_down = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_shutdown(cx)).await;
+    if let Err(e) = shut_down {
+        // A client that has reset the connection causes this.
+        debug!("Failed to shut down an API connection: {e}");
+    }
+    // The shortest the send queue has been, and since when.
+    let mut shortest = usize::MAX;
+    let mut since = Instant::now();
+    let mut pause = FIRST_DRAIN_PAUSE;
+    loop {
+        let looked = send_queue_len(&stream.stream)
+            .and_then(|queued| Ok((queued, tcp_state(&stream.stream)?)));
+        let (queued, state) = match looked {
+            Ok(looked) => looked,
+            Err(e) => {
+                warn!("Failed to see whether an API response was delivered: {e}");
+                return;
+            }
+        };
+        if is_delivered(queued, state) {
+            return;
+        }
+        if !no_progress(shortest, queued) {
+            shortest = queued;
+            since = Instant::now();
+        } else if since.elapsed() >= stream.timeout {
+            debug!("API connection closed: {UNREAD_RESPONSE}");
+            discard_unsent(&stream.stream);
+            return;
+        }
+        tokio::select! {
+            () = sleep(pause) => {}
+            () = stopping(shutdown) => return,
+        }
+        pause = next_pause(pause);
     }
 }
 
@@ -576,7 +693,6 @@ mod tests {
         net::{Shutdown, SocketAddr, TcpStream},
         os::unix::ffi::OsStrExt,
         sync::mpsc,
-        time::Instant,
     };
 
     use tokio::{
@@ -1552,6 +1668,61 @@ mod tests {
         assert_eq!(end.err(), Some(io::ErrorKind::ConnectionReset));
     }
 
+    #[test]
+    fn a_connection_given_up_on_while_writing_is_not_waited_for_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = connect(listener.local_addr().unwrap());
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+
+        new_runtime().unwrap().block_on(async {
+            let stream = tokio::net::TcpStream::from_std(stream).unwrap();
+            let mut guarded = GuardedStream::new(stream, SHORT);
+            let writing = async {
+                loop {
+                    if let Err(e) = fill(&mut guarded).await {
+                        break e;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let error = tokio::time::timeout(TIMEOUT, writing)
+                .await
+                .expect("the stalled write was not given up on");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            // Far longer than the test waits.
+            guarded.timeout = TIMEOUT * 10;
+            let (_running, mut shutdown) = watch::channel(false);
+
+            let delivery = deliver(guarded, &mut shutdown);
+            let delivered = tokio::time::timeout(TIMEOUT, delivery).await;
+
+            assert!(delivered.is_ok(), "waited a second time");
+        });
+    }
+
+    #[test]
+    fn a_response_is_delivered_once_only_the_fin_is_left_or_the_connection_is_gone() {
+        const FIN_WAIT1: u8 = 4;
+        const LAST_ACK: u8 = 9;
+
+        assert!(is_delivered(0, FIN_WAIT1));
+        assert!(is_delivered(1, FIN_WAIT1));
+        assert!(is_delivered(1, LAST_ACK));
+        assert!(!is_delivered(2, FIN_WAIT1));
+        assert!(!is_delivered(2, LAST_ACK));
+        assert!(is_delivered(MIB, TCP_STATE_CLOSE));
+    }
+
+    #[test]
+    fn the_pause_between_looks_doubles_up_to_the_poll_interval() {
+        let millis = Duration::from_millis;
+
+        assert_eq!(next_pause(millis(1)), millis(2));
+        assert_eq!(next_pause(millis(64)), millis(100));
+        assert_eq!(next_pause(millis(100)), millis(100));
+    }
+
     /// Closing a socket with unread input resets the connection, unless the
     /// sending side was shut down first.
     #[test]
@@ -1636,6 +1807,263 @@ mod tests {
 
         received.expect("the other download waited for the stuck one");
         assert_eq!(&body, b"0123456789");
+    }
+
+    const CLOSING_GET: &str = "GET /a HTTP/1.1\r\nHost: pktflow\r\nConnection: close\r\n\r\n";
+
+    /// A client whose receive buffer is far smaller than a response of
+    /// [`MIB`], so that most of one stays with the server until it is read.
+    fn connect_with_small_buffer(addr: SocketAddr) -> TcpStream {
+        let stream = new_runtime().unwrap().block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            // Only takes effect fully when set before connecting.
+            socket.set_recv_buffer_size(4096).unwrap();
+            socket.connect(addr).await.unwrap().into_std().unwrap()
+        });
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        stream
+    }
+
+    /// A client that has sent `request` and been answered with [`MIB`] bytes,
+    /// none of which it has read yet. The server can write all of them at once,
+    /// so that no write is left pending.
+    fn leave_response_unread(
+        server: &TestServer,
+        calls: &mpsc::Receiver<Call>,
+        request: &str,
+    ) -> TcpStream {
+        leave_response_unread_after(server, calls, request, |_| {})
+    }
+
+    /// [`leave_response_unread`], with `before_answer` run on the client while
+    /// the request is being handled.
+    fn leave_response_unread_after(
+        server: &TestServer,
+        calls: &mpsc::Receiver<Call>,
+        request: &str,
+        before_answer: impl FnOnce(&TcpStream),
+    ) -> TcpStream {
+        let mut client = connect_with_small_buffer(server.addr);
+        client.write_all(request.as_bytes()).unwrap();
+        let call = calls.recv_timeout(TIMEOUT).unwrap();
+        before_answer(&client);
+        assert!(call.reply.send(text(vec![b'x'; MIB])).is_ok());
+        client
+    }
+
+    /// A further client, which is not served for now.
+    fn assert_next_waits(server: &TestServer, calls: &mpsc::Receiver<Call>) -> TcpStream {
+        let next = send(server.addr, GET.as_bytes());
+        assert!(calls.recv_timeout(QUIET).is_err(), "served above the limit");
+        next
+    }
+
+    fn assert_served(calls: &mpsc::Receiver<Call>, client: &TcpStream) {
+        let call = calls.recv_timeout(TIMEOUT).expect("the slot was not freed");
+        assert!(call.reply.send(text("")).is_ok());
+        assert_eq!(status(client), "HTTP/1.1 200 OK");
+    }
+
+    #[test]
+    fn a_connection_keeps_its_slot_until_the_response_is_delivered() {
+        let (server, calls) = start(Limits {
+            max_connections: 1,
+            ..Limits::PRODUCTION
+        });
+        let client = leave_response_unread(&server, &calls, CLOSING_GET);
+        let next = assert_next_waits(&server, &calls);
+
+        let response = read_to_close(&client);
+
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
+        assert_served(&calls, &next);
+    }
+
+    /// The connection was given up on: a reset, with the response incomplete.
+    fn assert_reset(mut client: &TcpStream) {
+        let mut received = Vec::new();
+        let end = client.read_to_end(&mut received).map_err(|e| e.kind());
+
+        assert_eq!(end.err(), Some(io::ErrorKind::ConnectionReset));
+        assert!(received.len() < MIB, "{}", received.len());
+    }
+
+    #[test]
+    fn a_response_left_unread_is_discarded_after_the_stall_timeout() {
+        let (server, calls) = start(Limits {
+            write_stall_timeout: SHORT,
+            max_connections: 1,
+            ..Limits::PRODUCTION
+        });
+        let client = leave_response_unread(&server, &calls, CLOSING_GET);
+        let next = send(server.addr, GET.as_bytes());
+
+        assert_served(&calls, &next);
+
+        assert_reset(&client);
+    }
+
+    /// The server has the client's FIN by the time it sends its own, so its
+    /// socket goes through other states than when the client only closes later.
+    fn half_close(client: &TcpStream) {
+        client.shutdown(Shutdown::Write).unwrap();
+    }
+
+    #[test]
+    fn a_half_closed_client_keeps_its_slot_until_the_response_is_delivered() {
+        let (server, calls) = start(Limits {
+            max_connections: 1,
+            ..Limits::PRODUCTION
+        });
+        let client = leave_response_unread_after(&server, &calls, CLOSING_GET, half_close);
+        let next = assert_next_waits(&server, &calls);
+
+        let response = read_to_close(&client);
+
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
+        assert_served(&calls, &next);
+    }
+
+    #[test]
+    fn a_response_left_unread_by_a_half_closed_client_is_discarded() {
+        let (server, calls) = start(Limits {
+            write_stall_timeout: SHORT,
+            max_connections: 1,
+            ..Limits::PRODUCTION
+        });
+        let client = leave_response_unread_after(&server, &calls, CLOSING_GET, half_close);
+        let next = send(server.addr, GET.as_bytes());
+
+        assert_served(&calls, &next);
+
+        assert_reset(&client);
+    }
+
+    #[test]
+    fn a_slowly_delivered_response_is_not_discarded() {
+        // Long enough that a delayed test thread is not mistaken for a stalled
+        // client.
+        let stall = Duration::from_secs(1);
+        let (server, calls) = start(Limits {
+            write_stall_timeout: stall,
+            ..Limits::PRODUCTION
+        });
+        let mut client = leave_response_unread(&server, &calls, CLOSING_GET);
+        let started_at = Instant::now();
+        assert_eq!(status(&client), "HTTP/1.1 200 OK");
+
+        // Each step is large enough for the send queue to shrink, and all of
+        // them together take twice the timeout.
+        let mut chunk = vec![0; 64 * 1024];
+        for _ in 0..MIB / chunk.len() {
+            thread::sleep(stall / 8);
+            client.read_exact(&mut chunk).expect("cut off");
+        }
+
+        assert!(started_at.elapsed() > stall);
+    }
+
+    /// The kernel goes on reporting a send queue for a connection that the
+    /// peer has reset.
+    #[test]
+    fn a_reset_by_the_client_frees_the_slot_of_an_unread_response() {
+        // The stall timeout is far longer than the test waits for anything.
+        let (server, calls) = start(Limits {
+            max_connections: 1,
+            ..Limits::PRODUCTION
+        });
+        let client = leave_response_unread(&server, &calls, CLOSING_GET);
+        let next = assert_next_waits(&server, &calls);
+
+        reset(client);
+
+        assert_served(&calls, &next);
+    }
+
+    /// hyper gives up on a kept-alive connection without shutting it down.
+    #[test]
+    fn an_unread_response_counts_after_the_header_timeout() {
+        // Long enough to cover a delayed test thread sending the request.
+        let header_timeout = Duration::from_secs(1);
+        let (server, calls) = start(Limits {
+            header_timeout,
+            max_connections: 1,
+            ..Limits::PRODUCTION
+        });
+        let client = leave_response_unread(&server, &calls, GET);
+        let next = send(server.addr, GET.as_bytes());
+        assert!(
+            calls.recv_timeout(header_timeout + QUIET).is_err(),
+            "served above the limit"
+        );
+
+        let response = read_to_close(&client);
+
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
+        assert_served(&calls, &next);
+    }
+
+    /// hyper gives up on a kept-alive connection without shutting it down, and
+    /// closing a socket with unread input then sends a reset and no end of the
+    /// stream.
+    #[test]
+    fn input_after_the_header_timeout_does_not_turn_the_end_of_a_response_into_a_reset() {
+        // Long enough to cover a delayed test thread sending the request.
+        let header_timeout = Duration::from_secs(1);
+        let (server, calls) = start(Limits {
+            header_timeout,
+            ..Limits::PRODUCTION
+        });
+        let mut client = leave_response_unread(&server, &calls, GET);
+        // hyper no longer reads by then, so this stays unread.
+        thread::sleep(header_timeout + QUIET);
+        client.write_all(b"G").unwrap();
+
+        let response = read_to_close(&client);
+
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
+    }
+
+    #[test]
+    fn an_unread_response_is_discarded_after_the_header_timeout_and_the_stall() {
+        // Long enough to cover a delayed test thread sending the request.
+        let header_timeout = Duration::from_secs(1);
+        let (server, calls) = start(Limits {
+            header_timeout,
+            write_stall_timeout: SHORT,
+            max_connections: 1,
+            ..Limits::PRODUCTION
+        });
+        let client = leave_response_unread(&server, &calls, GET);
+        let next = send(server.addr, GET.as_bytes());
+
+        assert_served(&calls, &next);
+
+        assert_reset(&client);
+    }
+
+    #[test]
+    fn stopping_leaves_an_unread_response_to_the_kernel() {
+        // Far longer than stopping takes even on an overloaded machine.
+        let shutdown_grace = Duration::from_secs(10);
+        let (server, calls) = start(Limits {
+            shutdown_grace,
+            max_connections: 1,
+            ..Limits::PRODUCTION
+        });
+        let client = leave_response_unread(&server, &calls, CLOSING_GET);
+        // So that the response is being waited for when stop is signaled.
+        let _next = assert_next_waits(&server, &calls);
+
+        let stopped_at = Instant::now();
+        server.stop.signal();
+        server.ended.recv_timeout(TIMEOUT).unwrap();
+
+        assert!(stopped_at.elapsed() < shutdown_grace / 2);
+        let response = read_to_close(&client);
+        assert!(response.ends_with(&format!("\r\n\r\n{}", "x".repeat(MIB))));
     }
 
     #[test]
