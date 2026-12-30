@@ -25,7 +25,7 @@ ssh -L 7878:127.0.0.1:7878 <host>
 bash run.sh --daemon -c sample_daemon.toml
 ```
 
-`sample_daemon.toml` makes the API listen on 0.0.0.0:7878. If `listen` is omitted, it listens on 127.0.0.1:7878.
+`sample_daemon.toml` makes the API listen on 127.0.0.1:7878, which is also the default if `listen` is omitted.
 
 # Walkthrough
 
