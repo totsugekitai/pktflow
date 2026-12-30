@@ -61,4 +61,6 @@ The order matters. `rte_eal_cleanup()` spins forever, with one core at 100 % and
 3. Emit the last log record, then stop the log worker, which writes out its queue first.
 4. Drop the backend. The ports are dropped first and the EAL last.
 
-Once the log worker is running, no error may return before these steps are complete. This is why `main` keeps the result of the selected mode and returns it only at the end. A new worker must be part of this sequence too.
+Once the log worker is running, no error may return before these steps are complete. This is why `run_until_shutdown` in `src/main.rs` keeps the result of the selected mode and returns it only at the end. A new worker must be part of this sequence too.
+
+A panic on the main thread skips steps 1, 2, and 4: the handles of the running workers are lost, so they cannot be waited for. `run_until_shutdown` still performs step 3, then lets the process end with exit status 101 without dropping the backend. The end of the process stops the remaining workers. What they log after step 3 is discarded, because the log worker would never finish if they kept its queue filled. A capture that was running may be left incomplete. The hugepage files of the EAL stay in place until the next start, as after a kill.

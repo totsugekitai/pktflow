@@ -17,8 +17,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// All other workers only format records and send them over the channel;
 /// this worker is the single place that performs sink I/O.
 ///
-/// It must not emit `tracing` records itself: after shutdown is signaled
-/// and the channel is drained, such records would be lost.
+/// It must not emit `tracing` records itself: those emitted after shutdown
+/// is signaled are discarded (see [`LogShutdown`]).
 pub struct LogWorker<W: Write + Send> {
     rx: mpsc::Receiver<LogRecord>,
     shutdown: LogShutdown,

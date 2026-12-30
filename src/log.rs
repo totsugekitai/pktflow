@@ -8,9 +8,15 @@ use std::{
     },
 };
 
+use tracing::Subscriber;
 use tracing_subscriber::{
     EnvFilter,
-    fmt::{format::Writer, time::FormatTime, writer::MakeWriter},
+    fmt::{
+        format::Writer,
+        time::FormatTime,
+        writer::{MakeWriter, OptionalWriter},
+    },
+    util::SubscriberInitExt,
 };
 
 /// A single formatted log record, ready to be written to the sink.
@@ -32,7 +38,9 @@ impl<T: Timer> FormatTime for TimerFormat<T> {
     }
 }
 
-/// Signals the log-draining worker that no more records will follow.
+/// Signals the log-draining worker that no more records will follow. Records
+/// emitted after the signal are discarded, so that the worker comes to an end
+/// even if others are still running and logging.
 #[derive(Clone)]
 pub struct LogShutdown(Arc<AtomicBool>);
 
@@ -90,16 +98,20 @@ impl Drop for RecordWriter {
 /// worker instead of writing to stdout on the emitting core.
 struct ChannelMakeWriter {
     tx: mpsc::Sender<LogRecord>,
+    shutdown: LogShutdown,
 }
 
 impl<'a> MakeWriter<'a> for ChannelMakeWriter {
-    type Writer = RecordWriter;
+    type Writer = OptionalWriter<RecordWriter>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        RecordWriter {
+        if self.shutdown.is_signaled() {
+            return OptionalWriter::none();
+        }
+        OptionalWriter::some(RecordWriter {
             tx: self.tx.clone(),
             buf: Vec::new(),
-        }
+        })
     }
 }
 
@@ -109,20 +121,52 @@ impl<'a> MakeWriter<'a> for ChannelMakeWriter {
 /// a dedicated worker (see [`crate::worker::log::LogWorker`]), and the
 /// returned [`LogShutdown`] tells that worker when to stop.
 pub fn init_forwarding(timer: impl Timer + 'static) -> (mpsc::Receiver<LogRecord>, LogShutdown) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let (subscriber, rx, shutdown) = forwarding(timer, filter);
+    subscriber.init();
+    (rx, shutdown)
+}
+
+/// Builds the subscriber of [`init_forwarding`] without installing it.
+pub(crate) fn forwarding(
+    timer: impl Timer + 'static,
+    filter: EnvFilter,
+) -> (
+    impl Subscriber + Send + Sync,
+    mpsc::Receiver<LogRecord>,
+    LogShutdown,
+) {
     let (tx, rx) = mpsc::channel();
-    tracing_subscriber::fmt()
+    let shutdown = LogShutdown::new();
+    let subscriber = tracing_subscriber::fmt()
         .with_timer(TimerFormat(timer))
         .with_thread_names(true)
         .with_line_number(true)
         .with_file(true)
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with_writer(ChannelMakeWriter { tx })
-        .init();
-    (rx, LogShutdown::new())
+        .with_env_filter(filter)
+        .with_writer(ChannelMakeWriter {
+            tx,
+            shutdown: shutdown.clone(),
+        })
+        .finish();
+    (subscriber, rx, shutdown)
+}
+
+/// A timer for tests, which run without the EAL that the real one needs.
+#[cfg(test)]
+pub(crate) struct ZeroTimer;
+
+#[cfg(test)]
+impl Timer for ZeroTimer {
+    fn elapsed_ns(&self) -> u64 {
+        0
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use tracing::info;
+
     use super::*;
 
     #[test]
@@ -171,5 +215,23 @@ mod tests {
         assert!(!clone.is_signaled());
         shutdown.signal();
         assert!(clone.is_signaled());
+    }
+
+    #[test]
+    fn records_emitted_after_the_shutdown_signal_are_not_queued() {
+        let (subscriber, rx, shutdown) = forwarding(ZeroTimer, "info".into());
+
+        tracing::subscriber::with_default(subscriber, || {
+            info!("before");
+            shutdown.signal();
+            info!("after");
+        });
+
+        let records: Vec<_> = rx
+            .try_iter()
+            .map(|r| String::from_utf8(r).unwrap())
+            .collect();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert!(records[0].contains("before"), "{records:?}");
     }
 }
