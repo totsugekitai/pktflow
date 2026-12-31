@@ -348,7 +348,7 @@ Optional settings of ports. A port can be listed in only one entry.
 
 A large MTU needs more hugepage memory, because each buffer of the port and of its capture holds a whole frame: about 55 MB for an MTU of 9000 with the default `rxd` and 8 lcores, and about 75 MB more while capturing.
 
-With some NICs, such as those using mlx5, the MTU is a setting of the kernel's network interface. While a port exists, that interface has the MTU of the port, also if it is the default. pktflow restores the previous value when the port is removed or the daemon exits, but not if the daemon is killed. Linux removes the IPv6 addresses of an interface with an MTU below 1280, and the IPv4 ones below 68; restoring the MTU does not bring back addresses that were set by hand. Use a smaller MTU only on an interface the host does not need.
+With some NICs, such as those using mlx5, the MTU is a setting of the kernel's network interface. While a port exists, that interface has the MTU of the port, also if it is the default. pktflow restores the previous value when the port is removed or the daemon exits, also on a [shutdown signal](oneshot-config.md#command-line), but not if it crashes or another signal, such as SIGKILL, ends it. Linux removes the IPv6 addresses of an interface with an MTU below 1280, and the IPv4 ones below 68; restoring the MTU does not bring back addresses that were set by hand. Use a smaller MTU only on an interface the host does not need.
 
 ## captures
 

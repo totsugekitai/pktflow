@@ -40,7 +40,7 @@ The daemon loop executes commands one at a time, which keeps every control call 
 ## Shared state
 
 - A port is an `Arc<RwLock<Port>>`. Sending and receiving both take the write lock for one burst, so the Tx and Rx workers of the same port take turns.
-- Workers are stopped through a `StopFlag`, which they check between bursts. SIGINT sets a process-wide flag that Tx and Rx workers and the daemon loop also check.
+- Workers are stopped through a `StopFlag`, which they check between bursts. The [shutdown signals](../specs/oneshot-config.md#command-line) set a process-wide flag that Tx and Rx workers and the daemon loop also check.
 - The flows of a running Tx worker are controlled through a `PatternQueue`. The daemon loop stops, pauses, resumes, changes, and adds flows while it holds the lock of the queue, so that the worker sees all changes of one request at once. It then sets a flag, which the worker checks between bursts. Only when the flag is set, or when it is done with a flow, does the worker take the lock and choose the flow to send again. It is not restarted, and it keeps the position of every flow. While it is not on a flow, the pacer of that flow accrues no credit.
 - The worker holds the lock of a flow's frames while it is on that flow. To stop a flow, the daemon loop takes that lock to wait until the worker has left the flow, then frees the frames, which no longer count toward the memory limit.
 - The rate of a flow is behind the same lock as its frames. To change either while the flow runs, the daemon loop holds the lock of the queue, sets the flag so that the worker leaves the flow, and then replaces them. The old frames are freed by the daemon loop, not by the worker. The pacer starts at the new rate with neither credit nor debt, but the time limit and the gaps of the flow go on.
@@ -53,7 +53,7 @@ The daemon loop executes commands one at a time, which keeps every control call 
 
 1. Parse the config file.
 2. Initialize the EAL. The log timestamps need its timer.
-3. Install the log subscriber and the SIGINT handler.
+3. Install the log subscriber and the handler for the shutdown signals. Until then, they end the process at once unless they are ignored.
 4. Initialize the ports. In daemon mode there are none yet.
 5. Start the log worker.
 6. Run the selected mode. One-shot mode attaches the capture before the Rx worker starts, so that no received frame is missed.
@@ -69,4 +69,4 @@ The order matters. `rte_eal_cleanup()` spins forever, with one core at 100 % and
 
 Once the log worker is running, no error may return before these steps are complete. This is why `run_until_shutdown` in `src/main.rs` keeps the result of the selected mode and returns it only at the end. A new worker must be part of this sequence too.
 
-A panic on the main thread skips steps 1, 2, and 4: the handles of the running workers are lost, so they cannot be waited for. `run_until_shutdown` still performs step 3, then lets the process end with exit status 101 without dropping the backend. The end of the process stops the remaining workers. What they log after step 3 is discarded, because the log worker would never finish if they kept its queue filled. A capture that was running may be left incomplete. The hugepage files of the EAL stay in place until the next start, as after a kill.
+A panic on the main thread skips steps 1, 2, and 4: the handles of the running workers are lost, so they cannot be waited for. `run_until_shutdown` still performs step 3, then lets the process end with exit status 101 without dropping the backend. The end of the process stops the remaining workers. What they log after step 3 is discarded, because the log worker would never finish if they kept its queue filled. A capture that was running may be left incomplete. The hugepage files of the EAL stay in place until the next start, as after SIGKILL.

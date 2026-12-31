@@ -37,8 +37,8 @@ impl<P: Port> Worker for RxWorker<P> {
         debug!("Rx worker running.");
         let mut total_recv = 0;
         let mut f = true;
-        // Receive until Ctrl-C or the owning task requests a shutdown.
-        while !signal::sigint_received() && !self.stop.is_signaled() {
+        // Receive until a shutdown signal or a stop from the owning task.
+        while !signal::shutdown_requested() && !self.stop.is_signaled() {
             let mut bytes: u64 = 0;
             let mut tally = self.flows.tally();
             let nb_recv = self.port.write().unwrap().recv_frames(&mut |frame| {
@@ -92,6 +92,7 @@ mod tests {
     use crate::{
         backend::PortStats,
         proto::signature::Signature,
+        signal::test_support::in_own_process,
         worker::rx_flows::{FlowTable, test_support::signed_frame},
     };
 
@@ -103,6 +104,8 @@ mod tests {
     struct FakePort {
         polls: VecDeque<Poll>,
         stop: StopFlag,
+        /// A shutdown signal is raised while a poll delivers its frames.
+        shutdown_on_recv: bool,
     }
 
     impl Port for FakePort {
@@ -136,6 +139,9 @@ mod tests {
                 return Ok(0);
             };
             frames.iter().for_each(|frame| on_frame(frame));
+            if self.shutdown_on_recv {
+                signal::test_support::request_shutdown();
+            }
             if fails {
                 return Err(anyhow!("the device is gone"));
             }
@@ -153,7 +159,7 @@ mod tests {
 
     #[test]
     fn received_frames_count_for_the_port_and_for_their_flows() {
-        if !crate::worker::in_own_process(
+        if !in_own_process(
             module_path!(),
             "received_frames_count_for_the_port_and_for_their_flows",
         ) {
@@ -171,6 +177,7 @@ mod tests {
                 (vec![signed(1)], false),
             ]),
             stop: stop.clone(),
+            shutdown_on_recv: false,
         };
         let counters = Arc::new(PortCounters::new());
 
@@ -181,6 +188,34 @@ mod tests {
         assert_eq!((port.rx_frames, port.rx_bytes), (4, 192));
         let flow = flow.snapshot();
         assert_eq!((flow.rx_frames, flow.rx_bytes), (4, 192));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call `signal`")]
+    fn a_shutdown_signal_during_a_poll_stops_the_worker_after_that_burst() {
+        if !in_own_process(
+            module_path!(),
+            "a_shutdown_signal_during_a_poll_stops_the_worker_after_that_burst",
+        ) {
+            return;
+        }
+        let stop = StopFlag::new();
+        let port = FakePort {
+            polls: VecDeque::from([(vec![signed(1)], false), (vec![signed(1)], false)]),
+            stop: stop.clone(),
+            shutdown_on_recv: true,
+        };
+        let counters = Arc::new(PortCounters::new());
+
+        RxWorker::new(
+            Arc::new(RwLock::new(port)),
+            stop,
+            counters.clone(),
+            RxFlows::default(),
+        )
+        .run();
+
+        assert_eq!(counters.snapshot().rx_frames, 1);
     }
 
     /// A [`FakePort`] that looks at the flow table on every poll after the
@@ -233,7 +268,7 @@ mod tests {
 
     #[test]
     fn the_flow_table_is_free_between_bursts_and_a_new_one_counts_the_next() {
-        if !crate::worker::in_own_process(
+        if !in_own_process(
             module_path!(),
             "the_flow_table_is_free_between_bursts_and_a_new_one_counts_the_next",
         ) {
@@ -254,6 +289,7 @@ mod tests {
                     (vec![signed(1), signed(1)], false),
                 ]),
                 stop: stop.clone(),
+                shutdown_on_recv: false,
             },
             flows: flows.clone(),
             next: Some(table(&new)),
