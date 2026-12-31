@@ -9,7 +9,10 @@ use serde_json::{Map, Value};
 use crate::{
     backend::CaptureSettings,
     capture_format::{CaptureFormat, Slice},
-    daemon::otg::model,
+    daemon::otg::{
+        bounded::KeptJson,
+        model::{self, MAX_FILTERS},
+    },
     proto::filter::{FieldTest, FrameFilter, Header, MAX_FIELD_BITS, Step},
 };
 
@@ -52,9 +55,6 @@ const IPV6_FIELDS: Fields = &[
 
 /// Bits of a custom field that does not say its length.
 const DEFAULT_BIT_LENGTH: u32 = 8;
-
-/// The most filters of one capture. Each is evaluated for every received frame.
-const MAX_FILTERS: usize = 32;
 
 /// One entry of `Capture.filters`.
 #[derive(Deserialize)]
@@ -177,17 +177,19 @@ impl TryFrom<&model::Capture> for CaptureSettings {
 }
 
 /// The frames that the `filters` of the capture `capture` select.
-pub fn frame_filter(capture: &str, filters: &[Value]) -> Result<FrameFilter> {
+pub fn frame_filter(capture: &str, filters: &[KeptJson]) -> Result<FrameFilter> {
     let steps = || {
+        // The number given is not stated: reading a longer list keeps only one
+        // filter more than this.
         ensure!(
             filters.len() <= MAX_FILTERS,
-            "{} filters are too many (at most {MAX_FILTERS})",
-            filters.len()
+            "more than {MAX_FILTERS} filters"
         );
         filters
             .iter()
             .enumerate()
-            .map(|(i, filter)| step(filter).with_context(|| format!("filter {i}")))
+            // One tree at a time, which is dropped before the next is parsed.
+            .map(|(i, filter)| step(&filter.value()).with_context(|| format!("filter {i}")))
             .collect()
     };
     let steps = steps().with_context(|| format!("capture {capture:?}"))?;
@@ -352,6 +354,15 @@ mod tests {
         0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, // src
         0x20, 0x01, 0x0d, 0xb8, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, // dst
     ];
+
+    /// [`super::frame_filter`] of filters given as trees.
+    fn frame_filter(capture: &str, filters: &[Value]) -> Result<FrameFilter> {
+        let filters: Vec<KeptJson> = filters
+            .iter()
+            .map(|filter| serde_json::from_value(filter.clone()).unwrap())
+            .collect();
+        super::frame_filter(capture, &filters)
+    }
 
     fn matches(filter: Value, frame: &[u8]) -> bool {
         frame_filter("c1", std::slice::from_ref(&filter))
@@ -723,8 +734,21 @@ mod tests {
         );
         assert_eq!(
             format!("{:#}", frame_filter("c1", &filters(33)).unwrap_err()),
-            "capture \"c1\": 33 filters are too many (at most 32)"
+            "capture \"c1\": more than 32 filters"
         );
+    }
+
+    #[test]
+    fn a_capture_read_with_too_many_filters_is_refused() {
+        for count in [33, 1000] {
+            let filters = vec![r#"{"choice":"ethernet"}"#; count].join(",");
+            let text = format!(r#"{{"name":"c1","port_names":[],"filters":[{filters}]}}"#);
+            let capture: model::Capture = serde_json::from_str(&text).unwrap();
+            let Err(err) = CaptureSettings::try_from(&capture) else {
+                panic!("accepted {count} filters");
+            };
+            assert_eq!(format!("{err:#}"), "capture \"c1\": more than 32 filters");
+        }
     }
 
     fn query(packets: Value) -> Result<CaptureQuery> {

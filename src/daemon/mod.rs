@@ -1217,7 +1217,7 @@ mod tests {
     use std::{io::Read, os::unix::fs::PermissionsExt};
 
     use super::*;
-    use crate::daemon::otg::patch::Properties;
+    use crate::daemon::otg::{bounded::KeptJson, patch::Properties};
 
     fn port(name: &str, location: &str) -> model::Port {
         model::Port {
@@ -1556,6 +1556,49 @@ mod tests {
         format!("{:#}", validate_flows(flows, &two_ports()).unwrap_err())
     }
 
+    /// A flow "f2" of one header more than a flow can have.
+    fn flow_of_4_headers() -> model::Flow {
+        let mut flow = flow_between("f2", "p1", &[]);
+        flow.packet = serde_json::from_value(serde_json::json!([
+            {"choice": "ethernet"},
+            {"choice": "vlan", "vlan": {}},
+            {"choice": "ipv4", "ipv4": {}},
+            {"choice": "ipv4", "ipv4": {}},
+        ]))
+        .unwrap();
+        flow
+    }
+
+    #[test]
+    fn a_flow_of_more_than_3_headers_is_rejected_wherever_it_is_in_the_list() {
+        let first = flow_between("f1", "p1", &[]);
+        for flows in [vec![flow_of_4_headers()], vec![first, flow_of_4_headers()]] {
+            let msg = flow_error(&flows);
+            assert!(
+                msg.ends_with(
+                    "flow \"f2\": \"packet\" has more than 3 headers, the most a flow can have"
+                ),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_append_of_a_flow_of_more_than_3_headers_stores_nothing() {
+        let before = [flow_between("a", "p1", &[])];
+        let mut daemon = daemon_with(&before);
+        let added = vec![flow_between("f1", "p1", &[]), flow_of_4_headers()];
+
+        let Err(err) = daemon.append_config(FlowsAppend(added), &two_ports()) else {
+            panic!("accepted");
+        };
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains("flow \"f2\""), "{msg}");
+        assert!(msg.contains("more than 3 headers"), "{msg}");
+        assert_eq!(daemon.flows, stored(&before));
+    }
+
     #[test]
     fn a_flow_from_an_unknown_tx_port_is_rejected() {
         assert_eq!(
@@ -1583,6 +1626,10 @@ mod tests {
 
     fn capture(name: &str, port_names: &[&str]) -> model::Capture {
         serde_json::from_value(serde_json::json!({"name": name, "port_names": port_names})).unwrap()
+    }
+
+    fn kept_json(value: serde_json::Value) -> KeptJson {
+        serde_json::from_value(value).unwrap()
     }
 
     fn capture_error(captures: &[model::Capture]) -> String {
@@ -1621,10 +1668,10 @@ mod tests {
     fn each_port_gets_the_settings_of_the_capture_that_lists_it() {
         let mut first = capture("c1", &["p1"]);
         first.format = "pcap".into();
-        first.filters = vec![serde_json::json!({"custom": {"value": "01"}})];
+        first.filters = vec![kept_json(serde_json::json!({"custom": {"value": "01"}}))];
         let mut second = capture("c2", &["p2"]);
         second.format = "pcapng".into();
-        second.filters = vec![serde_json::json!({"custom": {"value": "02"}})];
+        second.filters = vec![kept_json(serde_json::json!({"custom": {"value": "02"}}))];
         let captures = validate_captures(&[first, second], &two_ports()).unwrap();
 
         for (port, format, matching, other) in [
@@ -1658,7 +1705,7 @@ mod tests {
     #[test]
     fn an_invalid_capture_filter_or_format_is_rejected() {
         let mut filtered = capture("c1", &["p1"]);
-        filtered.filters = vec![serde_json::json!({"choice": "tcp"})];
+        filtered.filters = vec![kept_json(serde_json::json!({"choice": "tcp"}))];
         let msg = capture_error(&[filtered]);
         assert!(msg.starts_with("capture \"c1\": filter 0: "), "{msg}");
         let mut formatted = capture("c1", &["p1"]);

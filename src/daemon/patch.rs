@@ -245,6 +245,24 @@ mod tests {
     }
 
     #[test]
+    fn an_update_ignores_the_packet_of_a_given_flow_even_with_more_than_3_headers() {
+        let current = stored(&[flow("a", 1, 100)]);
+        let headers = vec![json!({"choice": "ethernet"}); 4];
+        let given = flow_with(
+            "a",
+            json!({"rate": {"choice": "pps", "pps": 9}, "packet": headers}),
+        );
+        let rate = Properties {
+            rate: true,
+            size: false,
+        };
+
+        let updated = update(&current, rate, vec![given]).unwrap();
+
+        assert_eq!(updated, stored(&[flow("a", 9, 100)]));
+    }
+
+    #[test]
     fn an_update_takes_a_property_that_is_omitted_as_the_default() {
         let current = stored(&[flow("a", 1, 100)]);
 
@@ -316,6 +334,26 @@ mod tests {
             let msg = format!("{err:#}");
             assert!(msg.contains(expected), "{msg}");
         }
+    }
+
+    #[test]
+    fn an_append_of_a_flow_of_more_than_3_headers_is_refused() {
+        let current = stored(&[flow("a", 1, 100)]);
+        let headers = vec![json!({"choice": "ethernet"}); 4];
+        let added = [
+            flow("b", 1, 100),
+            flow_with("c", json!({"packet": headers})),
+        ];
+
+        let err = append_flows(&current, &added, &ports()).unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(
+            msg.ends_with(
+                "flow \"c\": \"packet\" has more than 3 headers, the most a flow can have"
+            ),
+            "{msg}"
+        );
     }
 
     fn names(names: &[&str]) -> Vec<String> {

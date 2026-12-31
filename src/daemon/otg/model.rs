@@ -14,17 +14,24 @@
 //! uses them (see `flow.rs`, `control.rs`, `metrics.rs`).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
     net::{Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, Visitor},
+};
 
 use crate::{
     config::{DEFAULT_RX_DESC, PortConfig, validate_mtu},
-    daemon::otg::pattern::{self, Pattern, RawPattern},
+    daemon::otg::{
+        bounded::{self, KeptJson, in_field},
+        pattern::{self, Pattern, RawPattern},
+    },
     proto::{ether::MacAddr, vlan::VlanId},
 };
 
@@ -40,20 +47,86 @@ pub struct Config {
     pub captures: Vec<Capture>,
     #[serde(default)]
     pub flows: Vec<Flow>,
-    #[serde(default, deserialize_with = "pattern::null_as_default")]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub layer1: Vec<Layer1>,
 }
 
+/// Reads `null` as the default value, which `#[serde(default)]` alone does for
+/// an absent field only.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 /// Layer 1 settings of some ports. Only `mtu` is applied.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Layer1 {
     pub name: String,
     pub port_names: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u32>,
     /// The settings pktflow has no field for, kept for `GET /config`.
     #[serde(flatten)]
-    pub other: serde_json::Map<String, serde_json::Value>,
+    pub other: BTreeMap<String, KeptJson>,
+}
+
+// By hand, because a derived `flatten` first reads the whole object into a
+// tree, which takes many times the memory of its text.
+impl<'de> Deserialize<'de> for Layer1 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// Reads the value of `field` into `slot`, unless it has one already.
+        fn read_once<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
+            map: &mut A,
+            slot: &mut Option<T>,
+            field: &'static str,
+        ) -> Result<(), A::Error> {
+            if slot.is_some() {
+                return Err(de::Error::duplicate_field(field));
+            }
+            *slot = Some(map.next_value()?);
+            Ok(())
+        }
+
+        struct Entry;
+
+        impl<'de> Visitor<'de> for Entry {
+            type Value = Layer1;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a layer1 object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Layer1, A::Error> {
+                let mut name = None;
+                let mut port_names = None;
+                let mut mtu: Option<Option<u32>> = None;
+                let mut other = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => read_once(&mut map, &mut name, "name")?,
+                        "port_names" => read_once(&mut map, &mut port_names, "port_names")?,
+                        "mtu" => read_once(&mut map, &mut mtu, "mtu")?,
+                        // The last of a key given twice counts.
+                        _ => {
+                            let value = map.next_value().map_err(in_field(&key))?;
+                            other.insert(key, value);
+                        }
+                    }
+                }
+                Ok(Layer1 {
+                    name: name.ok_or_else(|| de::Error::missing_field("name"))?,
+                    port_names: port_names.ok_or_else(|| de::Error::missing_field("port_names"))?,
+                    mtu: mtu.flatten(),
+                    other,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(Entry)
+    }
 }
 
 impl Config {
@@ -97,8 +170,8 @@ impl Flow {
 
 impl Header {
     fn has_metric_tags(&self) -> bool {
-        fn tagged<S>(pattern: &Option<RawPattern<S>>) -> bool {
-            pattern.as_ref().is_some_and(|p| !p.metric_tags.is_empty())
+        fn tagged<S>(pattern: &Option<Box<RawPattern<S>>>) -> bool {
+            pattern.as_ref().is_some_and(|p| p.metric_tags.is_some())
         }
         // No `..` in any of these, so that a field added later is not missed.
         let Self {
@@ -189,6 +262,7 @@ impl Layer1 {
             .other
             .iter()
             .filter(|(key, value)| {
+                let value = value.value();
                 // Ports are promiscuous anyway.
                 let done = key.as_str() == "promiscuous" && value.as_bool() == Some(true);
                 !value.is_null() && !done
@@ -290,14 +364,22 @@ impl PortConfig {
     }
 }
 
+/// The most filters of one capture. Each is evaluated for every received frame.
+pub(super) const MAX_FILTERS: usize = 32;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Capture {
     pub name: String,
     pub port_names: Vec<String>,
     #[serde(default = "default_format")]
     pub format: String,
-    #[serde(default)]
-    pub filters: Vec<serde_json::Value>,
+    /// At most [`MAX_FILTERS`], which `frame_filter` refuses more than.
+    #[serde(default, deserialize_with = "filters")]
+    pub filters: Vec<KeptJson>,
+}
+
+fn filters<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<KeptJson>, D::Error> {
+    bounded::at_most_one_beyond::<_, _, MAX_FILTERS>(deserializer).map_err(in_field("filters"))
 }
 
 /// The OTG default.
@@ -305,18 +387,28 @@ fn default_format() -> String {
     "pcap".into()
 }
 
+/// The most headers of one flow: one ethernet, an optional vlan, and one of
+/// ipv4, ipv6 and arp.
+pub(super) const MAX_HEADERS: usize = 3;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Flow {
     pub name: String,
     pub tx_rx: TxRx,
-    #[serde(default)]
+    /// At most [`MAX_HEADERS`], which `FlowConfig` refuses more than.
+    #[serde(
+        default,
+        deserialize_with = "bounded::at_most_one_beyond::<_, _, MAX_HEADERS>"
+    )]
     pub packet: Vec<Header>,
+    // Boxed, like `duration`: a request can list very short flows, so what
+    // an absent member takes must be small.
     #[serde(default)]
-    pub size: Option<Size>,
+    pub size: Option<Box<Size>>,
     #[serde(default)]
     pub rate: Option<Rate>,
     #[serde(default)]
-    pub duration: Option<Duration>,
+    pub duration: Option<Box<Duration>>,
 }
 
 impl Flow {
@@ -340,7 +432,12 @@ pub struct TxRx {
     #[serde(default = "default_choice_port")]
     pub choice: String,
     pub port: Option<FlowPort>,
-    pub device: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "device")]
+    pub device: Option<KeptJson>,
+}
+
+fn device<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<KeptJson>, D::Error> {
+    Option::deserialize(deserializer).map_err(in_field("device"))
 }
 
 fn default_choice_port() -> String {
@@ -399,38 +496,42 @@ fn default_choice_ethernet() -> String {
     "ethernet".into()
 }
 
+// The patterns of these are boxed: a header holds one of each kind of header,
+// and a request can list very short ones, so what an absent pattern takes must
+// be small.
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EthernetHeader {
-    pub dst: Option<PatternMac>,
-    pub src: Option<PatternMac>,
+    pub dst: Option<Box<PatternMac>>,
+    pub src: Option<Box<PatternMac>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VlanHeader {
-    pub id: Option<PatternU16>,
+    pub id: Option<Box<PatternU16>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ipv4Header {
-    pub src: Option<PatternIpv4>,
-    pub dst: Option<PatternIpv4>,
-    pub time_to_live: Option<PatternU8>,
-    pub protocol: Option<PatternU8>,
+    pub src: Option<Box<PatternIpv4>>,
+    pub dst: Option<Box<PatternIpv4>>,
+    pub time_to_live: Option<Box<PatternU8>>,
+    pub protocol: Option<Box<PatternU8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ipv6Header {
-    pub src: Option<PatternIpv6>,
-    pub dst: Option<PatternIpv6>,
-    pub hop_limit: Option<PatternU8>,
-    pub next_header: Option<PatternU8>,
+    pub src: Option<Box<PatternIpv6>>,
+    pub dst: Option<Box<PatternIpv6>>,
+    pub hop_limit: Option<Box<PatternU8>>,
+    pub next_header: Option<Box<PatternU8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArpHeader {
-    pub operation: Option<PatternU16>,
-    pub sender_protocol_addr: Option<PatternIpv4>,
-    pub target_protocol_addr: Option<PatternIpv4>,
+    pub operation: Option<Box<PatternU16>>,
+    pub sender_protocol_addr: Option<Box<PatternIpv4>>,
+    pub target_protocol_addr: Option<Box<PatternIpv4>>,
 }
 
 /// Internal, resolved form of one [`Header`] entry.
@@ -477,11 +578,11 @@ impl TryFrom<Header> for ResolvedHeader {
                 });
                 Self::Ethernet {
                     dst: match e.dst {
-                        Some(p) => pattern::from_raw(p, parse_mac, false)?,
+                        Some(p) => pattern::from_raw(*p, parse_mac, false)?,
                         None => default_mac([0; 6]),
                     },
                     src: match e.src {
-                        Some(p) => pattern::from_raw(p, parse_mac, false)?,
+                        Some(p) => pattern::from_raw(*p, parse_mac, false)?,
                         None => default_mac([0; 6]),
                     },
                 }
@@ -491,7 +592,7 @@ impl TryFrom<Header> for ResolvedHeader {
                     .vlan
                     .context("header choice \"vlan\" requires a \"vlan\" field")?;
                 let id = match v.id {
-                    Some(p) => pattern::from_raw(p, VlanId::try_from, true)?,
+                    Some(p) => pattern::from_raw(*p, VlanId::try_from, true)?,
                     None => Pattern::Value(VlanId::from_low_bits(0)),
                 };
                 Self::Vlan { id }
@@ -502,19 +603,19 @@ impl TryFrom<Header> for ResolvedHeader {
                     .context("header choice \"ipv4\" requires an \"ipv4\" field")?;
                 Self::Ipv4 {
                     src: match v.src {
-                        Some(p) => pattern::from_raw(p, parse_ipv4, true)?,
+                        Some(p) => pattern::from_raw(*p, parse_ipv4, true)?,
                         None => Pattern::Value(Ipv4Addr::UNSPECIFIED),
                     },
                     dst: match v.dst {
-                        Some(p) => pattern::from_raw(p, parse_ipv4, true)?,
+                        Some(p) => pattern::from_raw(*p, parse_ipv4, true)?,
                         None => Pattern::Value(Ipv4Addr::UNSPECIFIED),
                     },
                     ttl: match v.time_to_live {
-                        Some(p) => pattern::from_raw(p, |v: u8| Ok(v), true)?,
+                        Some(p) => pattern::from_raw(*p, |v: u8| Ok(v), true)?,
                         None => Pattern::Value(64),
                     },
                     protocol: match v.protocol {
-                        Some(p) => pattern::from_raw(p, |v: u8| Ok(v), true)?,
+                        Some(p) => pattern::from_raw(*p, |v: u8| Ok(v), true)?,
                         None => Pattern::Value(253),
                     },
                 }
@@ -525,19 +626,19 @@ impl TryFrom<Header> for ResolvedHeader {
                     .context("header choice \"ipv6\" requires an \"ipv6\" field")?;
                 Self::Ipv6 {
                     src: match v.src {
-                        Some(p) => pattern::from_raw(p, parse_ipv6, true)?,
+                        Some(p) => pattern::from_raw(*p, parse_ipv6, true)?,
                         None => Pattern::Value(Ipv6Addr::UNSPECIFIED),
                     },
                     dst: match v.dst {
-                        Some(p) => pattern::from_raw(p, parse_ipv6, true)?,
+                        Some(p) => pattern::from_raw(*p, parse_ipv6, true)?,
                         None => Pattern::Value(Ipv6Addr::UNSPECIFIED),
                     },
                     hop_limit: match v.hop_limit {
-                        Some(p) => pattern::from_raw(p, |v: u8| Ok(v), true)?,
+                        Some(p) => pattern::from_raw(*p, |v: u8| Ok(v), true)?,
                         None => Pattern::Value(64),
                     },
                     next_header: match v.next_header {
-                        Some(p) => pattern::from_raw(p, |v: u8| Ok(v), true)?,
+                        Some(p) => pattern::from_raw(*p, |v: u8| Ok(v), true)?,
                         None => Pattern::Value(253),
                     },
                 }
@@ -548,15 +649,15 @@ impl TryFrom<Header> for ResolvedHeader {
                     .context("header choice \"arp\" requires an \"arp\" field")?;
                 Self::Arp {
                     operation: match v.operation {
-                        Some(p) => pattern::from_raw(p, |v: u16| Ok(v), true)?,
+                        Some(p) => pattern::from_raw(*p, |v: u16| Ok(v), true)?,
                         None => Pattern::Value(1),
                     },
                     sender_protocol_addr: match v.sender_protocol_addr {
-                        Some(p) => pattern::from_raw(p, parse_ipv4, true)?,
+                        Some(p) => pattern::from_raw(*p, parse_ipv4, true)?,
                         None => Pattern::Value(Ipv4Addr::UNSPECIFIED),
                     },
                     target_protocol_addr: match v.target_protocol_addr {
-                        Some(p) => pattern::from_raw(p, parse_ipv4, true)?,
+                        Some(p) => pattern::from_raw(*p, parse_ipv4, true)?,
                         None => Pattern::Value(Ipv4Addr::UNSPECIFIED),
                     },
                 }
@@ -1833,6 +1934,172 @@ mod tests {
             assert_eq!(parse_rate(choice, 1).unwrap(), smallest);
             let msg = parse_rate(choice, 0).expect_err(choice).to_string();
             assert_eq!(msg, format!("flow rate {choice} must be at least 1, got 0"));
+        }
+    }
+
+    #[test]
+    fn a_header_or_a_flow_without_settings_is_small() {
+        // A request can list a header in a few bytes, `{}`, so what one takes
+        // without settings must not grow with what its settings would take.
+        assert!(size_of::<Header>() <= 256, "{}", size_of::<Header>());
+        // The same goes for a flow.
+        assert!(size_of::<Flow>() <= 320, "{}", size_of::<Flow>());
+    }
+
+    #[test]
+    fn a_flow_keeps_one_header_more_than_it_can_have() {
+        for (sent, kept) in [(3, 3), (4, 4), (1000, 4)] {
+            let headers = vec![r#"{"choice":"ethernet"}"#; sent].join(",");
+            let text =
+                format!(r#"{{"name":"f1","tx_rx":{{"choice":"port"}},"packet":[{headers}]}}"#);
+            let flow: Flow = serde_json::from_str(&text).unwrap();
+            assert_eq!(flow.packet.len(), kept, "{sent}");
+        }
+    }
+
+    #[test]
+    fn a_device_is_returned_as_it_was_sent() {
+        let device = json!({"tx_names": ["d1"], "rx_names": [], "mode": null});
+        for (sent, returned) in [
+            (json!({"device": device}), device.clone()),
+            (json!({"device": null}), json!(null)),
+            (json!({}), json!(null)),
+        ] {
+            let tx_rx: TxRx = serde_json::from_value(sent.clone()).unwrap();
+            let got = serde_json::to_value(tx_rx).unwrap();
+            assert_eq!(got.get("device"), Some(&returned), "{sent}");
+        }
+    }
+
+    #[test]
+    fn a_device_of_more_than_16_kib_is_refused() {
+        let sent = json!({"device": "a".repeat(16 * 1024)});
+        let err = serde_json::from_value::<TxRx>(sent).unwrap_err();
+        assert!(err.to_string().contains("limit of 16384"), "{err}");
+    }
+
+    #[test]
+    fn a_capture_keeps_one_filter_more_than_it_can_have() {
+        for (sent, kept) in [(32, 32), (33, 33), (1000, 33)] {
+            let filters = vec![r#"{"choice":"ethernet"}"#; sent].join(",");
+            let text = format!(r#"{{"name":"c1","port_names":[],"filters":[{filters}]}}"#);
+            let capture: Capture = serde_json::from_str(&text).unwrap();
+            assert_eq!(capture.filters.len(), kept, "{sent}");
+        }
+    }
+
+    fn read_layer1(text: &str) -> serde_json::Result<Layer1> {
+        serde_json::from_str(text)
+    }
+
+    #[test]
+    fn unknown_layer1_settings_are_returned_as_they_were_sent() {
+        let sent = json!({
+            "name": "l1", "port_names": ["p1"], "speed": null,
+            "flow_control": {"choice": "ieee_802_1qbb", "list": [1, null, {"a": "\n"}]},
+            "ieee_media_defaults": false,
+        });
+        let entry = read_layer1(&sent.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(entry).unwrap(), sent);
+
+        let entry = read_layer1(r#"{"name":"l1","port_names":[],"mtu":null}"#).unwrap();
+        assert_eq!(entry.mtu, None);
+        assert!(entry.other.is_empty());
+    }
+
+    #[test]
+    fn a_layer1_setting_given_twice_keeps_the_last() {
+        let text = r#"{"name":"l1","speed":1,"port_names":[],"speed":{"a":2}}"#;
+        let returned = serde_json::to_value(read_layer1(text).unwrap()).unwrap();
+        assert_eq!(returned["speed"], json!({"a": 2}));
+    }
+
+    #[test]
+    fn a_layer1_entry_without_its_required_fields_or_with_them_twice_is_refused() {
+        for (text, expected) in [
+            (r#"{"port_names":[]}"#, "missing field `name`"),
+            (r#"{"name":"l1"}"#, "missing field `port_names`"),
+            (
+                r#"{"name":"l1","name":"l1","port_names":[]}"#,
+                "duplicate field `name`",
+            ),
+            (
+                r#"{"name":"l1","port_names":[],"port_names":[]}"#,
+                "duplicate field `port_names`",
+            ),
+            (
+                r#"{"name":"l1","port_names":[],"mtu":null,"mtu":1500}"#,
+                "duplicate field `mtu`",
+            ),
+            (r#"{"name":null,"port_names":[]}"#, "invalid type"),
+            (r#"{"name":"l1","port_names":null}"#, "invalid type"),
+            (r#"{"name":"l1","port_names":[1]}"#, "invalid type"),
+            (
+                r#"{"name":"l1","port_names":[],"mtu":"9000"}"#,
+                "invalid type",
+            ),
+            (r#"{"name":"l1","port_names":[],"mtu":-1}"#, "invalid value"),
+            (r#"null"#, "expected a layer1 object"),
+            (r#"[]"#, "expected a layer1 object"),
+            (r#"["l1",[]]"#, "expected a layer1 object"),
+        ] {
+            let err = read_layer1(text).expect_err(text).to_string();
+            assert!(err.contains(expected), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_layer1_setting_of_more_than_16_kib_is_refused() {
+        let speed = "a".repeat(16 * 1024);
+        let text = json!({"name": "l1", "port_names": [], "speed": speed}).to_string();
+        let err = read_layer1(&text).unwrap_err().to_string();
+        assert!(err.contains("limit of 16384"), "{err}");
+    }
+
+    #[test]
+    fn a_kept_value_that_is_refused_is_named_with_one_position() {
+        fn refusal<T: for<'de> Deserialize<'de>>(text: &str) -> String {
+            serde_json::from_str::<T>(text)
+                .err()
+                .expect("accepted")
+                .to_string()
+        }
+        // Too long while it is read, and only once it is written out.
+        let long = format!("\"{}\"", "a".repeat(16 * 1024));
+        let grown = format!("[{}1]", "1e15,".repeat(1000));
+        for value in [long, grown] {
+            for (field, msg) in [
+                (
+                    r#""metric_tags""#,
+                    refusal::<PatternU8>(&format!(r#"{{"metric_tags":[{value}]}}"#)),
+                ),
+                (
+                    r#""device""#,
+                    refusal::<TxRx>(&format!(r#"{{"device":{value}}}"#)),
+                ),
+                (
+                    r#""filters""#,
+                    refusal::<Capture>(&format!(
+                        r#"{{"name":"c1","port_names":[],"filters":[{value}]}}"#
+                    )),
+                ),
+                // The key is the client's, so it is escaped.
+                (
+                    r#""a\nb""#,
+                    refusal::<Layer1>(&format!(
+                        r#"{{"name":"l1","port_names":[],"a\nb":{value}}}"#
+                    )),
+                ),
+            ] {
+                let start = format!(
+                    "{field}: a JSON value is longer than the limit of 16384 bytes at line 1 column "
+                );
+                let column = msg.strip_prefix(&start);
+                assert!(
+                    column.is_some_and(|column| column.parse::<usize>().is_ok()),
+                    "{msg}"
+                );
+            }
         }
     }
 }
