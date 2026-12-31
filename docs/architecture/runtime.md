@@ -18,7 +18,7 @@ The API server runs on its own OS thread, not on a worker lcore.
 
 ## Data flow
 
-**Tx**: the frames of a stream or flow are built before the worker starts. The Tx worker takes as many as the pacer allows, up to 16, and passes them to `Port::send_frames`, which copies them into mbufs and polls until the NIC has accepted all of them. Streams or flows of one port are sent one after another: the worker is always on the first one that is neither finished, stopped, nor paused.
+**Tx**: the frames of a stream or flow are built before the worker starts, or before it is given a flow or a new size of one while it runs. The Tx worker takes as many as the pacer allows, up to 16, and passes them to `Port::send_frames`, which copies them into mbufs and polls until the NIC has accepted all of them. Streams or flows of one port are sent one after another: the worker is always on the first one that is neither finished, stopped, nor paused.
 
 **Rx**: the Rx worker polls `Port::recv_frames` without pause and counts what arrives. Payloads are not kept.
 
@@ -41,8 +41,9 @@ The daemon loop executes commands one at a time, which keeps every control call 
 
 - A port is an `Arc<RwLock<Port>>`. Sending and receiving both take the write lock for one burst, so the Tx and Rx workers of the same port take turns.
 - Workers are stopped through a `StopFlag`, which they check between bursts. SIGINT sets a process-wide flag that Tx and Rx workers and the daemon loop also check.
-- The flows of a running Tx worker are controlled through a `PatternQueue`. The daemon loop stops, pauses, resumes, and adds flows while it holds the lock of the queue, so that the worker sees all changes of one request at once. It then sets a flag, which the worker checks between bursts. Only when the flag is set, or when it is done with a flow, does the worker take the lock and choose the flow to send again. It is not restarted, and it keeps the position of every flow. While it is not on a flow, the pacer of that flow accrues no credit.
+- The flows of a running Tx worker are controlled through a `PatternQueue`. The daemon loop stops, pauses, resumes, changes, and adds flows while it holds the lock of the queue, so that the worker sees all changes of one request at once. It then sets a flag, which the worker checks between bursts. Only when the flag is set, or when it is done with a flow, does the worker take the lock and choose the flow to send again. It is not restarted, and it keeps the position of every flow. While it is not on a flow, the pacer of that flow accrues no credit.
 - The worker holds the lock of a flow's frames while it is on that flow. To stop a flow, the daemon loop takes that lock to wait until the worker has left the flow, then frees the frames, which no longer count toward the memory limit.
+- The rate of a flow is behind the same lock as its frames. To change either while the flow runs, the daemon loop holds the lock of the queue, sets the flag so that the worker leaves the flow, and then replaces them. The old frames are freed by the daemon loop, not by the worker. The pacer starts at the new rate with neither credit nor debt, but the time limit and the gaps of the flow go on.
 - While all unfinished flows are paused, the worker stays on its lcore and spins. It does not end while any flow is paused, even one that has just finished: that flow would then count as stopped, and a resume would send it again. A failure to send is the exception: it ends the worker with all its flows.
 - A Tx worker closes its queue in the same step in which it decides that all flows are done. Flows can no longer be added then, so the daemon loop starts a new worker for them.
 - The capture worker has no flag. It finishes once the capture is detached from the port and the queue is empty.

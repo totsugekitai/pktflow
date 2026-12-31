@@ -31,11 +31,11 @@ pktflow is one process with two modes. One-shot mode sends the streams of a conf
 | `src/backend/dpdk/` | The DPDK implementation: EAL, lcores, ports, queues, mempools, mbufs, captures |
 | `src/backend/dpdk/adapter/` | C wrapper around DPDK. `dpdk_api.h` is the only header Rust sees |
 | `src/daemon/mod.rs` | The daemon loop: owns ports, flows, and captures, and executes commands one at a time |
-| `src/daemon/ports.rs`, `flows.rs`, `memory.rs` | Decisions of the daemon loop as code that does not touch DPDK and can be unit tested |
+| `src/daemon/ports.rs`, `flows.rs`, `patch.rs`, `memory.rs` | Decisions of the daemon loop as code that does not touch DPDK and can be unit tested |
 | `src/daemon/api.rs` | OTG endpoints: turns requests into commands and replies into responses |
 | `src/daemon/access.rs` | Decides from the headers of a request whether the API accepts it |
 | `src/daemon/http.rs` | HTTP transport: connections, limits, timeouts, shutdown |
-| `src/daemon/otg/` | OTG data model, header field patterns, frame sizes, expansion of flows into frames, and capture settings |
+| `src/daemon/otg/` | OTG data model, header field patterns, frame sizes, expansion of flows into frames, capture settings, and requests that change some flows |
 
 ## Dependency rules
 

@@ -5,7 +5,8 @@
 //! `{"choice": "x", "x": {...}}` shape OTG uses for tagged unions
 //! (modeled as a `choice: String` plus one `Option<T>` per variant,
 //! since only one is ever populated). The capture request takes its
-//! `choice`s as `Option`s, whose defaults are in `capture.rs`.
+//! `choice`s as `Option`s, whose defaults are in `capture.rs`, and so do the
+//! `PATCH` requests, where `patch.rs` requires them.
 //!
 //! [`Config`] is stored verbatim (it round-trips through `GET /config`
 //! unchanged); everything that is actually *executed* is converted,
@@ -58,12 +59,15 @@ pub struct Layer1 {
 impl Config {
     /// What of the config is accepted but ignored, one message each.
     pub fn warnings(&self) -> Vec<String> {
-        self.flows
-            .iter()
-            .flat_map(Flow::warnings)
+        flow_warnings(&self.flows)
             .chain(self.layer1.iter().filter_map(Layer1::warning))
             .collect()
     }
+}
+
+/// What of the `flows` is accepted but ignored, one message each.
+pub fn flow_warnings(flows: &[Flow]) -> impl Iterator<Item = String> {
+    flows.iter().flat_map(Flow::warnings)
 }
 
 /// The OTG default of the `gap` of a duration, in bytes.
@@ -917,6 +921,39 @@ impl TryFrom<Duration> for DurationSpec {
 }
 
 // ---------------------------------------------------------------------
+// Config.Update, Config.Append and Config.Delete (validated in `patch.rs`)
+// ---------------------------------------------------------------------
+
+/// `Config.Update`, the body of `PATCH /config`.
+#[derive(Debug, Deserialize)]
+pub struct ConfigUpdate {
+    pub choice: Option<String>,
+    pub flows: Option<ConfigUpdateFlows>,
+}
+
+/// `Flows.Update`.
+#[derive(Debug, Deserialize)]
+pub struct ConfigUpdateFlows {
+    // An omitted list is refused like an empty one.
+    #[serde(default)]
+    pub property_names: Vec<String>,
+    pub flows: Vec<Flow>,
+}
+
+/// One entry of the array that is the body of an append or a delete.
+#[derive(Debug, Deserialize)]
+pub struct ConfigResources<T> {
+    pub choice: Option<String>,
+    pub flows: Option<Vec<T>>,
+}
+
+/// `Config.AppendResources`, of which `Config.Append` is an array.
+pub type ConfigAppendResources = ConfigResources<Flow>;
+
+/// `Config.DeleteResources`, of which `Config.Delete` is an array.
+pub type ConfigDeleteResources = ConfigResources<String>;
+
+// ---------------------------------------------------------------------
 // Control.State
 // ---------------------------------------------------------------------
 
@@ -1211,6 +1248,28 @@ mod tests {
             name: "p1".into(),
             location: location.into(),
         }
+    }
+
+    #[test]
+    fn the_warnings_of_flows_are_those_a_config_with_them_has() {
+        let flow = |name: &str, gap: u32| {
+            json!({
+                "name": name,
+                "tx_rx": {"choice": "port", "port": {"tx_name": "p1"}},
+                "duration": {"choice": "continuous", "continuous": {"gap": gap}},
+            })
+        };
+        let flows = json!([flow("a", 20), flow("b", 12), flow("c", 0)]);
+
+        let warnings: Vec<String> =
+            flow_warnings(&serde_json::from_value::<Vec<Flow>>(flows.clone()).unwrap()).collect();
+
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let config = json!({"flows": flows});
+        assert_eq!(
+            warnings,
+            serde_json::from_value::<Config>(config).unwrap().warnings()
+        );
     }
 
     #[test]

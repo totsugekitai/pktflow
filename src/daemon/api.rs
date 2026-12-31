@@ -10,6 +10,10 @@
 //! open-traffic-generator/models for the full schema):
 //! - `POST /config`               sets the whole configuration
 //! - `GET  /config`               returns the current configuration
+//! - `PATCH /config`              updates the rate and/or size of flows,
+//!   also of transmitting ones
+//! - `PATCH /config/append`       adds flows
+//! - `PATCH /config/delete`       removes flows
 //! - `POST /control/state`        `choice`: `port` (`link`/`capture`)
 //!   or `traffic` (`flow_transmit`)
 //! - `POST /monitor/metrics`      `choice`: `port` or `flow`
@@ -17,9 +21,8 @@
 //!   running) and returns the capture file, or a slice of it
 //! - `GET  /capabilities/version`
 //!
-//! `PATCH /config` (update/append/delete), `POST /control/action`,
-//! `POST /monitor/states` and `protocol` control state are not
-//! implemented; see `docs/specs/daemon-api.md`.
+//! `POST /control/action`, `POST /monitor/states` and `protocol` control
+//! state are not implemented; see `docs/specs/daemon-api.md`.
 
 use std::{
     fs::File,
@@ -46,9 +49,10 @@ use crate::{
         otg::{
             capture::{CaptureQuery, Packets},
             model::{
-                CaptureRequest, Config, ControlAction, ControlState, ErrorBody, MetricsRequest,
-                MetricsSelector, Warning,
+                CaptureRequest, Config, ConfigAppendResources, ConfigDeleteResources, ConfigUpdate,
+                ControlAction, ControlState, ErrorBody, MetricsRequest, MetricsSelector, Warning,
             },
+            patch::{FlowsAppend, FlowsDelete, FlowsUpdate},
         },
     },
     worker::StopFlag,
@@ -215,6 +219,24 @@ fn route(method: &Method, segments: &[&str], body: &str) -> Result<Command, ApiE
             Ok(Command::SetConfig(config))
         }
         (&Method::GET, ["config"]) => Ok(Command::GetConfig),
+        (&Method::PATCH, ["config"]) => {
+            let req: ConfigUpdate = parse_body(body)?;
+            let update =
+                FlowsUpdate::try_from(req).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+            Ok(Command::UpdateConfig(update))
+        }
+        (&Method::PATCH, ["config", "append"]) => {
+            let entries: Vec<ConfigAppendResources> = parse_body(body)?;
+            let append = FlowsAppend::try_from(entries)
+                .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+            Ok(Command::AppendConfig(append))
+        }
+        (&Method::PATCH, ["config", "delete"]) => {
+            let entries: Vec<ConfigDeleteResources> = parse_body(body)?;
+            let delete = FlowsDelete::try_from(entries)
+                .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+            Ok(Command::DeleteConfig(delete))
+        }
         (&Method::POST, ["control", "state"]) => {
             let state: ControlState = parse_body(body)?;
             let action = ControlAction::try_from(state)
@@ -360,7 +382,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::daemon::otg::model::TransmitState;
+    use crate::daemon::otg::{model::TransmitState, patch::FlowsDelete};
 
     /// Generous bound for anything that must not block.
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1351,6 +1373,62 @@ mod tests {
             .expect("400");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("count 0"), "{}", err.message);
+    }
+
+    #[test]
+    fn routes_patch_config() {
+        let body = r#"{"choice": "flows", "flows": {"property_names": ["size"], "flows": []}}"#;
+        let cmd =
+            route(&Method::PATCH, &["config"], body).unwrap_or_else(|e| panic!("{}", e.message));
+        let Command::UpdateConfig(update) = cmd else {
+            panic!("expected UpdateConfig");
+        };
+        assert!(update.properties.size && !update.properties.rate);
+    }
+
+    #[test]
+    fn routes_patch_config_append_and_delete() {
+        let body = r#"[{"choice": "flows", "flows": []}]"#;
+        let cmd = route(&Method::PATCH, &["config", "append"], body)
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(matches!(cmd, Command::AppendConfig(_)));
+
+        let body = r#"[{"choice": "flows", "flows": ["f1"]}]"#;
+        let cmd = route(&Method::PATCH, &["config", "delete"], body)
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let Command::DeleteConfig(FlowsDelete(names)) = cmd else {
+            panic!("expected DeleteConfig");
+        };
+        assert_eq!(names, ["f1"]);
+    }
+
+    #[test]
+    fn an_invalid_patch_request_is_refused_by_the_route() {
+        for (segments, body) in [
+            (&["config"][..], r#"{"choice": "protocols"}"#),
+            (&["config", "append"][..], r#"[{"choice": "protocols"}]"#),
+            (&["config", "delete"][..], r#"[{"choice": "protocols"}]"#),
+        ] {
+            let err = route(&Method::PATCH, segments, body).err().expect("400");
+
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{segments:?}");
+            assert!(
+                err.message.contains("protocols"),
+                "{segments:?}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn append_and_delete_take_only_patch() {
+        for segments in [["config", "append"], ["config", "delete"]] {
+            for method in [Method::GET, Method::POST, Method::PUT, Method::DELETE] {
+                let err = route(&method, &segments, "[]").err().expect("404");
+
+                assert_eq!(err.status, StatusCode::NOT_FOUND, "{method} {segments:?}");
+            }
+        }
     }
 
     #[test]
