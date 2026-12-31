@@ -8,6 +8,8 @@
 //! Ports are configured declaratively (`POST /config`): once added, a
 //! port immediately starts its link and an Rx worker that runs for as
 //! long as the port exists (needed for capture and future Rx metrics).
+//! Flows can also be changed one by one (the `PATCH /config` endpoints),
+//! including the rate and size of those that are transmitting.
 //! Only Tx (`traffic.flow_transmit`) and capture (`port.capture`) are
 //! separately start/stoppable, matching the OTG control model.
 
@@ -17,6 +19,7 @@ mod flows;
 mod http;
 mod memory;
 mod otg;
+mod patch;
 mod ports;
 
 use std::{
@@ -44,12 +47,15 @@ use crate::{
         flows::{
             PortStart, Resources, RunningFlows, WorkerFlows, check_running_flows, flow_transmit,
             paused_flows, plan_resume, plan_start, plan_stop, resolve_names, resume_workers,
+            update_workers,
         },
         otg::{
             capture::{CaptureQuery, Packets},
             flow::FlowConfig,
             model,
+            patch::{FlowsAppend, FlowsDelete, FlowsUpdate},
         },
+        patch::PlannedUpdate,
         ports::{CurrentPort, PortOps, apply_plan, plan_ports},
     },
     signal,
@@ -77,6 +83,9 @@ struct Request {
 enum Command {
     SetConfig(model::Config),
     GetConfig,
+    UpdateConfig(FlowsUpdate),
+    AppendConfig(FlowsAppend),
+    DeleteConfig(FlowsDelete),
     SetControlState(model::ControlAction),
     GetMetrics(model::MetricsSelector),
     GetCapture(CaptureQuery),
@@ -194,6 +203,11 @@ impl PortEntry {
 struct RateHistory(HashMap<String, (Instant, [u64; 4])>);
 
 impl RateHistory {
+    /// Drops the snapshot of `key`, so that it starts anew.
+    fn forget(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+
     fn rates(&mut self, key: &str, values: [u64; 4]) -> [f64; 4] {
         let now = Instant::now();
         let rates = match self.0.get(key) {
@@ -338,8 +352,8 @@ fn validate_ports(
     Ok(new_ports)
 }
 
-/// Parses and validates the flows of a `POST /config` request against its
-/// `ports`, keyed by flow name.
+/// Parses and validates `flows`, those of a `POST /config` request or those
+/// appended or updated by a `PATCH`, against the `ports`, keyed by flow name.
 fn validate_flows(
     flows: &[model::Flow],
     ports: &HashMap<String, PortConfig>,
@@ -537,13 +551,14 @@ struct Daemon {
     layer1: Vec<model::Layer1>,
     /// Per-flow Tx counters, keyed by flow name. Persist across
     /// start/stop cycles like port counters do, except a `start`
-    /// resets the counters of the flows it (re)starts.
+    /// resets the counters of the flows it (re)starts. Those of a flow that
+    /// `PATCH /config/delete` deletes are removed.
     flow_counters: HashMap<String, Arc<PortCounters>>,
     port_rates: RateHistory,
     flow_rates: RateHistory,
     /// Most bytes the frame tables of all running flows may take. While a
-    /// port's flows are being restarted the old and new tables coexist, so up
-    /// to twice this may be used briefly.
+    /// port's flows are being restarted, or flows are being updated, the old
+    /// and new tables coexist, so up to twice this may be used briefly.
     flow_table_limit: u64,
     pcap_dir: PathBuf,
 }
@@ -557,6 +572,9 @@ impl Daemon {
         match cmd {
             Command::SetConfig(config) => self.set_config(backend, config),
             Command::GetConfig => Ok(self.get_config()),
+            Command::UpdateConfig(update) => self.update_config(update, &self.port_configs()),
+            Command::AppendConfig(append) => self.append_config(append, &self.port_configs()),
+            Command::DeleteConfig(delete) => self.delete_config(delete),
             Command::SetControlState(action) => self.set_control_state(backend, action),
             Command::GetMetrics(selector) => self.get_metrics(selector),
             Command::GetCapture(req) => self.get_capture(backend, req),
@@ -630,6 +648,73 @@ impl Daemon {
         }
         self.layer1 = config.layer1;
         Ok(Reply::Warnings(warnings))
+    }
+
+    // -------------------------------------------------------------
+    // PATCH /config, /config/append and /config/delete
+    // -------------------------------------------------------------
+
+    /// `ports` are the settings of the configured ports.
+    fn update_config(
+        &mut self,
+        update: FlowsUpdate,
+        ports: &HashMap<String, PortConfig>,
+    ) -> Result<Reply> {
+        // Everything that can fail is done here, before any change.
+        let PlannedUpdate {
+            flows: new_flows,
+            workers: plan,
+        } = patch::plan_config_update(
+            &self.flows,
+            &update,
+            ports,
+            &running_flows(&self.ports),
+            &Resources {
+                table_bytes: self.flow_table_limit,
+                link_speed: &|port| link_speed(&self.ports, port),
+            },
+        )?;
+        let workers = self
+            .ports
+            .iter_mut()
+            .filter_map(|(name, e)| Some((name.as_str(), &mut e.tx.as_mut()?.flows)));
+        for (port, flows) in update_workers(workers, plan)? {
+            info!("Tx updated on port {port:?} for flows {flows:?}.");
+        }
+        self.flows = new_flows;
+        Ok(Reply::Empty)
+    }
+
+    /// `ports` are the settings of the configured ports.
+    fn append_config(
+        &mut self,
+        FlowsAppend(added): FlowsAppend,
+        ports: &HashMap<String, PortConfig>,
+    ) -> Result<Reply> {
+        let new_flows = patch::append_flows(&self.flows, &added, ports)?;
+        let warnings: Vec<String> = model::flow_warnings(&added).collect();
+        self.flows = new_flows;
+        for warning in &warnings {
+            warn!("{warning}");
+        }
+        Ok(Reply::Warnings(warnings))
+    }
+
+    fn delete_config(&mut self, FlowsDelete(names): FlowsDelete) -> Result<Reply> {
+        let new_flows = patch::delete_flows(&self.flows, &names, &running_flows(&self.ports))?;
+        self.flows = new_flows;
+        for name in &names {
+            self.flow_counters.remove(name);
+            self.flow_rates.forget(name);
+        }
+        Ok(Reply::Empty)
+    }
+
+    fn port_configs(&self) -> HashMap<String, PortConfig> {
+        self.ports
+            .iter()
+            .map(|(name, e)| (name.clone(), e.location.clone()))
+            .collect()
     }
 
     // -------------------------------------------------------------
@@ -1009,12 +1094,135 @@ mod tests {
     use std::{io::Read, os::unix::fs::PermissionsExt};
 
     use super::*;
+    use crate::daemon::otg::patch::Properties;
 
     fn port(name: &str, location: &str) -> model::Port {
         model::Port {
             name: name.into(),
             location: location.into(),
         }
+    }
+
+    /// A daemon without ports that stores `flows`.
+    fn daemon_with(flows: &[model::Flow]) -> Daemon {
+        Daemon {
+            ports: HashMap::new(),
+            flows: flows.iter().map(|f| (f.name.clone(), f.clone())).collect(),
+            captures: HashMap::new(),
+            layer1: Vec::new(),
+            flow_counters: HashMap::new(),
+            port_rates: RateHistory::default(),
+            flow_rates: RateHistory::default(),
+            flow_table_limit: u64::MAX,
+            pcap_dir: PathBuf::new(),
+        }
+    }
+
+    /// The names of the stored flows, of those with counters and of those with
+    /// a rate history, each sorted.
+    fn kept(daemon: &Daemon) -> [Vec<String>; 3] {
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        [
+            sorted(daemon.flows.keys().cloned().collect()),
+            sorted(daemon.flow_counters.keys().cloned().collect()),
+            sorted(daemon.flow_rates.0.keys().cloned().collect()),
+        ]
+    }
+
+    #[test]
+    fn a_delete_removes_the_flows_and_their_metrics_or_nothing() {
+        let mut daemon = daemon_with(&[flow_between("a", "p1", &[]), flow_between("b", "p1", &[])]);
+        for name in ["a", "b"] {
+            daemon
+                .flow_counters
+                .insert(name.to_string(), Arc::default());
+            daemon.flow_rates.rates(name, [1; 4]);
+        }
+        let delete = |names: &[&str]| FlowsDelete(names.iter().map(|n| n.to_string()).collect());
+
+        assert!(daemon.delete_config(delete(&["a", "x"])).is_err());
+        assert_eq!(kept(&daemon), [["a", "b"]; 3]);
+
+        daemon.delete_config(delete(&["a"])).unwrap();
+        assert_eq!(kept(&daemon), [["b"]; 3]);
+    }
+
+    /// [`flow_between`] "p1" and no other, at `pps` and with `gap` bytes
+    /// between frames, which is ignored with a warning unless it is 12.
+    fn flow_at(name: &str, pps: u64, gap: u32) -> model::Flow {
+        let mut flow = flow_between(name, "p1", &[]);
+        flow.rate = serde_json::from_value(serde_json::json!({"pps": pps})).unwrap();
+        flow.duration =
+            serde_json::from_value(serde_json::json!({"continuous": {"gap": gap}})).unwrap();
+        flow
+    }
+
+    fn stored(flows: &[model::Flow]) -> HashMap<String, model::Flow> {
+        flows.iter().map(|f| (f.name.clone(), f.clone())).collect()
+    }
+
+    #[test]
+    fn an_update_stores_the_new_flows_or_changes_nothing() {
+        let before = [flow_at("a", 1, 12), flow_at("b", 2, 12)];
+        let mut daemon = daemon_with(&before);
+        let update = |flows: Vec<model::Flow>| FlowsUpdate {
+            properties: Properties {
+                rate: true,
+                size: false,
+            },
+            flows,
+        };
+
+        let bad = update(vec![flow_at("a", 7, 12), flow_at("x", 7, 12)]);
+        assert!(daemon.update_config(bad, &two_ports()).is_err());
+        assert_eq!(daemon.flows, stored(&before));
+
+        let good = update(vec![flow_at("a", 7, 12)]);
+        daemon.update_config(good, &two_ports()).unwrap();
+        assert_eq!(
+            daemon.flows,
+            stored(&[flow_at("a", 7, 12), flow_at("b", 2, 12)])
+        );
+    }
+
+    #[test]
+    fn an_append_stores_the_new_flows_or_changes_nothing() {
+        let before = [flow_at("a", 1, 20)];
+        let mut daemon = daemon_with(&before);
+        let append = |flows: &[model::Flow]| FlowsAppend(flows.to_vec());
+
+        let bad = append(&[flow_at("b", 1, 20), flow_at("a", 1, 20)]);
+        assert!(daemon.append_config(bad, &two_ports()).is_err());
+        assert_eq!(daemon.flows, stored(&before));
+
+        let added = [flow_at("b", 2, 20), flow_at("c", 3, 12)];
+        let reply = daemon.append_config(append(&added), &two_ports()).unwrap();
+
+        let Reply::Warnings(warnings) = reply else {
+            panic!("expected warnings");
+        };
+        // Not those of the flow stored before.
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("flow \"b\""), "{warnings:?}");
+        assert_eq!(
+            daemon.flows,
+            stored(&[before[0].clone(), added[0].clone(), added[1].clone()])
+        );
+    }
+
+    #[test]
+    fn a_forgotten_rate_history_starts_anew() {
+        let mut history = RateHistory::default();
+        history.rates("a", [10; 4]);
+        history.rates("b", [10; 4]);
+
+        history.forget("a");
+
+        assert!(!history.0.contains_key("a"));
+        assert!(history.0.contains_key("b"));
     }
 
     #[test]

@@ -34,7 +34,8 @@ struct Pacer {
     /// Target rate; `None` disables pacing.
     rate: Option<Rate>,
     start: Instant,
-    /// Units of the rate used up by the frames granted.
+    /// Units of the rate that no longer count as credit: those of the frames
+    /// granted and, after a rate change, what had accrued by then.
     sent: u128,
     /// Nothing is granted before this, the end of a gap between bursts.
     held_until: Option<Instant>,
@@ -124,6 +125,19 @@ impl Pacer {
         (granted, over)
     }
 
+    /// Changes the rate at `now`, without a backlog or a debt at the new one,
+    /// which starts after a gap if the pattern is held in one. The start stays,
+    /// because the time limit and the gap depend on it.
+    fn set_rate(&mut self, rate: Option<Rate>, now: Instant) {
+        if rate == self.rate {
+            return;
+        }
+        self.rate = rate;
+        let from = self.held_until.map_or(now, |until| now.max(until));
+        let elapsed = from.saturating_duration_since(self.start);
+        self.sent = rate.map_or(0, |rate| credit(elapsed, rate.units_per_second(), 0));
+    }
+
     /// Takes `away`, time the pattern was not being sent, out of the time that
     /// accrues credit.
     fn skip(&mut self, away: Duration) {
@@ -148,17 +162,24 @@ pub enum TxCount {
     Continuous,
 }
 
-/// The frames of a pattern: locked by the worker for as long as it is on the
-/// pattern, `None` once they are freed.
-type FrameTable = Arc<Mutex<Option<Vec<Vec<u8>>>>>;
+/// What a pattern sends.
+#[derive(Debug)]
+struct PatternTable {
+    frames: Vec<Vec<u8>>,
+    rate: Option<Rate>,
+}
+
+/// The table of a pattern: locked by the worker for as long as it is on the
+/// pattern, `None` once it is freed.
+type SharedTable = Arc<Mutex<Option<PatternTable>>>;
 
 /// The handle through which another thread controls one pattern of a worker.
-/// It shares the frame table of the pattern.
+/// It shares the table of the pattern.
 #[derive(Debug, Clone)]
 pub struct PatternHandle {
     stop: StopFlag,
     pause: PauseFlag,
-    frames: FrameTable,
+    table: SharedTable,
 }
 
 impl PatternHandle {
@@ -170,13 +191,19 @@ impl PatternHandle {
     fn signal(&self) -> SignaledStop {
         self.stop.signal();
         SignaledStop {
-            frames: self.frames.clone(),
+            table: self.table.clone(),
         }
     }
 
     #[cfg(test)]
     pub fn frame_count(&self) -> usize {
-        self.frames.lock().unwrap().as_ref().map_or(0, Vec::len)
+        let table = self.table.lock().unwrap();
+        table.as_ref().map_or(0, |table| table.frames.len())
+    }
+
+    #[cfg(test)]
+    pub fn rate(&self) -> Option<Rate> {
+        self.table.lock().unwrap().as_ref().unwrap().rate
     }
 
     #[cfg(test)]
@@ -184,10 +211,10 @@ impl PatternHandle {
         self.stop.is_signaled()
     }
 
-    /// Locks the frame table as the worker does while on the pattern.
+    /// Locks the table as the worker does while on the pattern.
     #[cfg(test)]
     pub fn hold(&self) -> impl Drop + '_ {
-        self.frames.lock().unwrap()
+        self.table.lock().unwrap()
     }
 }
 
@@ -197,7 +224,8 @@ pub struct PatternQueue(Arc<QueueShared>);
 
 struct QueueShared {
     state: Mutex<QueueState>,
-    /// Set after a change, telling the worker to select again. The worker
+    /// Set after a change, and by [`QueueChange::update`] already before it
+    /// changes anything, telling the worker to select again. The worker
     /// reads it while sending without taking the lock: locking for every
     /// burst could starve the controller.
     changed: AtomicBool,
@@ -233,6 +261,7 @@ impl PatternQueue {
             changed: &self.0.changed,
             #[cfg(test)]
             change_count: &self.0.change_count,
+            replaced: Vec::new(),
         }
     }
 
@@ -287,12 +316,22 @@ impl PatternQueue {
     }
 }
 
+/// What [`QueueChange::update`] changes of a pattern; `None` stays as it is.
+#[derive(Debug)]
+pub struct PatternUpdate {
+    pub frames: Option<Vec<Vec<u8>>>,
+    pub rate: Option<Option<Rate>>,
+}
+
 /// A change in progress, which ends when this is dropped.
 pub struct QueueChange<'a> {
     state: MutexGuard<'a, QueueState>,
     changed: &'a AtomicBool,
     #[cfg(test)]
     change_count: &'a std::sync::atomic::AtomicUsize,
+    /// Frames that updates replaced. Freeing them takes time, so they are kept
+    /// until after `state`, and with it the lock, is dropped.
+    replaced: Vec<Vec<Vec<u8>>>,
 }
 
 impl Drop for QueueChange<'_> {
@@ -308,6 +347,26 @@ impl QueueChange<'_> {
     /// Requests the stop of `pattern`, without waiting for the worker.
     pub fn stop(&mut self, pattern: &PatternHandle) -> SignaledStop {
         pattern.signal()
+    }
+
+    /// Changes what `pattern` sends, keeping its position in the cycle, and
+    /// waits until the worker has left it to do so. A pattern whose table is
+    /// freed is left alone.
+    pub fn update(&mut self, pattern: &PatternHandle, update: PatternUpdate) {
+        // First, or a worker on the pattern would not leave it, and the lock of
+        // the table would never be free.
+        self.changed.store(true, Ordering::Release);
+        let mut table = pattern.table.lock().unwrap();
+        let Some(table) = table.as_mut() else {
+            return;
+        };
+        if let Some(frames) = update.frames {
+            self.replaced
+                .push(std::mem::replace(&mut table.frames, frames));
+        }
+        if let Some(rate) = update.rate {
+            table.rate = rate;
+        }
     }
 
     /// Adds `patterns` last in the sending order. Hands them back if the
@@ -335,7 +394,7 @@ impl QueueChange<'_> {
 
 /// A pattern whose stop has been requested with [`QueueChange::stop`].
 pub struct SignaledStop {
-    frames: FrameTable,
+    table: SharedTable,
 }
 
 impl SignaledStop {
@@ -343,9 +402,9 @@ impl SignaledStop {
     /// Afterwards no frame of the pattern is sent and none of its counters
     /// change.
     pub fn wait_and_free(self) {
-        let frames = self.frames.lock().unwrap().take();
+        let table = self.table.lock().unwrap().take();
         // Freeing a large table takes time, so not under the lock.
-        drop(frames);
+        drop(table);
     }
 }
 
@@ -380,12 +439,7 @@ fn next_frames(frames: &[Vec<u8>], handed_over: u64, n: usize) -> impl Iterator<
 /// daemon mode; the frames of its table may differ in length.
 #[derive(Debug)]
 pub struct TxPattern {
-    /// Number of frames in the cycle. Kept for the log of the worker, which
-    /// can read it without the lock of the frame table and after the frames
-    /// are freed.
-    period: usize,
     count: TxCount,
-    rate: Option<Rate>,
     burst: Option<Burst>,
     /// Per-flow counters, kept alongside the port-wide counters the
     /// `TxWorker` already updates. Only used in daemon mode, where OTG
@@ -421,15 +475,13 @@ impl TxPattern {
         flow_counters: Option<Arc<PortCounters>>,
     ) -> Self {
         Self {
-            period: frames.len(),
             count,
-            rate,
             burst: None,
             flow_counters,
             handle: PatternHandle {
                 stop: StopFlag::new(),
                 pause: PauseFlag::new(),
-                frames: Arc::new(Mutex::new(Some(frames))),
+                table: Arc::new(Mutex::new(Some(PatternTable { frames, rate }))),
             },
         }
     }
@@ -454,7 +506,12 @@ impl TxPattern {
 
     #[cfg(test)]
     pub fn rate(&self) -> Option<Rate> {
-        self.rate
+        self.handle.table.lock().unwrap().as_ref().unwrap().rate
+    }
+
+    #[cfg(test)]
+    fn set_rate(&mut self, rate: Option<Rate>) {
+        self.handle.table.lock().unwrap().as_mut().unwrap().rate = rate;
     }
 
     #[cfg(test)]
@@ -470,7 +527,7 @@ impl TxPattern {
 
     #[cfg(test)]
     pub fn frame_at(&self, i: usize) -> Vec<u8> {
-        self.handle.frames.lock().unwrap().as_ref().unwrap()[i].clone()
+        self.handle.table.lock().unwrap().as_ref().unwrap().frames[i].clone()
     }
 }
 
@@ -539,15 +596,23 @@ struct Entry {
 
 impl Entry {
     fn new(number: usize, pattern: TxPattern) -> Self {
+        // A pattern stopped before it is taken may have been freed already.
+        let (period, rate) = pattern
+            .handle
+            .table
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or((0, None), |table| (table.frames.len(), table.rate));
         trace!(
-            "Tx pattern #{number}: {:?}, period {}.",
-            pattern.count, pattern.period
+            "Tx pattern #{number}: {:?}, period {period}.",
+            pattern.count
         );
         Self {
             number,
             away_since: Instant::now(),
             progress: Progress::new(pattern.count),
-            pacer: Pacer::new(pattern.rate),
+            pacer: Pacer::new(rate),
             pattern,
         }
     }
@@ -660,12 +725,15 @@ impl<P: Port> TxWorker<P> {
         } = entry;
         // Held until this returns, which `SignaledStop::wait_and_free` waits
         // for.
-        let table = pattern.handle.frames.lock().unwrap();
-        let Some(frames) = table.as_deref() else {
+        let table = pattern.handle.table.lock().unwrap();
+        let Some(PatternTable { frames, rate }) = table.as_ref() else {
             return Ok(Outcome::Stopped);
         };
         // Or the frames of the time away would go out in a burst.
         pacer.skip(away_since.elapsed());
+        // An update may have changed it. After the skip, so that the time away
+        // does not count here either.
+        pacer.set_rate(*rate, Instant::now());
         let outcome = loop {
             if progress.is_complete() {
                 break Outcome::Completed;
@@ -886,7 +954,8 @@ mod tests {
     }
 
     fn frames_of(pattern: &TxPattern) -> Vec<Vec<u8>> {
-        pattern.handle.frames.lock().unwrap().clone().unwrap()
+        let table = pattern.handle.table.lock().unwrap();
+        table.as_ref().unwrap().frames.clone()
     }
 
     /// An interrupted check that turns true after `calls` calls, so that a
@@ -955,7 +1024,7 @@ mod tests {
     fn nothing_is_handed_over_before_the_rate_allows_it() {
         let worker = worker(BURST_LEN);
         let mut pattern = three_frames(TxCount::Fixed(20), Arc::new(PortCounters::new()));
-        pattern.rate = Some(Rate::Pps(1));
+        pattern.set_rate(Some(Rate::Pps(1)));
         let mut total = 0;
 
         let outcome = worker
@@ -975,7 +1044,7 @@ mod tests {
     fn a_bit_rate_counts_the_bits_of_each_frame() {
         // Three frames of 60 bytes: 480 bits each.
         let mut pattern = three_frames(TxCount::Continuous, Arc::new(PortCounters::new()));
-        pattern.rate = Some(Rate::Bps(48_000));
+        pattern.set_rate(Some(Rate::Bps(48_000)));
 
         let lens = [60; 200].into_iter();
         assert_eq!(Entry::new(0, pattern).pacer.grant_at(secs(1), lens), 100);
@@ -986,7 +1055,7 @@ mod tests {
     fn timed_entry(rate: Option<Rate>, sent_for: Duration, frames_sent: u128) -> Entry {
         let limit = TxCount::Time(secs(10));
         let mut pattern = three_frames(limit, Arc::new(PortCounters::new()));
-        pattern.rate = rate;
+        pattern.set_rate(rate);
         let mut entry = Entry::new(0, pattern);
         entry.pacer.start = entry.pacer.start.checked_sub(sent_for).unwrap();
         entry.pacer.sent = frames_sent;
@@ -1062,7 +1131,7 @@ mod tests {
     fn a_time_limit_passes_while_the_pattern_is_sent() {
         let limit = TxCount::Time(Duration::from_millis(50));
         let mut pattern = three_frames(limit, Arc::new(PortCounters::new()));
-        pattern.rate = Some(Rate::Pps(100));
+        pattern.set_rate(Some(Rate::Pps(100)));
         let worker = worker(BURST_LEN);
         let deadline = Instant::now() + secs(5);
         let mut total = 0;
@@ -1082,7 +1151,7 @@ mod tests {
         let frames = [100, 300, 1000].map(|len| vec![0; len]).to_vec();
         let mut pattern = TxPattern::cycle(frames, TxCount::Continuous, None, Arc::default());
         // 1 byte a second, so that the time the test takes adds no frame.
-        pattern.rate = Some(Rate::Bps(8));
+        pattern.set_rate(Some(Rate::Bps(8)));
         let mut entry = Entry::new(0, pattern);
         let worker = worker(BURST_LEN);
 
@@ -1330,7 +1399,7 @@ mod tests {
         let flow_counters = Arc::new(PortCounters::new());
         let mut pattern = three_frames(TxCount::Continuous, flow_counters.clone());
         // Keeps a worker that ignores the stop from filling the memory.
-        pattern.rate = Some(Rate::Pps(10_000));
+        pattern.set_rate(Some(Rate::Pps(10_000)));
         let stop = pattern.handle();
         let worker = worker_of(BURST_LEN, vec![pattern]);
         let (started, start) = mpsc::channel();
@@ -1363,7 +1432,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the worker did not leave the pattern");
 
-        assert!(stop.frames.lock().unwrap().is_none());
+        assert!(stop.table.lock().unwrap().is_none());
         std::thread::sleep(Duration::from_millis(50));
         let offered = port.read().unwrap().offered.len() as u64;
         assert!(offered > 0);
@@ -1413,7 +1482,7 @@ mod tests {
     #[test]
     fn a_resumed_rate_limited_pattern_goes_on_at_its_rate_without_a_burst() {
         let mut pattern = three_frames(TxCount::Fixed(20), Arc::new(PortCounters::new()));
-        pattern.rate = Some(Rate::Pps(10));
+        pattern.set_rate(Some(Rate::Pps(10)));
         let handle = pattern.handle();
         let worker = worker_of(BURST_LEN, vec![pattern]);
         worker.port.write().unwrap().pause_on_send =
@@ -1491,7 +1560,7 @@ mod tests {
                 let stopped = worker.queue.change().stop(&stopped_handle);
                 // Or the wait below would never return.
                 assert!(
-                    stopped_handle.frames.try_lock().is_ok(),
+                    stopped_handle.table.try_lock().is_ok(),
                     "the paused worker holds the frames"
                 );
                 stopped.wait_and_free();
@@ -1499,7 +1568,7 @@ mod tests {
             if calls.get() == 15 {
                 // Only the handle of the test still shares the frame table.
                 assert_eq!(
-                    Arc::strong_count(&stopped_handle.frames),
+                    Arc::strong_count(&stopped_handle.table),
                     1,
                     "the worker still has the stopped pattern"
                 );
@@ -1702,7 +1771,7 @@ mod tests {
     #[test]
     fn a_pattern_left_for_an_earlier_one_keeps_its_credit_and_accrues_no_more() {
         let (mut patterns, [a, _], _) = a_and_b(TxCount::Fixed(16), TxCount::Fixed(100));
-        patterns[1].rate = Some(Rate::Pps(10));
+        patterns[1].set_rate(Some(Rate::Pps(10)));
         let worker = worker_of(BURST_LEN, patterns);
         pause(&worker.queue, &a);
         let calls = std::cell::Cell::new(0);
@@ -1735,7 +1804,7 @@ mod tests {
     #[test]
     fn a_pattern_reached_late_does_not_burst_for_the_time_it_waited() {
         let (mut patterns, _, _) = a_and_b(TxCount::Fixed(16), TxCount::Fixed(100));
-        patterns[1].rate = Some(Rate::Pps(10));
+        patterns[1].set_rate(Some(Rate::Pps(10)));
         let worker = worker_of(BURST_LEN, patterns);
         let calls = std::cell::Cell::new(0);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1841,7 +1910,7 @@ mod tests {
             let ids: Vec<bool> = handed_back
                 .iter()
                 .zip([&a, &b])
-                .map(|(p, h)| Arc::ptr_eq(&p.handle.frames, &h.frames))
+                .map(|(p, h)| Arc::ptr_eq(&p.handle.table, &h.table))
                 .collect();
             assert_eq!(ids, [true, true], "{reason}");
             assert!(!change.pause(&handle), "{reason}");
@@ -2170,12 +2239,279 @@ mod tests {
         }
     }
 
+    /// Frames of 60 bytes, one of each of `ids`.
+    fn frames_with(ids: std::ops::Range<u8>) -> Vec<Vec<u8>> {
+        ids.map(|i| vec![i; 60]).collect()
+    }
+
+    /// Runs `worker` in the background and updates the pattern of `handle`
+    /// while the worker is in its first burst. Returns once the update has,
+    /// with the receiver that hears of the end of the worker.
+    fn update_while_sending(
+        worker: TxWorker<FakePort>,
+        handle: &PatternHandle,
+        update: PatternUpdate,
+    ) -> mpsc::Receiver<()> {
+        let (started, start) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        worker.port.write().unwrap().hold_next_send = Some((started, Mutex::new(released)));
+        let queue = worker.queue.clone();
+        let end = run_in_background(worker);
+        start
+            .recv_timeout(secs(5))
+            .expect("the worker did not send a burst");
+
+        let (updated, update_end) = mpsc::channel();
+        let (updater_queue, handle) = (queue.clone(), handle.clone());
+        std::thread::spawn(move || {
+            updater_queue.change().update(&handle, update);
+            // The receiver is gone only if the test has already failed.
+            let _ = updated.send(());
+        });
+        let deadline = Instant::now() + secs(5);
+        while !queue.has_changed() {
+            assert!(Instant::now() < deadline, "the change was not flagged");
+            std::thread::yield_now();
+        }
+        release
+            .send(())
+            .expect("the port no longer holds the burst");
+        update_end
+            .recv_timeout(secs(5))
+            .expect("the update did not return");
+        end
+    }
+
+    #[test]
+    fn an_updated_pattern_goes_on_with_the_new_frames_at_its_place() {
+        if !in_own_process("an_updated_pattern_goes_on_with_the_new_frames_at_its_place") {
+            return;
+        }
+        let flow_counters = Arc::new(PortCounters::new());
+        let pattern = three_frames(TxCount::Fixed(40), flow_counters.clone());
+        let handle = pattern.handle();
+        let worker = worker_of(BURST_LEN, vec![pattern]);
+        let port = worker.port.clone();
+        let update = PatternUpdate {
+            frames: Some(frames_with(10..16)),
+            rate: None,
+        };
+
+        let end = update_while_sending(worker, &handle, update);
+
+        end.recv_timeout(secs(5)).expect("the worker did not end");
+        let offered: Vec<u8> = port.read().unwrap().offered.iter().map(|f| f[0]).collect();
+        let new: Vec<u8> = (16..40).map(|i| 10 + i % 6).collect();
+        assert_eq!(offered, [cycle_of(16), new].concat());
+        assert_eq!(flow_counters.snapshot().tx_frames, 40);
+    }
+
+    #[test]
+    fn a_rate_update_takes_effect_on_the_running_pattern_and_keeps_its_frames() {
+        if !in_own_process("a_rate_update_takes_effect_on_the_running_pattern_and_keeps_its_frames")
+        {
+            return;
+        }
+        let pattern = three_frames(TxCount::Fixed(40), Arc::default());
+        let handle = pattern.handle();
+        let worker = worker_of(BURST_LEN, vec![pattern]);
+        let port = worker.port.clone();
+        let update = PatternUpdate {
+            frames: None,
+            rate: Some(Some(Rate::Pps(1000))),
+        };
+        let started = Instant::now();
+
+        let end = update_while_sending(worker, &handle, update);
+
+        end.recv_timeout(secs(5)).expect("the worker did not end");
+        // The 24 frames after the first burst, at the new rate.
+        assert!(started.elapsed() >= millis(24), "{:?}", started.elapsed());
+        let offered: Vec<u8> = port.read().unwrap().offered.iter().map(|f| f[0]).collect();
+        assert_eq!(offered, cycle_of(40));
+    }
+
+    #[test]
+    fn an_update_leaves_what_it_does_not_name() {
+        let old = Some(Rate::Pps(5));
+        let new = Some(Rate::Pps(7));
+        for (frames, rate, expected_frames, expected_rate) in [
+            (Some(frames_with(10..12)), None, frames_with(10..12), old),
+            (None, Some(new), frames_with(0..3), new),
+            (None, Some(None), frames_with(0..3), None),
+            (None, None, frames_with(0..3), old),
+        ] {
+            let mut pattern = three_frames(TxCount::Continuous, Arc::default());
+            pattern.set_rate(old);
+            let queue = PatternQueue::new(Vec::new());
+
+            let update = PatternUpdate { frames, rate };
+            queue.change().update(&pattern.handle(), update);
+
+            assert_eq!(frames_of(&pattern), expected_frames);
+            assert_eq!(pattern.rate(), expected_rate);
+        }
+    }
+
+    #[test]
+    fn a_time_limit_counts_from_the_start_after_a_rate_update() {
+        let worker = worker(BURST_LEN);
+        // 1 s of the 10 s is left.
+        let mut entry = timed_entry(Some(Rate::Pps(1)), secs(9), 9);
+        let update = PatternUpdate {
+            frames: None,
+            rate: Some(Some(Rate::Pps(1000))),
+        };
+        // Another queue, so that the entry is not told to select again.
+        PatternQueue::new(Vec::new())
+            .change()
+            .update(&entry.pattern.handle(), update);
+        let started = Instant::now();
+        let mut total = 0;
+
+        let outcome = worker
+            .send_pattern(&mut entry, &mut total, || started.elapsed() > secs(5))
+            .unwrap();
+
+        assert_eq!(outcome, Outcome::Completed);
+        assert!((2..=1000).contains(&total), "{total}");
+    }
+
+    /// New frames and no pacing.
+    fn new_frames() -> PatternUpdate {
+        PatternUpdate {
+            frames: Some(frames_with(10..13)),
+            rate: Some(None),
+        }
+    }
+
+    fn offered_by(port: &RwLock<FakePort>) -> Vec<u8> {
+        port.read().unwrap().offered.iter().map(|f| f[0]).collect()
+    }
+
+    fn new_cycle_of(frames: u8) -> Vec<u8> {
+        cycle_of(frames).iter().map(|i| 10 + i).collect()
+    }
+
+    #[test]
+    fn an_updated_paused_pattern_stays_paused_and_is_resumed_with_the_update() {
+        if !in_own_process("an_updated_paused_pattern_stays_paused_and_is_resumed_with_the_update")
+        {
+            return;
+        }
+        let pattern = three_frames(TxCount::Fixed(20), Arc::default());
+        let handle = pattern.handle();
+        let worker = worker_of(BURST_LEN, vec![pattern]);
+        pause(&worker.queue, &handle);
+        let (port, queue) = (worker.port.clone(), worker.queue.clone());
+        let end = run_in_background(worker);
+        // Time for the worker to start waiting.
+        std::thread::sleep(Duration::from_millis(50));
+
+        queue.change().update(&handle, new_frames());
+
+        assert!(handle.is_paused());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(offered_by(&port), Vec::<u8>::new());
+        resume(&queue, &handle);
+        end.recv_timeout(secs(5)).expect("the worker did not end");
+        assert_eq!(offered_by(&port), new_cycle_of(20));
+    }
+
+    #[test]
+    fn a_pattern_updated_before_the_worker_takes_it_is_sent_as_updated() {
+        if !in_own_process("a_pattern_updated_before_the_worker_takes_it_is_sent_as_updated") {
+            return;
+        }
+        let mut pattern = three_frames(TxCount::Fixed(20), Arc::default());
+        // Too slow to end in time, so the update has to replace it.
+        pattern.set_rate(Some(Rate::Pps(1)));
+        let handle = pattern.handle();
+        let worker = worker_of(BURST_LEN, vec![pattern]);
+
+        worker.queue.change().update(&handle, new_frames());
+        let worker = run_to_end(worker);
+
+        assert_eq!(offered_frames(&worker), new_cycle_of(20));
+    }
+
+    #[test]
+    fn a_pattern_updated_while_another_is_sent_applies_the_update_in_its_turn() {
+        if !in_own_process("a_pattern_updated_while_another_is_sent_applies_the_update_in_its_turn")
+        {
+            return;
+        }
+        let (patterns, [_, b], _) = a_and_b(TxCount::Fixed(20), TxCount::Fixed(20));
+        let worker = worker_of(BURST_LEN, patterns);
+        let port = worker.port.clone();
+
+        let end = update_while_sending(worker, &b, new_frames());
+
+        end.recv_timeout(secs(5)).expect("the worker did not end");
+        assert_eq!(offered_by(&port), [cycle_of(20), new_cycle_of(20)].concat());
+    }
+
+    #[test]
+    fn updating_a_freed_pattern_leaves_it_freed() {
+        let pattern = three_frames(TxCount::Continuous, Arc::default());
+        let handle = pattern.handle();
+        let queue = PatternQueue::new(vec![pattern]);
+        let stopped = queue.change().stop(&handle);
+        stopped.wait_and_free();
+
+        queue.change().update(&handle, new_frames());
+
+        assert_eq!(handle.frame_count(), 0);
+    }
+
+    #[test]
+    fn updating_a_pattern_of_an_ended_worker_returns_and_sends_nothing() {
+        if !in_own_process("updating_a_pattern_of_an_ended_worker_returns_and_sends_nothing") {
+            return;
+        }
+        let pattern = three_frames(TxCount::Fixed(20), Arc::default());
+        let handle = pattern.handle();
+        let worker = run_to_end(worker_of(BURST_LEN, vec![pattern]));
+
+        worker.queue.change().update(&handle, new_frames());
+
+        assert_eq!(offered_frames(&worker), cycle_of(20));
+    }
+
+    #[test]
+    fn a_rate_changed_after_a_long_time_away_sends_at_once() {
+        let pattern = three_frames(TxCount::Fixed(20), Arc::default());
+        let handle = pattern.handle();
+        let mut entry = Entry::new(0, pattern);
+        entry.pacer = Pacer::new(Some(Rate::Pps(1)));
+        entry.pacer.start = entry.pacer.start.checked_sub(secs(9)).unwrap();
+        entry.away_since = entry.away_since.checked_sub(secs(9)).unwrap();
+        let update = PatternUpdate {
+            frames: None,
+            rate: Some(Some(Rate::Pps(1000))),
+        };
+        // Another queue, so that the entry is not told to select again.
+        PatternQueue::new(Vec::new())
+            .change()
+            .update(&handle, update);
+        let worker = worker(BURST_LEN);
+        let started = Instant::now();
+        let mut total = 0;
+
+        // A backlog counted for the time away would take 9 s to be paid off.
+        let outcome = worker
+            .send_pattern(&mut entry, &mut total, || started.elapsed() > secs(5))
+            .unwrap();
+
+        assert_eq!((outcome, total), (Outcome::Completed, 20));
+    }
+
     /// A pattern of the three frames sent in bursts.
     fn bursts(count: TxCount, rate: Option<Rate>, packets: u32, gap: Duration) -> TxPattern {
         let packets = NonZeroU32::new(packets).unwrap();
         let mut pattern =
             three_frames(count, Arc::new(PortCounters::new())).with_burst(packets, gap);
-        pattern.rate = rate;
+        pattern.set_rate(rate);
         pattern
     }
 
@@ -2299,6 +2635,93 @@ mod tests {
         }
     }
 
+    /// A pacer that has been running for 1 s at `rate` without granting, and
+    /// the present.
+    fn pacer_1_s_behind(rate: Option<Rate>) -> (Pacer, Instant) {
+        let pacer = Pacer::new(rate);
+        let now = pacer.start + secs(1);
+        (pacer, now)
+    }
+
+    #[test]
+    fn a_new_rate_starts_without_backlog_or_debt() {
+        // Rate before and after, frames granted before the change, and the
+        // time until the first 60-byte frame is due at the new rate.
+        for (from, to, granted, due) in [
+            (Some(Rate::Pps(1000)), Rate::Pps(10), 0, millis(100)),
+            // Ahead of the new rate as counted in the old units.
+            (Some(Rate::Bps(480_000)), Rate::Pps(10), 1000, millis(100)),
+            (Some(Rate::Pps(1000)), Rate::Bps(4800), 0, millis(100)),
+            (None, Rate::Pps(10), 1000, millis(100)),
+        ] {
+            let (mut pacer, now) = pacer_1_s_behind(from);
+            assert_eq!(pacer.grant_now(now, lens_of(granted)), granted);
+
+            pacer.set_rate(Some(to), now);
+
+            assert_eq!(pacer.grant_now(now, lens_of(16)), 0, "{from:?} -> {to:?}");
+            let early = now + due - millis(1);
+            assert_eq!(pacer.grant_now(early, lens_of(16)), 0, "{from:?} -> {to:?}");
+            assert_eq!(
+                pacer.grant_now(now + due, lens_of(16)),
+                1,
+                "{from:?} -> {to:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pattern_changed_to_unpaced_is_not_held_back() {
+        let (mut pacer, now) = pacer_1_s_behind(Some(Rate::Pps(1)));
+
+        pacer.set_rate(None, now);
+
+        assert_eq!(pacer.grant_now(now, lens_of(16)), 16);
+    }
+
+    #[test]
+    fn an_equal_rate_keeps_the_credit() {
+        let (mut pacer, now) = pacer_1_s_behind(Some(Rate::Pps(10)));
+
+        pacer.set_rate(Some(Rate::Pps(10)), now);
+
+        assert_eq!(pacer.grant_now(now, lens_of(16)), 10);
+    }
+
+    #[test]
+    fn a_rate_changed_during_a_gap_accrues_from_the_end_of_it() {
+        let gap = millis(100);
+        for from in [Some(Rate::Pps(1000)), None] {
+            // With a gap shorter and one longer than the pacer has run.
+            for ran in [secs(1), millis(10)] {
+                let mut pacer = Pacer::new(from);
+                let now = pacer.start + ran;
+                pacer.hold(now, gap);
+
+                pacer.set_rate(Some(Rate::Pps(100)), now + millis(10));
+
+                let end = now + gap;
+                let case = format!("{from:?}, ran {ran:?}");
+                assert_eq!(pacer.grant_now(end - millis(1), lens_of(16)), 0, "{case}");
+                assert_eq!(pacer.grant_now(end, lens_of(16)), 0, "{case}");
+                assert_eq!(pacer.grant_now(end + millis(10), lens_of(16)), 1, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rate_changed_after_a_gap_does_not_accrue_from_the_end_of_it() {
+        let mut pacer = Pacer::new(Some(Rate::Pps(1000)));
+        let now = pacer.start + secs(1);
+        pacer.hold(now, millis(100));
+
+        let changed = now + millis(150);
+        pacer.set_rate(Some(Rate::Pps(100)), changed);
+
+        assert_eq!(pacer.grant_now(changed, lens_of(16)), 0);
+        assert_eq!(pacer.grant_now(changed + millis(10), lens_of(16)), 1);
+    }
+
     #[test]
     fn unpaced_grant_passes_want_through() {
         let mut pacer = Pacer::new(None);
@@ -2382,5 +2805,76 @@ mod proofs {
         let progress = Progress::new(TxCount::Fixed(count));
         assert_eq!(progress.handed_over, 0);
         assert_eq!(progress.remaining, Some(count));
+    }
+
+    /// What one frame of 60 bytes (FCS excluded) costs, by the wire format: a
+    /// line rate counts 4 bytes of FCS, 8 of preamble and 12 of inter-frame gap
+    /// on top.
+    fn cost_of(rate: Rate) -> u64 {
+        match rate {
+            Rate::Pps(_) => 1,
+            Rate::Bps(_) => 60 * 8,
+            Rate::LineBps(_) => (60 + 4 + 8 + 12) * 8,
+        }
+    }
+
+    /// Any kind of rate; up to 255 frames a second or, for the bit rates, 16
+    /// times as many bits, or the solver does not finish.
+    fn any_rate() -> Rate {
+        let units = u64::from(kani::any::<u8>());
+        match kani::any::<u8>() {
+            0 => Rate::Pps(units),
+            1 => Rate::Bps(units * 16),
+            _ => Rate::LineBps(units * 16),
+        }
+    }
+
+    fn any_millis() -> Duration {
+        Duration::from_millis(u64::from(kani::any::<u8>()))
+    }
+
+    /// A pacer in any state, at any other rate, changed to a new one. Returns
+    /// it, the new rate and from when that counts: now, or the end of the gap
+    /// if the pattern is held in one. All times are within 255 ms of the start.
+    fn a_pacer_after_a_change() -> (Pacer, Rate, Instant) {
+        // SAFETY: an `Instant` on Linux is a number of seconds and one of
+        // nanoseconds, for both of which zero is valid.
+        let start: Instant = unsafe { std::mem::zeroed() };
+        let now = start + any_millis();
+        // The end of a gap, past or still to come.
+        let held_until = kani::any::<bool>().then(|| start + any_millis());
+        let old = kani::any::<bool>().then(any_rate);
+        let new = any_rate();
+        // An equal rate is to change nothing.
+        kani::assume(old != Some(new));
+        let mut pacer = Pacer {
+            rate: old,
+            start,
+            sent: kani::any(),
+            held_until,
+        };
+        pacer.set_rate(Some(new), now);
+        let from = held_until.map_or(now, |until| until.max(now));
+        (pacer, new, from)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn a_new_rate_starts_without_a_backlog() {
+        let (mut pacer, _, from) = a_pacer_after_a_change();
+        assert_eq!(pacer.grant_now(from, [60usize; 3].into_iter()), 0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn a_new_rate_starts_without_a_debt() {
+        let (mut pacer, new, from) = a_pacer_after_a_change();
+        // A second later, exactly what a second of the rate pays for.
+        let later = from + Duration::from_secs(1);
+        let granted = pacer.grant_now(later, [60usize; 3].into_iter()) as u64;
+        let (units, cost) = (new.units_per_second(), cost_of(new));
+        assert!(granted * cost <= units);
+        assert!(granted == 3 || units < (granted + 1) * cost);
+        kani::cover!(granted == 1 && cost > 1);
     }
 }

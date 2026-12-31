@@ -21,7 +21,7 @@ use crate::{
         ether::{EtherHdr, FCS_LEN, MacAddr},
         ipv4::Ipv4Hdr,
         ipv6::Ipv6Hdr,
-        stream::{L3Spec, StreamSpec},
+        stream::{L3Spec, Rate, StreamSpec},
         vlan::{VlanId, VlanTag},
     },
     worker::{
@@ -31,8 +31,10 @@ use crate::{
 };
 
 /// A validated OTG `Flow`, resolved enough to know which port it
-/// transmits from but not yet expanded into frames (that happens in
-/// [`FlowConfig::expand`], once per `traffic.flow_transmit` start).
+/// transmits from but not yet expanded into frames. [`FlowConfig::expand`]
+/// does that when the flow is started, and an update of a transmitting flow
+/// makes new frames or a new rate with [`FlowConfig::frames`] and
+/// [`FlowConfig::rate`].
 pub struct FlowConfig {
     pub name: String,
     pub tx_name: String,
@@ -135,11 +137,16 @@ fn combine_period(period: u64, field_period: u64, name: &str) -> Result<u64> {
 impl FlowConfig {
     /// Whether [`Self::expand`] needs the link speed of the Tx port.
     pub fn needs_link_speed(&self) -> bool {
-        self.rate.is_some_and(|rate| rate.needs_link_speed())
+        self.rate_needs_link_speed()
             || self
                 .duration
                 .burst
                 .is_some_and(|burst| burst.gap.needs_link_speed())
+    }
+
+    /// Whether [`Self::rate`] needs the link speed of the Tx port.
+    pub fn rate_needs_link_speed(&self) -> bool {
+        self.rate.is_some_and(|rate| rate.needs_link_speed())
     }
 
     /// Rejects a flow with frames longer than its Tx port, of the given
@@ -300,25 +307,16 @@ impl FlowConfig {
         })
     }
 
-    /// Builds the precomputed frame cycle and wraps it, together with
-    /// this flow's rate/duration, into a [`TxPattern`] ready to hand to
-    /// a `TxWorker`.
-    pub fn expand(
-        &self,
-        flow_counters: Arc<PortCounters>,
-        link_speed: Option<u32>,
-    ) -> Result<TxPattern> {
-        let rate = self
-            .rate
+    /// The rate of the frames, on a Tx port of the given link speed.
+    pub fn rate(&self, link_speed: Option<u32>) -> Result<Option<Rate>> {
+        self.rate
             .map(|rate| rate.resolve(link_speed))
             .transpose()
-            .with_context(|| format!("flow {:?} on port {:?}", self.name, self.tx_name))?;
-        let burst = self
-            .duration
-            .burst
-            .map(|burst| Ok::<_, anyhow::Error>((burst.packets, burst.gap.resolve(link_speed)?)))
-            .transpose()
-            .with_context(|| format!("flow {:?} on port {:?}", self.name, self.tx_name))?;
+            .with_context(|| format!("flow {:?} on port {:?}", self.name, self.tx_name))
+    }
+
+    /// The precomputed cycle of frames.
+    pub fn frames(&self) -> Result<Vec<Vec<u8>>> {
         let Shape {
             dst,
             src,
@@ -453,6 +451,26 @@ impl FlowConfig {
             ),
         };
 
+        Ok(frames)
+    }
+
+    /// Builds the precomputed frame cycle and wraps it, together with
+    /// this flow's rate/duration, into a [`TxPattern`] ready to hand to
+    /// a `TxWorker`.
+    pub fn expand(
+        &self,
+        flow_counters: Arc<PortCounters>,
+        link_speed: Option<u32>,
+    ) -> Result<TxPattern> {
+        let rate = self.rate(link_speed)?;
+        let burst = self
+            .duration
+            .burst
+            .map(|burst| Ok::<_, anyhow::Error>((burst.packets, burst.gap.resolve(link_speed)?)))
+            .transpose()
+            .with_context(|| format!("flow {:?} on port {:?}", self.name, self.tx_name))?;
+        let frames = self.frames()?;
+
         let pattern = TxPattern::cycle(frames, self.duration.count, rate, flow_counters);
         Ok(match burst {
             Some((packets, gap)) => pattern.with_burst(packets, gap),
@@ -468,7 +486,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::proto::stream::Rate;
 
     fn ethernet(src: [u8; 6], dst: [u8; 6]) -> ResolvedHeader {
         ResolvedHeader::Ethernet {
@@ -524,6 +541,37 @@ mod tests {
         .build_frame();
         assert_eq!(pattern.frame_count(), 1);
         assert_eq!(pattern.frame_at(0), expected.as_slice());
+    }
+
+    #[test]
+    fn frames_and_rate_alone_are_those_of_the_expanded_pattern() {
+        let flow = FlowConfig::try_from(otg_flow(json!({
+            "packet": [
+                {"choice": "ethernet"},
+                {"choice": "ipv4", "ipv4": {"src": {"choice": "increment",
+                    "increment": {"start": "10.0.0.1", "step": "0.0.0.1", "count": 3}}}},
+            ],
+            "size": {"choice": "increment", "increment": {"start": 64, "end": 66}},
+            "rate": {"choice": "percentage", "percentage": 50},
+        })))
+        .unwrap();
+        let pattern = flow
+            .expand(Arc::new(PortCounters::new()), Some(1000))
+            .unwrap();
+
+        let frames = flow.frames().unwrap();
+
+        assert_eq!(frames.len(), 3);
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(frame, &pattern.frame_at(i), "frame {i}");
+        }
+        assert_eq!(
+            flow.rate(Some(1000)).unwrap(),
+            Some(Rate::LineBps(500_000_000))
+        );
+        assert_eq!(flow.rate(Some(1000)).unwrap(), pattern.rate());
+        let err = format!("{:#}", flow.rate(None).unwrap_err());
+        assert!(err.contains("flow \"f1\" on port \"p1\""), "{err}");
     }
 
     #[test]

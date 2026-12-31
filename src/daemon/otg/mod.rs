@@ -5,5 +5,6 @@
 pub mod capture;
 pub mod flow;
 pub mod model;
+pub mod patch;
 pub mod pattern;
 pub mod size;

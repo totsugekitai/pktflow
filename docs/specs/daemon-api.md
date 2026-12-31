@@ -6,6 +6,9 @@ In daemon mode, `pktflow` is controlled through a subset of the [Open Traffic Ge
 |--------|-------------------------|----------------------------------------------------|
 | POST   | `/config`               | Set the whole configuration                        |
 | GET    | `/config`               | Get the current configuration                      |
+| PATCH  | `/config`               | Change the rate or size of flows, also while they run |
+| PATCH  | `/config/append`        | Add flows                                          |
+| PATCH  | `/config/delete`        | Delete flows                                       |
 | POST   | `/control/state`        | Start, stop, pause, and resume traffic, start/stop captures, set the link state |
 | POST   | `/monitor/metrics`      | Get port or flow metrics                           |
 | POST   | `/monitor/capture`      | Download a capture (pcap or pcapng)                |
@@ -122,10 +125,10 @@ curl -X POST localhost:7878/config -d '{
 ```
 
 - `warnings` names the settings that were accepted but have no effect: `metric_tags`, `gap` and `delay` of a duration, and all of `layer1` but `mtu` (and `promiscuous`: `true`). They are also logged, and `GET /config` returns them as they were sent
-- `POST /config` replaces the whole configuration. Always send every port, capture, and flow you want to keep; `{}` removes everything
+- `POST /config` replaces the whole configuration. Always send every port, capture, and flow you want to keep; `{}` removes everything. To change only some flows, see [Change some flows](#change-some-flows)
 - If the request fails, the previous configuration stays in effect. Ports that had already been removed are brought up again, so reception on them is briefly interrupted and a link set `down` is up again. If a port cannot be brought back, the error names it and `GET /config` no longer lists it (flows, captures, and `layer1` may still refer to it)
 - Adding a port brings it up and starts receiving immediately. There is no separate operation to start or stop Rx
-- Stop traffic and captures before changing the configuration. Removing a port that is still transmitting, paused, or capturing is an error
+- Stop traffic and captures before replacing the configuration. Removing a port that is still transmitting, paused, or capturing is an error
 - Changing or removing a flow that is transmitting or paused is also an error. To keep it, send it as returned by `GET /config`; writing out some omitted defaults (such as `size`) counts as a change. A flow that has not been stopped counts as transmitting until all flows running on its port have finished
 - To change the `location` or the MTU of an existing port, remove the port from the configuration first, then add it again
 
@@ -134,6 +137,57 @@ Check the current configuration:
 ```shell
 curl localhost:7878/config
 ```
+
+### Change some flows
+
+These requests leave everything they do not name as it is, including running traffic and captures. If one fails, it has no effect. As in OTG, they only apply to flows; use `POST /config` for ports, captures, and `layer1`.
+
+Add flows with new names. They are not started, and the response names ignored settings in `warnings`, as for `POST /config`:
+
+```shell
+curl -X PATCH localhost:7878/config/append -d '[
+  {"choice": "flows", "flows": [
+    {
+      "name": "extra-flow",
+      "tx_rx": {"choice": "port", "port": {"tx_name": "p1", "rx_names": ["p2"]}},
+      "packet": [{"choice": "ethernet"}, {"choice": "ipv4", "ipv4": {}}],
+      "rate": {"choice": "pps", "pps": 10}
+    }
+  ]}
+]'
+```
+
+Change the `rate`, the `size`, or both, of existing flows:
+
+```shell
+curl -X PATCH localhost:7878/config -d '{
+  "choice": "flows",
+  "flows": {
+    "property_names": ["rate"],
+    "flows": [
+      {
+        "name": "extra-flow",
+        "tx_rx": {"choice": "port", "port": {"tx_name": "p1"}},
+        "rate": {"choice": "pps", "pps": 20}
+      }
+    ]
+  }
+}'
+```
+
+- Only the properties in `property_names` are changed. OTG requires `name` and `tx_rx` in each flow, but `tx_rx` and all other fields are ignored. A property that is listed but missing in a flow goes back to its default
+- A flow that is transmitting or paused stays so, and gets the new values at once. It keeps its position and its metrics, and what it has already sent counts toward its duration. Once the response arrives, no more frames with the old values are sent
+- A new `size` rebuilds the frames of the flow, so `random` header fields without a `seed` get new values. For a running flow, a `size` that is too small for the headers or needs too much memory is an error
+- A new `percentage` rate of a running flow uses the link speed at the time of the request, which fails while the link is down
+
+Delete flows by name:
+
+```shell
+curl -X PATCH localhost:7878/config/delete -d '[{"choice": "flows", "flows": ["extra-flow"]}]'
+```
+
+- Deleting a flow that is transmitting or paused is an error, as with `POST /config`. Its metrics are deleted with it
+- An empty list of flows changes nothing
 
 ## 2. Start the capture
 
@@ -163,7 +217,7 @@ curl -X POST localhost:7878/control/state -d '{
 - Flows on the same port are sent one after another in the order of `flow_names`, or in no particular order if it is omitted (running flows that are not being started again go first). Flows after one without an end (`continuous`, or `burst` with 0 `bursts`) are not sent until that one is stopped or paused
 - The frames of all running flows are kept in memory. If they would need more than a quarter of the memory that was available when the daemon started (`MemAvailable` in `/proc/meminfo`), the start fails. The limit is logged at startup. A flow with 65536 frames of 1522 bytes takes about 100 MB
 - If a flow cannot be built (for example, its `size` is too small for its headers), the start fails and running flows and flow metrics are left as they were
-- A flow whose `rate` is a `percentage`, or whose `inter_burst_gap` is in `bytes`, uses the link speed that its Tx port has at the start, so the start fails while the link is down. The link may take a few seconds to come up after a port is added. A later change of the speed does not affect a running flow
+- A flow whose `rate` is a `percentage`, or whose `inter_burst_gap` is in `bytes`, uses the link speed that its Tx port has at the start, so the start fails while the link is down. The link may take a few seconds to come up after a port is added. A later change of the speed does not affect a running flow, unless its `rate` is [updated](#change-some-flows), which leaves the gap as it is
 
 ## 4. Get metrics
 
@@ -402,7 +456,7 @@ Each field takes one of these patterns:
 - `increment` and `decrement` wrap around at the width of the field (for example, 4095 is followed by 0 for a VLAN id)
 - `random` is not available for MAC addresses. A `seed` of 0 (default) gives a different sequence each time
 - The combined cycle of all fields in a flow (the least common multiple of their lengths) must not exceed 65536
-- Some errors, such as a `size` too small for the headers or a cycle that is too long, are only reported when the flow is started
+- Some errors, such as a `size` too small for the headers or a cycle that is too long, are only reported when the flow is started. An update of a running flow reports them too
 
 # Errors
 
@@ -423,6 +477,7 @@ Requests whose request line or headers are not valid HTTP (400) or are too large
 # Limits
 
 - Request body: 1 MiB
+- Flows: 16 MiB in total as JSON, in the form `GET /config` returns them. Checked by `PATCH /config` and `PATCH /config/append`
 - Request line and headers: 64 KiB in total, at most 100 headers
 - Connections: 64 at a time. Further ones wait until one is closed. A connection counts until its response has been delivered to the client
 - Connections per client address: 16 at a time. Further ones are closed without a response: at once, or, while all 64 connections are taken, when one of those becomes free. Clients behind the same NAT, proxy, or SSH tunnel share one address, and so this limit
@@ -438,12 +493,11 @@ Not implemented yet:
 | Feature | Issue |
 |---------|-------|
 | Rx side of flow metrics (`frames_rx`, `bytes_rx`, `frames_rx_rate`, `loss`) | [#8](https://github.com/totsugekitai/pktflow/issues/8) |
-| `PATCH /config`, `PATCH /config/append`, `PATCH /config/delete` | [#11](https://github.com/totsugekitai/pktflow/issues/11) |
 | Pattern `metric_tags` | [#12](https://github.com/totsugekitai/pktflow/issues/12) |
 | `gap` and `delay` of a flow `duration` | [#75](https://github.com/totsugekitai/pktflow/issues/75) |
 | `layer1` settings other than `mtu` and `promiscuous` | [#76](https://github.com/totsugekitai/pktflow/issues/76) |
 | Capture `overwrite` and `packet_size` | [#81](https://github.com/totsugekitai/pktflow/issues/81) |
-| `POST /control/state` with the choice `protocol`, `devices` in the configuration | [#51](https://github.com/totsugekitai/pktflow/issues/51) |
+| `POST /control/state` and `PATCH /config` with the choice `protocol` or `protocols`, `devices` in the configuration | [#51](https://github.com/totsugekitai/pktflow/issues/51) |
 | `POST /monitor/states` | [#52](https://github.com/totsugekitai/pktflow/issues/52) |
 | `POST /control/action` | [#53](https://github.com/totsugekitai/pktflow/issues/53) |
 

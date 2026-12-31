@@ -1,9 +1,9 @@
 //! Decisions about flows that depend on what is currently transmitting, and
 //! the resolution of requested names (used for ports too). Nothing here
 //! touches DPDK. The planning functions only decide, while [`WorkerFlows`] is
-//! the part of a Tx task that pauses, resumes, adds and stops single flows, and
-//! may block until the worker leaves the stopped ones. [`resume_workers`]
-//! applies a resume to several of them.
+//! the part of a Tx task that pauses, resumes, adds, updates and stops single
+//! flows, and may block until the worker leaves the stopped or updated ones.
+//! [`resume_workers`] applies a resume to several of them.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
@@ -13,10 +13,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
-    daemon::otg::{flow::FlowConfig, model},
+    daemon::otg::{flow::FlowConfig, model, patch::Properties},
     worker::{
         stats::PortCounters,
-        tx::{PatternHandle, PatternQueue, SignaledStop, TxPattern},
+        tx::{PatternHandle, PatternQueue, PatternUpdate, SignaledStop, TxPattern},
     },
 };
 
@@ -92,6 +92,19 @@ impl WorkerFlows {
             self.handles.extend(handles);
         }
         Ok(changed)
+    }
+
+    /// Changes what the flows named in `updates` send, all at once, without
+    /// changing whether they transmit. Other names are ignored.
+    pub fn update(&mut self, updates: Vec<(String, PatternUpdate)>) {
+        // Before the lock, during which the worker cannot send.
+        let mut updates: HashMap<String, PatternUpdate> = updates.into_iter().collect();
+        let mut change = self.queue.change();
+        for (name, handle) in self.flows() {
+            if let Some(update) = updates.remove(name) {
+                change.update(handle, update);
+            }
+        }
     }
 
     pub fn paused_names(&self) -> impl Iterator<Item = &str> {
@@ -245,6 +258,119 @@ pub fn plan_stop(target: &[String], running: &RunningFlows) -> Vec<PortStop> {
             })
         })
         .collect()
+}
+
+/// What an update changes in the Tx worker of one port.
+#[derive(Debug)]
+pub struct PortUpdate {
+    pub port: String,
+    /// The flows to change, in sending order.
+    pub flows: Vec<(String, PatternUpdate)>,
+}
+
+/// Applies the `plan` of an update to `workers` (by port name), to each in
+/// one change, and returns the flows changed. Fails if the plan names a port
+/// without a worker.
+pub fn update_workers<'a>(
+    workers: impl IntoIterator<Item = (&'a str, &'a mut WorkerFlows)>,
+    plan: Vec<PortUpdate>,
+) -> Result<Vec<(String, Vec<String>)>> {
+    let mut plan: BTreeMap<String, Vec<(String, PatternUpdate)>> = plan
+        .into_iter()
+        .map(|update| (update.port, update.flows))
+        .collect();
+    let mut changed = Vec::new();
+    for (port, worker) in workers {
+        if let Some(flows) = plan.remove(port) {
+            let names = flows.iter().map(|(name, _)| name.clone()).collect();
+            worker.update(flows);
+            changed.push((port.to_string(), names));
+        }
+    }
+    if let Some(port) = plan.keys().next() {
+        bail!("no Tx worker on port {port:?}");
+    }
+    Ok(changed)
+}
+
+/// Plans what an update of the `properties` of the `target` flows changes in
+/// the running Tx workers, in port name order. `flows` are those after the
+/// update.
+pub fn plan_update(
+    target: &[String],
+    properties: Properties,
+    running: &RunningFlows,
+    flows: &HashMap<String, model::Flow>,
+    resources: &Resources,
+) -> Result<Vec<PortUpdate>> {
+    let parsed = running
+        .values()
+        .copied()
+        .flatten()
+        .map(|name| Ok((name.as_str(), parse_flow(flows, name)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    check_table_size(&parsed, resources.table_bytes)?;
+    let target: HashSet<&str> = target.iter().map(String::as_str).collect();
+    running
+        .iter()
+        .filter_map(|(&port, &running_flows)| {
+            let updated: Vec<&String> = running_flows
+                .iter()
+                .filter(|n| target.contains(n.as_str()))
+                .collect();
+            (!updated.is_empty()).then_some((port, updated))
+        })
+        .map(|(port, updated)| {
+            let flows = updated
+                .into_iter()
+                .map(|name| {
+                    let flow = &parsed[name.as_str()];
+                    let update = plan_pattern_update(port, flow, properties, resources)?;
+                    Ok((name.clone(), update))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(PortUpdate {
+                port: port.to_string(),
+                flows,
+            })
+        })
+        .collect()
+}
+
+/// What the `properties` of `flow`, sent on `port`, make of its pattern.
+fn plan_pattern_update(
+    port: &str,
+    flow: &FlowConfig,
+    properties: Properties,
+    resources: &Resources,
+) -> Result<PatternUpdate> {
+    let rate = properties
+        .rate
+        .then(|| {
+            let link_speed = read_link_speed(port, flow, flow.rate_needs_link_speed(), resources)?;
+            flow.rate(link_speed)
+        })
+        .transpose()?;
+    let frames = properties.size.then(|| flow.frames()).transpose()?;
+    Ok(PatternUpdate { frames, rate })
+}
+
+/// The link speed of `port`, read only if `flow` is `needed` to know it.
+fn read_link_speed(
+    port: &str,
+    flow: &FlowConfig,
+    needed: bool,
+    resources: &Resources,
+) -> Result<Option<u32>> {
+    if !needed {
+        return Ok(None);
+    }
+    (resources.link_speed)(port).with_context(|| {
+        format!(
+            "flow {:?}: failed to read the link speed of port {port:?}",
+            flow.name
+        )
+    })
 }
 
 /// The flows to give to the Tx worker of one port, be it a new one or, on a
@@ -470,13 +596,7 @@ fn plan_port(
             }
         };
         let flow = &parsed[name.as_str()];
-        let link_speed = if flow.needs_link_speed() {
-            (resources.link_speed)(port).with_context(|| {
-                format!("flow {name:?}: failed to read the link speed of port {port:?}")
-            })?
-        } else {
-            None
-        };
+        let link_speed = read_link_speed(port, flow, flow.needs_link_speed(), resources)?;
         patterns.push(flow.expand(flow_counters, link_speed)?);
     }
     Ok(PortStart {
@@ -551,6 +671,264 @@ mod tests {
                 assert_eq!(pattern.frame_count() == 0, stopped, "{target:?}");
             }
         }
+    }
+
+    #[test]
+    fn an_update_changes_exactly_the_named_flows_in_one_change() {
+        let (mut worker_flows, patterns) = abc();
+        worker_flows.pause(&names(&["b"]));
+        let queue = worker_flows.queue();
+        let changes = queue.change_count();
+        let update = |frames: usize, pps| PatternUpdate {
+            frames: Some(vec![vec![0; 60]; frames]),
+            rate: Some(Some(Rate::Pps(pps))),
+        };
+
+        worker_flows.update(vec![
+            ("c".to_string(), update(3, 30)),
+            ("x".to_string(), update(4, 40)),
+            ("b".to_string(), update(2, 20)),
+        ]);
+
+        assert_eq!(queue.change_count(), changes + 1);
+        let state: Vec<_> = patterns
+            .iter()
+            .map(|p| (p.frame_count(), p.rate(), p.is_paused(), p.is_signaled()))
+            .collect();
+        assert_eq!(
+            state,
+            [
+                (1, None, false, false),
+                (2, Some(Rate::Pps(20)), true, false),
+                (3, Some(Rate::Pps(30)), false, false),
+            ]
+        );
+        assert_eq!(worker_flows.names(), names(&["a", "b", "c"]));
+    }
+
+    const RATE: Properties = Properties {
+        rate: true,
+        size: false,
+    };
+    const SIZE: Properties = Properties {
+        rate: false,
+        size: true,
+    };
+
+    /// [`flow`] at half the link speed.
+    fn half_speed(name: &str, tx: &str) -> model::Flow {
+        let mut flow = flow(name, tx, 100);
+        flow.rate =
+            serde_json::from_value(json!({"choice": "percentage", "percentage": 50})).unwrap();
+        flow
+    }
+
+    type PlannedFlow<'a> = (&'a str, Option<usize>, Option<Option<Rate>>);
+
+    /// The flows of each port of the plan, each with the length of its new
+    /// frames and its new rate.
+    fn planned(plan: &[PortUpdate]) -> Vec<(&str, Vec<PlannedFlow<'_>>)> {
+        plan.iter()
+            .map(|port| {
+                let flows = port.flows.iter().map(|(name, update)| {
+                    let len = update.frames.as_ref().map(|frames| frames[0].len());
+                    (name.as_str(), len, update.rate)
+                });
+                (port.port.as_str(), flows.collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_update_is_planned_for_the_updated_flows_in_a_worker_in_port_order() {
+        let (p1, p2) = (names(&["a", "b"]), names(&["c", "d"]));
+        let running = RunningFlows::from([("p2", &p2[..]), ("p1", &p1[..]), ("p3", &[][..])]);
+        let mut no_rate = sized("d", "p2", 200);
+        no_rate.rate = None;
+        let flows = flows(&[
+            sized("a", "p1", 100),
+            sized("b", "p1", 101),
+            sized("c", "p2", 102),
+            no_rate,
+            sized("e", "p3", 103),
+        ]);
+        // Not in sending order, and with a flow that is not in a worker.
+        let target = names(&["d", "e", "b", "a"]);
+        let pps = Some(Some(Rate::Pps(10)));
+        // The frames lack the 4 bytes of the FCS.
+        for (properties, a, b, d) in [
+            (RATE, (None, pps), (None, pps), (None, Some(None))),
+            (SIZE, (Some(96), None), (Some(97), None), (Some(196), None)),
+            (
+                Properties {
+                    rate: true,
+                    size: true,
+                },
+                (Some(96), pps),
+                (Some(97), pps),
+                (Some(196), Some(None)),
+            ),
+        ] {
+            let plan =
+                plan_update(&target, properties, &running, &flows, &limited(u64::MAX)).unwrap();
+
+            assert_eq!(
+                planned(&plan),
+                [
+                    ("p1", vec![("a", a.0, a.1), ("b", b.0, b.1)]),
+                    ("p2", vec![("d", d.0, d.1)]),
+                ],
+                "{properties:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_update_beyond_the_memory_limit_counting_all_running_flows_is_refused() {
+        let (p1, p2) = (names(&["a"]), names(&["b"]));
+        let running = RunningFlows::from([("p1", &p1[..]), ("p2", &p2[..])]);
+        // A frame of 100 bytes takes 144 of the table, one of 64 takes 108.
+        let flows = flows(&[sized("a", "p1", 100), sized("b", "p2", 64)]);
+        let target = names(&["a"]);
+
+        plan_update(&target, SIZE, &running, &flows, &limited(252)).unwrap();
+        let err = plan_update(&target, SIZE, &running, &flows, &limited(251)).unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains("252 bytes"), "{msg}");
+    }
+
+    #[test]
+    fn an_update_to_a_size_too_small_for_the_headers_is_refused() {
+        let p1 = names(&["a"]);
+        let running = RunningFlows::from([("p1", &p1[..])]);
+        let flows = flows(&[sized("a", "p1", 20)]);
+
+        let err = plan_update(&p1, SIZE, &running, &flows, &limited(u64::MAX)).unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains("flow \"a\""), "{msg}");
+        assert!(msg.contains("too small"), "{msg}");
+    }
+
+    #[test]
+    fn a_rate_update_to_a_percentage_takes_the_link_speed_of_the_port() {
+        let p1 = names(&["a"]);
+        let running = RunningFlows::from([("p1", &p1[..])]);
+        let flows = flows(&[half_speed("a", "p1")]);
+        let plan = |speed: Option<u32>| {
+            let resources = Resources {
+                table_bytes: u64::MAX,
+                link_speed: &move |_| Ok(speed),
+            };
+            plan_update(&p1, RATE, &running, &flows, &resources)
+        };
+
+        assert_eq!(
+            planned(&plan(Some(1000)).unwrap()),
+            [(
+                "p1",
+                vec![("a", None, Some(Some(Rate::LineBps(500_000_000))))]
+            )]
+        );
+        let msg = format!("{:#}", plan(None).unwrap_err());
+        assert!(msg.contains("flow \"a\" on port \"p1\""), "{msg}");
+
+        let unreadable = Resources {
+            table_bytes: u64::MAX,
+            link_speed: &|_| bail!("the device is gone"),
+        };
+        let err = plan_update(&p1, RATE, &running, &flows, &unreadable).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("failed to read the link speed"), "{msg}");
+        assert!(msg.contains("the device is gone"), "{msg}");
+    }
+
+    #[test]
+    fn a_size_update_of_a_percentage_flow_does_not_read_the_link_speed() {
+        let p1 = names(&["a"]);
+        let running = RunningFlows::from([("p1", &p1[..])]);
+        let flows = flows(&[half_speed("a", "p1")]);
+
+        let plan = plan_update(&p1, SIZE, &running, &flows, &limited(u64::MAX)).unwrap();
+
+        assert_eq!(planned(&plan), [("p1", vec![("a", Some(60), None)])]);
+    }
+
+    /// The update of the flow `name` of `port` to `frames` frames.
+    fn port_update(port: &str, name: &str, frames: usize) -> PortUpdate {
+        let update = PatternUpdate {
+            frames: Some(vec![vec![0; 60]; frames]),
+            rate: None,
+        };
+        PortUpdate {
+            port: port.to_string(),
+            flows: vec![(name.to_string(), update)],
+        }
+    }
+
+    #[test]
+    fn each_worker_gets_the_update_of_its_port_and_no_other() {
+        // The same names in each, so that only the port tells them apart.
+        let [(mut p1, h1), (mut p2, h2), (mut p3, h3)] = [abc(), abc(), abc()];
+        let workers = [("p1", &mut p1), ("p2", &mut p2), ("p3", &mut p3)];
+        let plan = vec![port_update("p1", "a", 2), port_update("p3", "b", 3)];
+
+        let changed = update_workers(workers, plan).unwrap();
+
+        assert_eq!(
+            changed,
+            [
+                ("p1".to_string(), names(&["a"])),
+                ("p3".to_string(), names(&["b"]))
+            ]
+        );
+        let lens = |handles: &[PatternHandle]| -> Vec<usize> {
+            handles.iter().map(PatternHandle::frame_count).collect()
+        };
+        assert_eq!(lens(&h1), [2, 1, 1]);
+        assert_eq!(lens(&h2), [1, 1, 1]);
+        assert_eq!(lens(&h3), [1, 3, 1]);
+        assert_eq!(p2.queue().change_count(), 0);
+    }
+
+    #[test]
+    fn an_update_for_a_port_without_a_worker_is_an_error() {
+        let (mut p1, _) = abc();
+        let plan = vec![port_update("p2", "a", 2)];
+
+        let err = update_workers([("p1", &mut p1)], plan).unwrap_err();
+
+        assert_eq!(format!("{err:#}"), "no Tx worker on port \"p2\"");
+    }
+
+    #[test]
+    fn a_rate_update_does_not_read_the_link_speed_for_a_gap_it_keeps() {
+        let p1 = names(&["a"]);
+        let running = RunningFlows::from([("p1", &p1[..])]);
+        let mut in_bursts = flow("a", "p1", 10);
+        in_bursts.duration = serde_json::from_value(json!({"choice": "burst", "burst": {
+            "packets": 10, "inter_burst_gap": {"choice": "bytes", "bytes": 100},
+        }}))
+        .unwrap();
+        let flows = flows(&[in_bursts]);
+
+        let plan = plan_update(&p1, RATE, &running, &flows, &limited(u64::MAX)).unwrap();
+
+        assert_eq!(
+            planned(&plan),
+            [("p1", vec![("a", None, Some(Some(Rate::Pps(10))))])]
+        );
+    }
+
+    #[test]
+    fn flows_in_no_worker_do_not_count_toward_the_limit_of_an_update() {
+        let p1 = names(&["a"]);
+        let running = RunningFlows::from([("p1", &p1[..])]);
+        // A frame of 100 bytes takes 144 of the table.
+        let flows = flows(&[sized("a", "p1", 100), sized("b", "p1", 100)]);
+
+        plan_update(&p1, SIZE, &running, &flows, &limited(144)).unwrap();
     }
 
     #[test]

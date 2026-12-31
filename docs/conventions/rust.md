@@ -36,6 +36,6 @@
 
 ## Unsafe code
 
-- Keep `unsafe` inside `src/backend/dpdk/`. The exceptions are the signal handler in `src/signal.rs`, and the calls in `src/capture_file.rs` that read or change the user and groups of a thread.
+- Keep `unsafe` inside `src/backend/dpdk/`. The exceptions are the signal handler in `src/signal.rs`, the calls in `src/capture_file.rs` that read or change the user and groups of a thread, and Kani proofs that need an `Instant`, because Kani cannot read the clock.
 - Give each C object one owner that frees it in `Drop`.
 - State the reason next to each `unsafe impl Send` or `Sync`.
