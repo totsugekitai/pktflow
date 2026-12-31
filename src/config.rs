@@ -581,8 +581,10 @@ ports = []
         assert_eq!(result.unwrap().lcores, [1, 2]);
 
         let msg = format!("{:#}", Config::parse(&path).unwrap_err());
-        assert!(msg.contains("failed to read config file"), "{msg}");
-        assert!(msg.contains(r"\xFF.toml"), "{msg}");
+        assert!(
+            msg.contains(&format!("failed to read config file {path:?}")),
+            "{msg}"
+        );
     }
 
     /// The error of [`Config::parse`] in several formats. `main` prints the
