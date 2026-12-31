@@ -392,7 +392,7 @@ A frame is captured if it matches all filters, at most 32, and all fields given 
 ## flows
 
 - tx_rx: only `port`. `tx_name` is the transmitting port. `rx_names` is optional: the ports on which the flow is received, for the [flow metrics](#4-get-metrics). Its first entry is reported as `port_rx`. The frames of a flow with `rx_names` carry a [signature](#signature)
-- packet: one `ethernet` header, an optional `vlan` header, and exactly one of `ipv4`, `ipv6`, or `arp`
+- packet: one `ethernet` header, an optional `vlan` header, and exactly one of `ipv4`, `ipv6`, or `arp`. More than 3 headers are refused when the flow is set or appended, other combinations when it is started
 - size: frame length in bytes including the FCS, see [Frame sizes](#frame-sizes) (default: `fixed`, 64)
 - rate: `pps`, `bps`, `kbps`, `mbps`, or `gbps` (integers, at least 1), or `percentage` (above 0, at most 100). Sends at full speed if omitted. Bit rates count L2 frames without the FCS, preamble, and IFG. A `kbps` or `mbps` value must fit in an unsigned 64-bit integer when converted to bits per second
 - A `percentage` is that of the link speed, and so counts the FCS, preamble, and IFG too, and at least 64 bytes for a frame, because shorter ones are padded on the wire: 100 is the line rate. A single core sends the frames of a port, so small frames may not reach a high rate
@@ -495,6 +495,8 @@ Requests whose request line or headers are not valid HTTP (400) or are too large
 # Limits
 
 - Request body: 1 MiB
+- Headers of a flow, and filters of a capture: see [flows](#flows) and [Capture filters](#capture-filters)
+- Values that are only kept to be returned by `GET /config`: 16 KiB each as JSON without whitespace, the form `GET /config` returns them in. A key that is given twice in an object counts twice. These are the `metric_tags` of a header field (the whole list), the `device` of a `tx_rx`, and each setting of `layer1` that is not listed under [layer1](#layer1). The limit also applies to each of the `filters`
 - Flows: 16 MiB in total as JSON, in the form `GET /config` returns them. Checked by `PATCH /config` and `PATCH /config/append`
 - Request line and headers: 64 KiB in total, at most 100 headers
 - Connections: 64 at a time. Further ones wait until one is closed. A connection counts until its response has been delivered to the client

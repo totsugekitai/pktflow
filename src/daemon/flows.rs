@@ -1512,11 +1512,11 @@ mod tests {
 
     fn sized(name: &str, tx: &str, size: u32) -> model::Flow {
         model::Flow {
-            size: Some(model::Size {
+            size: Some(Box::new(model::Size {
                 choice: "fixed".into(),
                 fixed: Some(size),
                 ..Default::default()
-            }),
+            })),
             ..flow(name, tx, 10)
         }
     }
@@ -1823,11 +1823,11 @@ mod tests {
         let idle = names(&[]);
         let running = RunningFlows::from([("p1", f1.as_slice()), ("p2", idle.as_slice())]);
         let mut too_small = flow("f3", "p2", 10);
-        too_small.size = Some(model::Size {
+        too_small.size = Some(Box::new(model::Size {
             choice: "fixed".into(),
             fixed: Some(1),
             ..Default::default()
-        });
+        }));
         let current = flows(&[flow("f1", "p1", 10), flow("f2", "p1", 10), too_small]);
         let old = counters(&["f1", "f2", "f3"]);
 
@@ -2040,11 +2040,11 @@ mod tests {
             ..terse.clone()
         };
         let with_default_size = model::Flow {
-            size: Some(model::Size {
+            size: Some(Box::new(model::Size {
                 choice: "fixed".into(),
                 fixed: Some(64),
                 ..Default::default()
-            }),
+            })),
             ..terse.clone()
         };
         check(&without_size, &with_default_size).unwrap_err();

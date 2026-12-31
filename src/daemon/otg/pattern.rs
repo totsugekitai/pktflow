@@ -10,7 +10,10 @@ use anyhow::{Context, Result, bail, ensure};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::proto::{ether::MacAddr, vlan::VlanId};
+use crate::{
+    daemon::otg::bounded::{KeptJson, in_field},
+    proto::{ether::MacAddr, vlan::VlanId},
+};
 
 /// A fixed-width field value that can be stepped and randomized modulo
 /// its own bit width (48 for MAC, 32 for IPv4, 128 for IPv6, ...).
@@ -247,20 +250,23 @@ pub struct RawPattern<S> {
     /// Kept for `GET /config`; metrics per tag are not implemented.
     #[serde(
         default,
-        deserialize_with = "null_as_default",
-        skip_serializing_if = "Vec::is_empty"
+        deserialize_with = "tag_list",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub metric_tags: Vec<serde_json::Value>,
+    pub metric_tags: Option<KeptJson>,
 }
 
-/// Reads `null` as the default value, which `#[serde(default)]` alone does for
-/// an absent field only.
-pub(super) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+/// Reads the `metric_tags` list, kept as a whole. `None` for `null` and for an
+/// empty list.
+fn tag_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<KeptJson>, D::Error> {
+    let read = Option::<KeptJson>::deserialize(deserializer);
+    let Some(tags) = read.map_err(in_field("metric_tags"))? else {
+        return Ok(None);
+    };
+    match tags.value() {
+        serde_json::Value::Array(list) => Ok((!list.is_empty()).then_some(tags)),
+        _ => Err(serde::de::Error::custom("\"metric_tags\" must be an array")),
+    }
 }
 
 fn default_choice_value() -> String {
@@ -541,5 +547,47 @@ mod tests {
         assert!(msg.contains("values"), "{msg}");
         assert!(msg.contains("65537"), "{msg}");
         assert!(msg.contains("65536"), "{msg}");
+    }
+
+    fn raw(json: &str) -> serde_json::Result<RawPattern<u8>> {
+        serde_json::from_str(json)
+    }
+
+    #[test]
+    fn metric_tags_are_returned_as_they_were_sent() {
+        let sent = r#"{"metric_tags":[{"name":"t","length":8},null,1,"a"]}"#;
+        let returned = serde_json::to_value(raw(sent).unwrap()).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(sent).unwrap();
+        assert_eq!(returned["metric_tags"], sent["metric_tags"]);
+    }
+
+    #[test]
+    fn no_metric_tags_are_the_same_however_they_are_written() {
+        let absent = raw("{}").unwrap();
+        for sent in [
+            r#"{"metric_tags":null}"#,
+            r#"{"metric_tags":[]}"#,
+            r#"{"metric_tags":[ ]}"#,
+        ] {
+            let pattern = raw(sent).unwrap();
+            assert_eq!(pattern, absent, "{sent}");
+            let returned = serde_json::to_value(pattern).unwrap();
+            assert_eq!(returned.get("metric_tags"), None, "{sent}");
+        }
+    }
+
+    #[test]
+    fn metric_tags_that_are_not_a_list_are_refused() {
+        for tags in ["{}", "1", "true", r#""[]""#] {
+            let sent = format!(r#"{{"metric_tags":{tags}}}"#);
+            assert!(raw(&sent).is_err(), "{sent}");
+        }
+    }
+
+    #[test]
+    fn metric_tags_of_more_than_16_kib_are_refused() {
+        let tags = format!("[\"{}\"]", "a".repeat(16 * 1024));
+        let err = raw(&format!(r#"{{"metric_tags":{tags}}}"#)).unwrap_err();
+        assert!(err.to_string().contains("limit of 16384"), "{err}");
     }
 }

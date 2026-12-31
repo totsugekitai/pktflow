@@ -11,7 +11,9 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 rand = "0.10.3"
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
+# Kept JSON values are parsed again whenever they are returned, which changes
+# some floats unless parsing is exact.
+serde_json = { version = "1.0.150", features = ["float_roundtrip"] }
 tokio = { version = "1.50", features = ["fs", "macros", "net", "rt", "sync", "time"] }
 toml = "1.1.2"
 tracing = "0.1.44"

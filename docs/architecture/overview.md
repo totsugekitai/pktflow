@@ -35,7 +35,7 @@ pktflow is one process with two modes. One-shot mode sends the streams of a conf
 | `src/daemon/api.rs` | OTG endpoints: turns requests into commands and replies into responses |
 | `src/daemon/access.rs` | Decides from the headers of a request whether the API accepts it |
 | `src/daemon/http.rs` | HTTP transport: connections, limits, timeouts, shutdown |
-| `src/daemon/otg/` | OTG data model, header field patterns, frame sizes, expansion of flows into frames, capture settings, and requests that change some flows |
+| `src/daemon/otg/` | OTG data model, header field patterns, frame sizes, expansion of flows into frames, capture settings, requests that change some flows, and the types that bound the memory a request takes |
 
 ## Dependency rules
 

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::{
     backend::max_frame_len,
     daemon::otg::{
-        model::{self, DurationSpec, RateSpec, ResolvedHeader},
+        model::{self, DurationSpec, MAX_HEADERS, RateSpec, ResolvedHeader},
         pattern::{self, MAX_PATTERN_PERIOD, Pattern, PatternStep, Resolved},
         size::{FrameSize, drawn_table_len},
     },
@@ -69,6 +69,13 @@ impl TryFrom<model::Flow> for FlowConfig {
             "flow {:?}: \"packet\" must not be empty",
             f.name
         );
+        // Before any header is converted. Reading a longer list keeps only one
+        // header more than this.
+        ensure!(
+            f.packet.len() <= MAX_HEADERS,
+            "flow {:?}: \"packet\" has more than {MAX_HEADERS} headers, the most a flow can have",
+            f.name
+        );
         let headers = f
             .packet
             .into_iter()
@@ -78,13 +85,13 @@ impl TryFrom<model::Flow> for FlowConfig {
         let rate = f.rate.map(RateSpec::try_from).transpose()?;
         let duration = f
             .duration
-            .map(DurationSpec::try_from)
+            .map(|duration| DurationSpec::try_from(*duration))
             .transpose()?
             .unwrap_or(DurationSpec {
                 count: TxCount::Continuous,
                 burst: None,
             });
-        let size = FrameSize::try_from(f.size.unwrap_or_default())?;
+        let size = FrameSize::try_from(*f.size.unwrap_or_default())?;
         Ok(Self {
             name: f.name,
             tx_name: port.tx_name,
@@ -683,6 +690,40 @@ mod tests {
         match FlowConfig::try_from(otg_flow(extra.clone())) {
             Ok(_) => panic!("accepted: {extra}"),
             Err(e) => format!("{e:#}"),
+        }
+    }
+
+    #[test]
+    fn every_combination_of_headers_is_accepted() {
+        for l3 in ["ipv4", "ipv6", "arp"] {
+            for vlan in [false, true] {
+                let mut packet = vec![json!({"choice": "ethernet"})];
+                if vlan {
+                    packet.push(json!({"choice": "vlan", "vlan": {}}));
+                }
+                packet.push(json!({"choice": l3, l3: {}}));
+                let case = format!("{packet:?}");
+                let flow = FlowConfig::try_from(otg_flow(json!({"packet": packet}))).unwrap();
+
+                let pattern = flow
+                    .expand(Arc::new(PortCounters::new()), None, None)
+                    .expect(&case);
+
+                assert_eq!(pattern.frame_count(), 1, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_flow_with_more_than_3_headers_is_rejected() {
+        // Not all of a long list is kept when read, so the message does not
+        // state its length. No header of it is converted.
+        for count in [4, 1000] {
+            let packet = vec![json!({"choice": "no such header"}); count];
+            assert_eq!(
+                parse_error(json!({"packet": packet})),
+                "flow \"f1\": \"packet\" has more than 3 headers, the most a flow can have"
+            );
         }
     }
 
