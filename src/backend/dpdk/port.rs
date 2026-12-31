@@ -170,6 +170,12 @@ impl backend::Port for Port {
             // Dropping the burst frees the mbufs.
             return Ok(0);
         }
+        // The loop is the first to read the frames. Without this, one cache
+        // miss per frame would cost more than all the other work on it. Both
+        // ends are fetched, because what is read of a frame is its headers and
+        // its signature (`proto::signature`), which is at the end of the
+        // packet.
+        burst.prefetch_data();
         for i in 0..nb_recv {
             on_frame(burst[i].data());
         }

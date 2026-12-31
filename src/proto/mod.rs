@@ -4,5 +4,6 @@ pub mod ether;
 pub mod filter;
 pub mod ipv4;
 pub mod ipv6;
+pub mod signature;
 pub mod stream;
 pub mod vlan;

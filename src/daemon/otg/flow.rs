@@ -21,6 +21,7 @@ use crate::{
         ether::{EtherHdr, FCS_LEN, MacAddr},
         ipv4::Ipv4Hdr,
         ipv6::Ipv6Hdr,
+        signature::Signature,
         stream::{L3Spec, Rate, StreamSpec},
         vlan::{VlanId, VlanTag},
     },
@@ -113,7 +114,7 @@ struct Shape<'a> {
 enum Lengths {
     /// Every frame has this length: ARP ignores `Flow.size`, matching the
     /// one-shot `[[tx.streams]]` behavior, where payload_len is likewise
-    /// ignored.
+    /// ignored. A signature is part of it.
     Arp(usize),
     /// `Flow.size` sets the length, of which this much is taken by the headers
     /// up to the IP one.
@@ -135,6 +136,12 @@ fn combine_period(period: u64, field_period: u64, name: &str) -> Result<u64> {
 }
 
 impl FlowConfig {
+    /// Whether the frames carry a signature, by which those received on the
+    /// `rx_names` are counted.
+    pub fn is_signed(&self) -> bool {
+        model::is_signed(&self.rx_names)
+    }
+
     /// Whether [`Self::expand`] needs the link speed of the Tx port.
     pub fn needs_link_speed(&self) -> bool {
         self.rate_needs_link_speed()
@@ -273,7 +280,10 @@ impl FlowConfig {
 
         let l2_len = EtherHdr::LEN + vlan_id.map_or(0, |_| VlanTag::LEN);
         let lengths = match l3 {
-            ResolvedHeader::Arp { .. } => Lengths::Arp(l2_len + ArpHdr::LEN),
+            ResolvedHeader::Arp { .. } => {
+                let signature_len = if self.is_signed() { Signature::LEN } else { 0 };
+                Lengths::Arp(l2_len + ArpHdr::LEN + signature_len)
+            }
             _ => {
                 let hdr_len = match l3 {
                     ResolvedHeader::Ipv4 { .. } => Ipv4Hdr::LEN,
@@ -283,6 +293,14 @@ impl FlowConfig {
                 ensure!(
                     self.size.min() as usize >= FCS_LEN + headers,
                     "flow {:?}: size ({}) is too small for its headers",
+                    self.name,
+                    self.size.min()
+                );
+                let signed = FCS_LEN + headers + Signature::LEN;
+                ensure!(
+                    !self.is_signed() || self.size.min() as usize >= signed,
+                    "flow {:?}: size {} leaves no room for the signature that counts \
+                     received frames; use at least {signed}, or leave out \"rx_names\"",
                     self.name,
                     self.size.min()
                 );
@@ -315,8 +333,9 @@ impl FlowConfig {
             .with_context(|| format!("flow {:?} on port {:?}", self.name, self.tx_name))
     }
 
-    /// The precomputed cycle of frames.
-    pub fn frames(&self) -> Result<Vec<Vec<u8>>> {
+    /// The precomputed cycle of frames, which carry `signature`. One has to be
+    /// given if, and only if, the flow [is signed](Self::is_signed).
+    pub fn frames(&self, signature: Option<Signature>) -> Result<Vec<Vec<u8>>> {
         let Shape {
             dst,
             src,
@@ -325,6 +344,17 @@ impl FlowConfig {
             period,
             lengths,
         } = self.shape()?;
+        ensure!(
+            signature.is_some() == self.is_signed(),
+            "flow {:?}: a signature is {} for a flow {} rx_names",
+            self.name,
+            if signature.is_some() {
+                "given"
+            } else {
+                "missing"
+            },
+            if self.is_signed() { "with" } else { "without" }
+        );
         let dst_r = self.resolve(dst)?;
         let src_r = self.resolve(src)?;
         let vlan_id_r = vlan_id.map(|id| self.resolve(id)).transpose()?;
@@ -356,7 +386,7 @@ impl FlowConfig {
             Lengths::Ip { headers } => sizes[i] as usize - FCS_LEN - headers,
         };
 
-        let frames: Vec<Vec<u8>> = match l3 {
+        let mut frames: Vec<Vec<u8>> = match l3 {
             ResolvedHeader::Ipv4 {
                 src,
                 dst,
@@ -451,6 +481,13 @@ impl FlowConfig {
             ),
         };
 
+        if let Some(signature) = signature {
+            for frame in &mut frames {
+                signature
+                    .write_to(frame)
+                    .with_context(|| format!("flow {:?}", self.name))?;
+            }
+        }
         Ok(frames)
     }
 
@@ -460,6 +497,7 @@ impl FlowConfig {
     pub fn expand(
         &self,
         flow_counters: Arc<PortCounters>,
+        signature: Option<Signature>,
         link_speed: Option<u32>,
     ) -> Result<TxPattern> {
         let rate = self.rate(link_speed)?;
@@ -469,7 +507,7 @@ impl FlowConfig {
             .map(|burst| Ok::<_, anyhow::Error>((burst.packets, burst.gap.resolve(link_speed)?)))
             .transpose()
             .with_context(|| format!("flow {:?} on port {:?}", self.name, self.tx_name))?;
-        let frames = self.frames()?;
+        let frames = self.frames(signature)?;
 
         let pattern = TxPattern::cycle(frames, self.duration.count, rate, flow_counters);
         Ok(match burst {
@@ -486,6 +524,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    const SIGNATURE: Option<Signature> = Some(Signature::new([0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6]));
 
     fn ethernet(src: [u8; 6], dst: [u8; 6]) -> ResolvedHeader {
         ResolvedHeader::Ethernet {
@@ -523,7 +563,9 @@ mod tests {
                 protocol: Pattern::Value(17),
             },
         ]);
-        let pattern = flow.expand(Arc::new(PortCounters::new()), None).unwrap();
+        let pattern = flow
+            .expand(Arc::new(PortCounters::new()), None, None)
+            .unwrap();
         let expected = StreamSpec {
             src_mac: MacAddr::new([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]),
             dst_mac: MacAddr::new([0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB]),
@@ -556,10 +598,10 @@ mod tests {
         })))
         .unwrap();
         let pattern = flow
-            .expand(Arc::new(PortCounters::new()), Some(1000))
+            .expand(Arc::new(PortCounters::new()), None, Some(1000))
             .unwrap();
 
-        let frames = flow.frames().unwrap();
+        let frames = flow.frames(None).unwrap();
 
         assert_eq!(frames.len(), 3);
         for (i, frame) in frames.iter().enumerate() {
@@ -589,7 +631,9 @@ mod tests {
                 protocol: Pattern::Value(17),
             },
         ]);
-        let pattern = flow.expand(Arc::new(PortCounters::new()), None).unwrap();
+        let pattern = flow
+            .expand(Arc::new(PortCounters::new()), None, None)
+            .unwrap();
         // src cycles over 4 values, everything else is fixed: period 4.
         assert_eq!(pattern.frame_count(), 4);
     }
@@ -598,7 +642,7 @@ mod tests {
     fn rejects_a_flow_without_an_l3_header() {
         let flow = base_flow(vec![ethernet([0; 6], [0xFF; 6])]);
         let err = flow
-            .expand(Arc::new(PortCounters::new()), None)
+            .expand(Arc::new(PortCounters::new()), None, None)
             .unwrap_err();
         assert!(err.to_string().contains("ipv4, ipv6, arp"));
     }
@@ -616,7 +660,7 @@ mod tests {
         ]);
         flow.size = FrameSize::Fixed(1);
         let err = flow
-            .expand(Arc::new(PortCounters::new()), None)
+            .expand(Arc::new(PortCounters::new()), None, None)
             .unwrap_err();
         assert!(err.to_string().contains("too small"));
     }
@@ -731,7 +775,7 @@ mod tests {
                 let pattern = FlowConfig::try_from(flow)
                     .and_then(|c| {
                         c.check_frame_size(1500)?;
-                        c.expand(Arc::new(PortCounters::new()), None)
+                        c.expand(Arc::new(PortCounters::new()), None, None)
                     })
                     .unwrap();
                 assert_eq!(pattern.frame_at(0).len(), 1518, "{l3}, vlan: {vlan}");
@@ -753,7 +797,7 @@ mod tests {
                 {"choice": l3, l3: {}},
             ]}));
             let Err(err) = FlowConfig::try_from(flow)
-                .and_then(|c| c.expand(Arc::new(PortCounters::new()), None))
+                .and_then(|c| c.expand(Arc::new(PortCounters::new()), None, None))
             else {
                 panic!("{l3}: expected an error");
             };
@@ -771,7 +815,7 @@ mod tests {
             {"choice": "ipv4", "ipv4": {}},
         ]}));
         let pattern = FlowConfig::try_from(flow)
-            .and_then(|c| c.expand(Arc::new(PortCounters::new()), None))
+            .and_then(|c| c.expand(Arc::new(PortCounters::new()), None, None))
             .unwrap();
         assert_eq!(pattern.frame_count(), 65536);
     }
@@ -818,7 +862,7 @@ mod tests {
         ] {
             let id = json!({"choice": choice, choice: {"start": start, "step": 1, "count": 3}});
             let pattern = FlowConfig::try_from(otg_flow(vlan_flow(id)))
-                .and_then(|c| c.expand(Arc::new(PortCounters::new()), None))
+                .and_then(|c| c.expand(Arc::new(PortCounters::new()), None, None))
                 .unwrap();
             let vids = [0, 1, 2].map(|i| {
                 let tag = VlanTag::parse(&pattern.frame_at(i)[EtherHdr::LEN..]).unwrap();
@@ -898,7 +942,9 @@ mod tests {
                     let flow = FlowConfig::try_from(flow).unwrap();
 
                     let bytes = flow.table_bytes().unwrap();
-                    let pattern = flow.expand(Arc::new(PortCounters::new()), None).unwrap();
+                    let pattern = flow
+                        .expand(Arc::new(PortCounters::new()), None, None)
+                        .unwrap();
 
                     assert_eq!(pattern.frame_count() as u64, period, "{case}");
                     assert_eq!(pattern.frame_at(0).len(), frame_len, "{case}");
@@ -960,7 +1006,7 @@ mod tests {
 
     fn expand(extra: serde_json::Value) -> Result<TxPattern> {
         FlowConfig::try_from(otg_flow(extra))
-            .and_then(|c| c.expand(Arc::new(PortCounters::new()), None))
+            .and_then(|c| c.expand(Arc::new(PortCounters::new()), None, None))
     }
 
     fn frames(pattern: &TxPattern) -> Vec<Vec<u8>> {
@@ -1153,7 +1199,9 @@ mod tests {
                 "size": size,
             }));
             let flow = FlowConfig::try_from(flow).unwrap();
-            let pattern = flow.expand(Arc::new(PortCounters::new()), None).unwrap();
+            let pattern = flow
+                .expand(Arc::new(PortCounters::new()), None, None)
+                .unwrap();
             let bytes: u64 = frames(&pattern)
                 .iter()
                 .map(|f| f.len() as u64 + FRAME_OVERHEAD)
@@ -1182,12 +1230,12 @@ mod tests {
         let flow = FlowConfig::try_from(flow).unwrap();
         assert!(flow.needs_link_speed());
         let pattern = flow
-            .expand(Arc::new(PortCounters::new()), Some(10_000))
+            .expand(Arc::new(PortCounters::new()), None, Some(10_000))
             .unwrap();
         assert_eq!(pattern.rate(), Some(Rate::LineBps(2_500_000_000)));
 
         let msg = flow
-            .expand(Arc::new(PortCounters::new()), None)
+            .expand(Arc::new(PortCounters::new()), None, None)
             .unwrap_err();
         let msg = format!("{msg:#}");
         for part in ["flow \"f1\"", "port \"p1\"", "link speed", "link is down"] {
@@ -1213,7 +1261,9 @@ mod tests {
         let flow = burst_flow(json!({"bursts": 3, "packets": 7,
             "inter_burst_gap": {"choice": "nanoseconds", "nanoseconds": 500}}));
         assert!(!flow.needs_link_speed());
-        let pattern = flow.expand(Arc::new(PortCounters::new()), None).unwrap();
+        let pattern = flow
+            .expand(Arc::new(PortCounters::new()), None, None)
+            .unwrap();
         assert_eq!(pattern.count(), TxCount::Fixed(21));
         assert_eq!(
             pattern.burst(),
@@ -1221,7 +1271,9 @@ mod tests {
         );
 
         let endless = burst_flow(json!({"packets": 7}));
-        let pattern = endless.expand(Arc::new(PortCounters::new()), None).unwrap();
+        let pattern = endless
+            .expand(Arc::new(PortCounters::new()), None, None)
+            .unwrap();
         assert_eq!(pattern.count(), TxCount::Continuous);
     }
 
@@ -1230,14 +1282,14 @@ mod tests {
         let flow = burst_flow(json!({"inter_burst_gap": {"bytes": 1250}}));
         assert!(flow.needs_link_speed());
         let pattern = flow
-            .expand(Arc::new(PortCounters::new()), Some(100))
+            .expand(Arc::new(PortCounters::new()), None, Some(100))
             .unwrap();
         assert_eq!(
             pattern.burst(),
             Some((1, std::time::Duration::from_micros(100)))
         );
         let err = flow
-            .expand(Arc::new(PortCounters::new()), None)
+            .expand(Arc::new(PortCounters::new()), None, None)
             .unwrap_err();
         let msg = format!("{err:#}");
         for part in ["flow \"f1\"", "port \"p1\"", "link speed"] {
@@ -1248,8 +1300,185 @@ mod tests {
     #[test]
     fn a_flow_without_a_size_expands_to_64_byte_frames_with_fcs() {
         let pattern = FlowConfig::try_from(otg_flow(json!({})))
-            .and_then(|c| c.expand(Arc::new(PortCounters::new()), None))
+            .and_then(|c| c.expand(Arc::new(PortCounters::new()), None, None))
             .unwrap();
         assert_eq!(pattern.frame_at(0).len(), 60);
+    }
+
+    fn received_by(rx_names: &[&str], extra: serde_json::Value) -> FlowConfig {
+        let mut flow = otg_flow(extra);
+        flow.tx_rx.port.as_mut().unwrap().rx_names =
+            rx_names.iter().map(|n| n.to_string()).collect();
+        FlowConfig::try_from(flow).unwrap()
+    }
+
+    fn packet(vlan: bool, l3: &str, l3_fields: serde_json::Value) -> serde_json::Value {
+        let mut packet = vec![json!({"choice": "ethernet"})];
+        if vlan {
+            packet.push(json!({"choice": "vlan", "vlan": {}}));
+        }
+        packet.push(json!({"choice": l3, l3: l3_fields}));
+        json!(packet)
+    }
+
+    #[test]
+    fn every_frame_of_a_flow_with_rx_names_is_signed() {
+        for l3 in ["ipv4", "ipv6", "arp"] {
+            for vlan in [false, true] {
+                let extra = json!({
+                    "packet": packet(vlan, l3, json!({})),
+                    "size": increment_size(100, 300, 100),
+                });
+                let flow = received_by(&["p2"], extra);
+
+                let frames = flow.frames(SIGNATURE).unwrap();
+                let pattern = flow
+                    .expand(Arc::new(PortCounters::new()), SIGNATURE, None)
+                    .unwrap();
+
+                let l2 = 14 + if vlan { 4 } else { 0 };
+                let lengths: Vec<usize> = frames.iter().map(Vec::len).collect();
+                if l3 == "arp" {
+                    assert_eq!(lengths, [l2 + 28 + 6], "vlan: {vlan}");
+                } else {
+                    assert_eq!(lengths, [96, 196, 296], "{l3}, vlan: {vlan}");
+                }
+                for (i, frame) in frames.iter().enumerate() {
+                    assert_eq!(
+                        frame[frame.len() - 6..],
+                        [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6],
+                        "{l3}, vlan: {vlan}, frame {i}"
+                    );
+                    assert_eq!(pattern.frame_at(i).len(), frame.len());
+                    assert_eq!(
+                        pattern.frame_at(i)[frame.len() - 6..],
+                        frame[frame.len() - 6..]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_signature_the_payload_of_the_frames_is_left_as_it_is() {
+        let flow = received_by(&[], json!({}));
+
+        let expected = StreamSpec {
+            src_mac: MacAddr::new([0; 6]),
+            dst_mac: MacAddr::new([0; 6]),
+            vlan: None,
+            l3: L3Spec::Ipv4 {
+                src: Ipv4Addr::UNSPECIFIED,
+                dst: Ipv4Addr::UNSPECIFIED,
+                ttl: 64,
+                protocol: 61,
+            },
+            payload_len: 26,
+            count: 1,
+            rate: None,
+        };
+        let frames = flow.frames(None).unwrap();
+
+        assert_eq!(frames.len(), 1);
+        let built = &frames[0];
+        // Whatever the defaults of the header fields are, the payload is
+        // zeros and nothing follows it.
+        assert_eq!(built.len(), expected.frame_len());
+        assert_eq!(built[34..], [0; 26]);
+
+        let arp = received_by(&[], json!({"packet": packet(false, "arp", json!({}))}));
+        assert_eq!(arp.frames(None).unwrap()[0].len(), 42);
+    }
+
+    #[test]
+    fn a_flow_with_rx_names_needs_room_for_the_signature() {
+        // FCS, headers and signature.
+        for (vlan, l3, smallest) in [
+            (false, "ipv4", 44),
+            (true, "ipv4", 48),
+            (false, "ipv6", 64),
+            (true, "ipv6", 68),
+        ] {
+            let flow = |size: serde_json::Value, rx_names: &[&str]| {
+                let extra = json!({"packet": packet(vlan, l3, json!({})), "size": size});
+                received_by(rx_names, extra)
+            };
+            let outcome = |flow: FlowConfig| {
+                let table = flow.table_bytes().map(drop);
+                let signature = SIGNATURE.filter(|_| !flow.rx_names.is_empty());
+                let frames = flow.frames(signature).map(drop);
+                assert_eq!(table.is_ok(), frames.is_ok(), "{l3}, vlan: {vlan}");
+                frames.map_err(|e| e.to_string())
+            };
+
+            for size in [json!({"fixed": smallest}), increment_size(smallest, 100, 1)] {
+                assert_eq!(outcome(flow(size, &["p2"])), Ok(()), "{l3}, vlan: {vlan}");
+            }
+            let small = smallest - 1;
+            for size in [json!({"fixed": small}), increment_size(small, 100, 1)] {
+                assert_eq!(
+                    outcome(flow(size.clone(), &["p2"])),
+                    Err(format!(
+                        "flow \"f1\": size {small} leaves no room for the signature that \
+                         counts received frames; use at least {smallest}, or leave out \
+                         \"rx_names\""
+                    )),
+                    "{l3}, vlan: {vlan}, {size}"
+                );
+                assert_eq!(outcome(flow(size, &[])), Ok(()), "{l3}, vlan: {vlan}");
+            }
+            // Too small for the headers is reported as before.
+            let msg = outcome(flow(json!({"fixed": 20}), &["p2"])).unwrap_err();
+            assert!(msg.contains("too small for its headers"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn the_table_of_a_signed_arp_flow_counts_the_signature() {
+        for (vlan, rx_names, len) in [
+            (false, &["p2"][..], 48),
+            (true, &["p2"][..], 52),
+            (false, &[][..], 42),
+        ] {
+            let flow = received_by(rx_names, json!({"packet": packet(vlan, "arp", json!({}))}));
+
+            assert_eq!(
+                flow.table_bytes().unwrap(),
+                len + FRAME_OVERHEAD,
+                "vlan: {vlan}, {rx_names:?}"
+            );
+            let signature = SIGNATURE.filter(|_| !rx_names.is_empty());
+            assert_eq!(flow.frames(signature).unwrap()[0].len() as u64, len);
+        }
+    }
+
+    #[test]
+    fn a_signed_arp_frame_takes_no_more_memory_than_its_bytes() {
+        for vlan in [false, true] {
+            let flow = received_by(&["p2"], json!({"packet": packet(vlan, "arp", json!({}))}));
+
+            for frame in flow.frames(SIGNATURE).unwrap() {
+                // What `table_bytes` counts.
+                assert_eq!(frame.capacity(), frame.len(), "vlan: {vlan}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_signature_is_refused_where_it_does_not_fit_the_flow() {
+        for (rx_names, signature) in [(&["p2"][..], None), (&[][..], SIGNATURE)] {
+            let flow = received_by(rx_names, json!({}));
+
+            let frames = flow.frames(signature).unwrap_err();
+            let pattern = flow
+                .expand(Arc::new(PortCounters::new()), signature, None)
+                .unwrap_err();
+
+            for error in [frames, pattern] {
+                let msg = error.to_string();
+                assert!(msg.contains("flow \"f1\""), "{msg}");
+                assert!(msg.contains("signature"), "{msg}");
+            }
+        }
     }
 }

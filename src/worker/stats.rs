@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
-/// Software-side traffic counters of one port, shared between the
+/// Software-side traffic counters of one port or one flow, shared between the
 /// workers that update them and the readers (stats API, end-of-run
 /// summary). Updates are relaxed atomic adds so the hot path pays no
 /// more than a plain increment; readers only need eventually-consistent

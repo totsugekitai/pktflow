@@ -319,6 +319,22 @@ pub struct Flow {
     pub duration: Option<Duration>,
 }
 
+impl Flow {
+    /// The ports that are to receive the frames of the flow.
+    pub fn rx_names(&self) -> &[String] {
+        self.tx_rx
+            .port
+            .as_ref()
+            .map_or(&[], |port| port.rx_names.as_slice())
+    }
+}
+
+/// Whether the frames of a flow with these `rx_names` are signed, so that those
+/// received are counted.
+pub fn is_signed(rx_names: &[String]) -> bool {
+    !rx_names.is_empty()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TxRx {
     #[serde(default = "default_choice_port")]

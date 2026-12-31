@@ -25,6 +25,7 @@ use crate::{
         log::LogWorker,
         pcap::PcapWorker,
         rx::RxWorker,
+        rx_flows::RxFlows,
         stats::PortCounters,
         tx::{PatternQueue, TxCount, TxPattern, TxWorker},
     },
@@ -196,7 +197,15 @@ fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
                 tx_counters.clone(),
             )
         },
-        |stop| RxWorker::new(rx_port.clone(), stop, rx_counters.clone()),
+        |stop| {
+            // One-shot mode counts received frames per port only.
+            RxWorker::new(
+                rx_port.clone(),
+                stop,
+                rx_counters.clone(),
+                RxFlows::default(),
+            )
+        },
         || rx_port.write().unwrap().disable_capture(),
     )?;
     let tx = tx_counters.snapshot();

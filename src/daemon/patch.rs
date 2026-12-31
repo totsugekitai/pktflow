@@ -9,7 +9,9 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::{
     config::PortConfig,
     daemon::{
-        flows::{PortUpdate, Resources, RunningFlows, check_running_flows, plan_update},
+        flows::{
+            FlowCounters, PortUpdate, Resources, RunningFlows, check_running_flows, plan_update,
+        },
         otg::{model, patch::FlowsUpdate},
         validate_flows,
     },
@@ -67,11 +69,19 @@ pub fn plan_config_update(
     update: &FlowsUpdate,
     ports: &HashMap<String, PortConfig>,
     running: &RunningFlows,
+    counters: &HashMap<String, FlowCounters>,
     resources: &Resources,
 ) -> Result<PlannedUpdate> {
     let flows = update_flows(current, update, ports)?;
     let target: Vec<String> = update.flows.iter().map(|f| f.name.clone()).collect();
-    let workers = plan_update(&target, update.properties, running, &flows, resources)?;
+    let workers = plan_update(
+        &target,
+        update.properties,
+        running,
+        &flows,
+        counters,
+        resources,
+    )?;
     Ok(PlannedUpdate { flows, workers })
 }
 
@@ -147,7 +157,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{daemon::otg::patch::Properties, proto::stream::Rate};
+    use crate::{
+        daemon::otg::patch::Properties,
+        proto::{signature::SignatureSource, stream::Rate},
+    };
 
     const BOTH: Properties = Properties {
         rate: true,
@@ -404,6 +417,12 @@ mod tests {
     /// worker of "p1" and frame tables of at most `table_bytes`.
     fn plan(current: &Flows, flows: Vec<model::Flow>, table_bytes: u64) -> Result<PlannedUpdate> {
         let in_worker = names(&["a"]);
+        let signatures = SignatureSource::new();
+        // Its flows have no rx_names.
+        let counters = FlowCounters {
+            signature: None,
+            counters: Default::default(),
+        };
         plan_config_update(
             current,
             &FlowsUpdate {
@@ -412,9 +431,11 @@ mod tests {
             },
             &ports(),
             &RunningFlows::from([("p1", &in_worker[..])]),
+            &HashMap::from([("a".to_string(), counters)]),
             &Resources {
                 table_bytes,
                 link_speed: &|port| panic!("the link speed of port {port:?} was read"),
+                signatures: &signatures,
             },
         )
     }
