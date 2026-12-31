@@ -22,26 +22,27 @@ pktflow is one process with two modes. One-shot mode sends the streams of a conf
 | `src/main.rs` | Entry point: startup and shutdown order, one-shot mode |
 | `src/config.rs` | Parses and validates the TOML file. Also defines `PortConfig` and `PciAddr`, the validated port settings used by both modes |
 | `src/capture_file.rs` | Creates capture files, which only their owner may access. For one-shot mode, also decides what to do with an existing path, and opens it as the user who ran sudo |
+| `src/capture_format.rs` | The formats of capture files: writes pcap, and finds a slice of the packets in a pcap or pcapng file |
 | `src/log.rs` | Installs the `tracing` subscriber, which formats records and queues them |
 | `src/signal.rs` | SIGINT handler and its process-wide flag |
-| `src/proto/` | Wire formats: parsing, building, and dumping frames. No I/O |
+| `src/proto/` | Wire formats: parsing, building, dumping, and filtering frames. No I/O |
 | `src/worker/` | Long-running loops, one per lcore, and the counters and the stop and pause flags shared with them |
 | `src/backend/mod.rs` | The traits `Backend`, `Port`, and `Worker`: packet I/O at the level of frames |
-| `src/backend/dpdk/` | The DPDK implementation: EAL, lcores, ports, queues, mempools, mbufs, pcapng |
+| `src/backend/dpdk/` | The DPDK implementation: EAL, lcores, ports, queues, mempools, mbufs, captures |
 | `src/backend/dpdk/adapter/` | C wrapper around DPDK. `dpdk_api.h` is the only header Rust sees |
 | `src/daemon/mod.rs` | The daemon loop: owns ports, flows, and captures, and executes commands one at a time |
 | `src/daemon/ports.rs`, `flows.rs`, `memory.rs` | Decisions of the daemon loop as code that does not touch DPDK and can be unit tested |
 | `src/daemon/api.rs` | OTG endpoints: turns requests into commands and replies into responses |
 | `src/daemon/access.rs` | Decides from the headers of a request whether the API accepts it |
 | `src/daemon/http.rs` | HTTP transport: connections, limits, timeouts, shutdown |
-| `src/daemon/otg/` | OTG data model, header field patterns, frame sizes, and expansion of flows into frames |
+| `src/daemon/otg/` | OTG data model, header field patterns, frame sizes, expansion of flows into frames, and capture settings |
 
 ## Dependency rules
 
 - `proto` depends on no other module of pktflow.
-- `backend` and `worker` do not depend on `daemon`. `backend` uses only the header lengths of `proto`.
+- `backend` and `worker` do not depend on `daemon`. `backend` uses only the header lengths and the frame filter of `proto`.
 - Only `backend/dpdk` uses the generated FFI bindings, which are private to it.
-- `TxWorker` and `RxWorker` reach ports only through the `backend::Port` trait. `PcapWorker` is the exception: it uses the DPDK pcapng types directly.
+- `TxWorker` and `RxWorker` reach ports only through the `backend::Port` trait. `PcapWorker` is the exception: it uses the capture types of the DPDK backend directly.
 - `daemon/api.rs` and `daemon/http.rs` never touch DPDK. They talk to the daemon loop through a channel.
 - `async` code stays inside the API thread (see [ADR 0005](../adr/0005-hyper-http-server.md)).
 

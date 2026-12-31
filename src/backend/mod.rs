@@ -3,7 +3,10 @@ use std::sync::{Arc, RwLock};
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::proto::{ether::EtherHdr, vlan::VlanTag};
+use crate::{
+    capture_format::CaptureFormat,
+    proto::{ether::EtherHdr, filter::FrameFilter, vlan::VlanTag},
+};
 
 pub mod dpdk;
 
@@ -22,6 +25,14 @@ pub const fn max_frame_len(mtu: u16) -> usize {
 /// Longest frame, without the FCS, that a port sends with the default MTU,
 /// VLAN tag included.
 pub const MAX_FRAME_LEN: usize = max_frame_len(DEFAULT_MTU);
+
+/// What a capture does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureSettings {
+    pub format: CaptureFormat,
+    /// The frames that are captured.
+    pub filter: FrameFilter,
+}
 
 /// Hardware-level counters of one port as reported by the backend
 /// (`rte_eth_stats` for DPDK). Values are cumulative since port start.

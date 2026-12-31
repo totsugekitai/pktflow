@@ -49,7 +49,7 @@ A new branch without commits also passes the first check. If no merged PR matche
 - Worktrees with packet captures. They are ignored by git, so `git worktree remove` would delete them without a warning. Check with:
 
   ```bash
-  git -C <worktree> ls-files --others --ignored --exclude-standard -- '*.pcapng'
+  git -C <worktree> ls-files --others --ignored --exclude-standard -- '*.pcap' '*.pcapng'
   ```
 
 - Worktrees with a detached HEAD
@@ -70,7 +70,7 @@ If there is nothing to delete, report that and finish. Otherwise, ask the user t
 
 ## 4. Delete
 
-Run from the main checkout (`git -C <main checkout>`). For each approved item, repeat the `.pcapng` check and confirm that the branch tip is still the SHA shown in step 3. Skip the item if anything has changed. Then, in this order:
+Run from the main checkout (`git -C <main checkout>`). For each approved item, repeat the check for capture files and confirm that the branch tip is still the SHA shown in step 3. Skip the item if anything has changed. Then, in this order:
 
 1. `git worktree remove <path>`, or `git worktree prune` for entries whose directory is gone
 2. `git branch -d <branch>`. Use `-D` only for a branch whose tip matched a merged PR in step 2

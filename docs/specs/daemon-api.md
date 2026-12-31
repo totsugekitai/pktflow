@@ -8,7 +8,7 @@ In daemon mode, `pktflow` is controlled through a subset of the [Open Traffic Ge
 | GET    | `/config`               | Get the current configuration                      |
 | POST   | `/control/state`        | Start, stop, pause, and resume traffic, start/stop captures, set the link state |
 | POST   | `/monitor/metrics`      | Get port or flow metrics                           |
-| POST   | `/monitor/capture`      | Download a capture (pcapng)                        |
+| POST   | `/monitor/capture`      | Download a capture (pcap or pcapng)                |
 | GET    | `/capabilities/version` | Get version information                            |
 
 See [Unsupported OTG features](#unsupported-otg-features) for the parts of the OTG API that are not implemented.
@@ -61,7 +61,7 @@ curl -X POST localhost:7878/config -d '{
     {"name": "p2", "location": "0000:02:00.1?rxq=1&txq=1&rxd=2048"}
   ],
   "captures": [
-    {"name": "cap1", "port_names": ["p2"]}
+    {"name": "cap1", "port_names": ["p2"], "format": "pcapng"}
   ],
   "flows": [
     {
@@ -121,7 +121,7 @@ curl -X POST localhost:7878/config -d '{
 # → {"warnings":[]}
 ```
 
-- `warnings` names the settings that were accepted but have no effect: `metric_tags`, `gap` and `delay` of a duration, `filters` of a capture, and all of `layer1` but `mtu` (and `promiscuous`: `true`). They are also logged, and `GET /config` returns them as they were sent
+- `warnings` names the settings that were accepted but have no effect: `metric_tags`, `gap` and `delay` of a duration, and all of `layer1` but `mtu` (and `promiscuous`: `true`). They are also logged, and `GET /config` returns them as they were sent
 - `POST /config` replaces the whole configuration. Always send every port, capture, and flow you want to keep; `{}` removes everything
 - If the request fails, the previous configuration stays in effect. Ports that had already been removed are brought up again, so reception on them is briefly interrupted and a link set `down` is up again. If a port cannot be brought back, the error names it and `GET /config` no longer lists it (flows, captures, and `layer1` may still refer to it)
 - Adding a port brings it up and starts receiving immediately. There is no separate operation to start or stop Rx
@@ -234,7 +234,22 @@ curl -X POST localhost:7878/control/state -d '{
 curl -X POST localhost:7878/monitor/capture -d '{"port_name": "p2"}' -o rx.pcapng
 ```
 
-This stops the capture if it is still running. To stop it without downloading, set the capture state to `"stop"` as in step 2. On error, the error JSON is written to the output file; add `--fail-with-body` to make `curl` report it.
+This stops the capture if it is still running. To stop it without downloading, set the capture state to `"stop"` as in step 2. The file has the `format` that was configured when the capture was started. On error, the error JSON is written to the output file; add `--fail-with-body` to make `curl` report it.
+
+To get only some of the packets, ask for a slice:
+
+```shell
+curl -X POST localhost:7878/monitor/capture -d '{
+  "port_name": "p2",
+  "packets": {"choice": "slice", "slice": {"choice": "initial", "initial": {"start": 1, "count": 100}}}
+}' -o first.pcapng
+```
+
+- `start` is the position of the first packet, counted from 1 (default: 1), and `count` the largest number of packets to return (default: 100). Both must be at least 1
+- The result is a complete capture file. If the capture has fewer packets, it holds those that exist, which may be none
+- Packets that the `filters` left out are not in the capture, so they do not count
+- A pcapng slice has no interface statistics, because those describe the whole capture
+- A slice also stops a running capture. The file stays, so any number of slices can be downloaded until the next capture on the port is started
 
 ## 7. Set the link state
 
@@ -276,9 +291,42 @@ With some NICs, such as those using mlx5, the MTU is a setting of the kernel's n
 
 ## captures
 
-- port_names: ports to capture on
-- format: only `pcapng` (default)
-- filters: ignored with a warning
+- name: must be unique
+- port_names: ports to capture on. A port can be listed only once in all captures
+- format: `pcap` (default) or `pcapng`. `pcap` is the classic format that every tool reads, with time stamps in microseconds. `pcapng` has nanoseconds, and the numbers of received and dropped packets. If the file cannot be written any more, for example because the disk is full, it ends there, and an error is logged
+- filters: which frames to capture, see [Capture filters](#capture-filters) (default: all)
+
+The settings apply from the next start of the capture. A running capture keeps those it was started with.
+
+### Capture filters
+
+```json
+{"name": "cap1", "port_names": ["p2"], "filters": [
+  {"choice": "ethernet", "ethernet": {"src": {"value": "001122334455"}}},
+  {"choice": "vlan", "vlan": {"id": {"value": "64"}}},
+  {"choice": "ipv4", "ipv4": {"dst": {"value": "0a000100", "mask": "ffffff00"}, "protocol": {"value": "11", "negate": true}}},
+  {"choice": "custom", "custom": {"offset": 16, "bit_length": 16, "value": "0035"}}
+]}
+```
+
+A frame is captured if it matches all filters, at most 32, and all fields given in them. The example captures frames from 00:11:22:33:44:55 with VLAN id 100 to 10.0.1.0/24 whose protocol is not UDP and whose third and fourth byte after the IPv4 header are 0x0035.
+
+| Filter | Fields |
+|--------|--------|
+| `ethernet` | dst, src, ether_type (the one right after the addresses, so 8100 for a frame with a VLAN tag) |
+| `vlan` | priority, cfi, id, protocol (the EtherType after the tag) |
+| `ipv4` | version, header_length (in 32-bit words), priority (the whole byte), total_length, identification, reserved, dont_fragment, more_fragments, fragment_offset, time_to_live, protocol, header_checksum, src, dst |
+| `ipv6` | version, traffic_class, flow_label, payload_length, next_header, hop_limit, src, dst |
+| `custom` (default) | offset, bit_length, value, mask, negate |
+
+- `value` and `mask` are hexadecimal numbers (default: `00`), with or without `0x`. A `value` of `64` is 100 in decimal. They must fit into the field
+- Only the bits that are 1 in `mask` are compared. A mask of 0, the default, compares the whole field
+- `negate`: `true` matches frames whose field has another value
+- All fields are optional. A header filter without any matches the frames that have the header. A `custom` filter without any uses the defaults, so it matches frames whose first 8 bits are 0. A frame without the header, or too short for the field, never matches, also with `negate`
+- The headers are found wherever they are in the frame: `ipv4` and `ipv6` also behind VLAN tags (EtherType 8100 or 88a8). The first `vlan` filter is for the outermost tag, the second for the next one, and so on
+- `custom` compares `bit_length` bits (from 1 to 128, default: 8). Its `offset` is in bits (default: 0) and counts from the end of what the filter before it in the list is for: of the header, including the options of an IPv4 header, or of the bits of another `custom`. For the first filter it counts from the start of the frame
+- Port metrics count all received frames, also those that are not captured
+- `pfc_queue` of `ethernet` is an error, because it is not part of a frame
 
 ## flows
 
@@ -367,8 +415,8 @@ Each field takes one of these patterns:
 - 404: unknown endpoint
 - 408: the request body did not arrive in time
 - 413: the request body is too large
-- 500: the capture file could not be read, or an internal error
-- 503: the daemon is shutting down
+- 500: the capture file could not be read or is damaged, or an internal error
+- 503: the daemon is shutting down, or two slices of captures are already being read (see [Limits](#limits)). The message says which
 
 Requests whose request line or headers are not valid HTTP (400) or are too large (431) are answered without a JSON body.
 
@@ -380,6 +428,7 @@ Requests whose request line or headers are not valid HTTP (400) or are too large
 - Connections per client address: 16 at a time. Further ones are closed without a response: at once, or, while all 64 connections are taken, when one of those becomes free. Clients behind the same NAT, proxy, or SSH tunnel share one address, and so this limit
 - A connection is closed if no complete request header arrives within 30 seconds, which includes idle keep-alive connections
 - The whole request body must arrive within 30 seconds
+- Slices of captures: 2 are read at a time. A further request for a slice is refused with status 503. The capture is stopped all the same, so the request can simply be repeated. A slice of a large capture can take a while, because the file is read from its start
 - A connection is closed about 30 seconds after the client stops reading the response, for example when a download is paused. A slow download is not interrupted, unless it is so slow (a few KiB/s or less) that it looks stopped. All this also applies to a response the daemon has finished sending, except that on a keep-alive connection the 30 seconds only start once the time to wait for the next request header is over
 
 # Unsupported OTG features
@@ -393,7 +442,7 @@ Not implemented yet:
 | Pattern `metric_tags` | [#12](https://github.com/totsugekitai/pktflow/issues/12) |
 | `gap` and `delay` of a flow `duration` | [#75](https://github.com/totsugekitai/pktflow/issues/75) |
 | `layer1` settings other than `mtu` and `promiscuous` | [#76](https://github.com/totsugekitai/pktflow/issues/76) |
-| Capture `filters`, `format` `pcap`, downloading a `slice` of the packets | [#13](https://github.com/totsugekitai/pktflow/issues/13) |
+| Capture `overwrite` and `packet_size` | [#81](https://github.com/totsugekitai/pktflow/issues/81) |
 | `POST /control/state` with the choice `protocol`, `devices` in the configuration | [#51](https://github.com/totsugekitai/pktflow/issues/51) |
 | `POST /monitor/states` | [#52](https://github.com/totsugekitai/pktflow/issues/52) |
 | `POST /control/action` | [#53](https://github.com/totsugekitai/pktflow/issues/53) |

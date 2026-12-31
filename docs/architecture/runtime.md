@@ -22,7 +22,7 @@ The API server runs on its own OS thread, not on a worker lcore.
 
 **Rx**: the Rx worker polls `Port::recv_frames` without pause and counts what arrives. Payloads are not kept.
 
-**Capture**: while a capture is attached, the port copies each received mbuf into a separate capture mempool on the Rx lcore, so that timestamps are taken on arrival, and queues the copy. The capture worker writes the queue to a pcapng file. If it falls behind, the capture pool runs dry and further packets are dropped from the capture. Rx never waits for the disk.
+**Capture**: while a capture is attached, the port copies each received mbuf that matches the filters of the capture into a separate capture mempool on the Rx lcore, so that timestamps are taken on arrival, and queues the copy. The capture worker writes the queue to a pcapng or pcap file. If it falls behind, the capture pool runs dry and further packets are dropped from the capture. Rx never waits for the disk.
 
 **Logs**: a record is formatted on the core that emits it and sent over a channel. Only the log worker writes to stdout.
 
@@ -35,7 +35,7 @@ client -> http.rs -> api.rs --Command--> daemon loop --> backend
 client <- http.rs <- api.rs <---Reply--- (main lcore)
 ```
 
-The daemon loop executes commands one at a time, which keeps every control call to DPDK on one thread. A slow command delays the ones after it.
+The daemon loop executes commands one at a time, which keeps every control call to DPDK on one thread. A slow command delays the ones after it. Finding a slice in a large capture file is slow, so the daemon loop only opens the file, and a thread of the API server's runtime reads it.
 
 ## Shared state
 

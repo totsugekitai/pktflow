@@ -61,6 +61,9 @@ impl EtherType {
     pub const IPV4: Self = Self(0x0800);
     pub const ARP: Self = Self(0x0806);
     pub const VLAN: Self = Self(0x8100);
+    /// TPID of an IEEE 802.1ad service tag, which like [`EtherType::VLAN`]
+    /// says that a tag follows.
+    pub const SERVICE_VLAN: Self = Self(0x88A8);
     pub const IPV6: Self = Self(0x86DD);
 
     pub const fn value(self) -> u16 {
@@ -153,6 +156,7 @@ mod tests {
         assert_eq!(EtherType::IPV4.value(), 0x0800);
         assert_eq!(EtherType::ARP.value(), 0x0806);
         assert_eq!(EtherType::VLAN.value(), 0x8100);
+        assert_eq!(EtherType::SERVICE_VLAN.value(), 0x88a8);
         assert_eq!(EtherType::IPV6.value(), 0x86DD);
     }
 

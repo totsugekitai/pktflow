@@ -1,6 +1,7 @@
 /target
 /.cache
 compile_commands.json
+*.pcap
 *.pcapng
 .claude/worktrees
 .claude/settings.local.json

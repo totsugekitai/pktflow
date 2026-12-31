@@ -112,11 +112,16 @@ uint16_t dpdk_tx_queue_burst(
 // DPDK mbuf
 // Room reserved in front of the data of a new mbuf (RTE_PKTMBUF_HEADROOM).
 #define DPDK_MBUF_HEADROOM 128
-// uint32_t dpdk_mbuf_pkt_len(dpdk_mbuf_t *m);
+// The length of the whole frame, all segments of it.
+uint32_t dpdk_mbuf_pkt_len(dpdk_mbuf_t *m);
 void *dpdk_mbuf_data(dpdk_mbuf_t *m);
 uint16_t dpdk_mbuf_data_len(dpdk_mbuf_t *m);
 char *dpdk_mbuf_append(dpdk_mbuf_t *m, uint16_t len);
 void dpdk_mbuf_free(dpdk_mbuf_t *m);
+// A copy, in an mbuf of pool, of at most length bytes from the start of the
+// frame. NULL if the pool is exhausted.
+dpdk_mbuf_t *
+dpdk_mbuf_copy(const dpdk_mbuf_t *m, dpdk_mempool_t *pool, uint32_t length);
 
 // TSC
 uint64_t dpdk_rdtsc(void);

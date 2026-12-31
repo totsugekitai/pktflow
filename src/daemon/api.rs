@@ -14,7 +14,7 @@
 //!   or `traffic` (`flow_transmit`)
 //! - `POST /monitor/metrics`      `choice`: `port` or `flow`
 //! - `POST /monitor/capture`      stops the port's capture (if
-//!   running) and returns the pcapng bytes
+//!   running) and returns the capture file, or a slice of it
 //! - `GET  /capabilities/version`
 //!
 //! `PATCH /config` (update/append/delete), `POST /control/action`,
@@ -23,6 +23,7 @@
 
 use std::{
     fs::File,
+    io::{Seek, SeekFrom},
     net::TcpListener,
     sync::{Arc, mpsc},
     thread,
@@ -30,17 +31,24 @@ use std::{
 
 use anyhow::{Context as aContext, Result};
 use hyper::{HeaderMap, Method, StatusCode, Uri};
-use tokio::sync::oneshot;
+use tokio::{
+    sync::{Semaphore, oneshot},
+    task::JoinHandle,
+};
 use tracing::debug;
 
 use crate::{
+    capture_format::{self, CaptureFormat, Slice},
     config::HostName,
     daemon::{
         CmdResult, Command, Reply, Request, access,
         http::{self, Body, Failure, Handler, HttpReply, Limits},
-        otg::model::{
-            CaptureRequest, Config, ControlAction, ControlState, ErrorBody, MetricsRequest,
-            MetricsSelector, Warning,
+        otg::{
+            capture::{CaptureQuery, Packets},
+            model::{
+                CaptureRequest, Config, ControlAction, ControlState, ErrorBody, MetricsRequest,
+                MetricsSelector, Warning,
+            },
         },
     },
     worker::StopFlag,
@@ -101,10 +109,7 @@ fn serve_on(
     cmd_tx: mpsc::Sender<Request>,
     stop: StopFlag,
 ) -> Result<thread::JoinHandle<()>> {
-    let api = Api {
-        cmd_tx,
-        allowed_hosts,
-    };
+    let api = Api::new(cmd_tx, allowed_hosts);
     http::spawn(listener, Arc::new(api), Limits::PRODUCTION, stop)
 }
 
@@ -113,6 +118,28 @@ struct Api {
     cmd_tx: mpsc::Sender<Request>,
     /// Names, besides `localhost`, that requests may address the daemon by.
     allowed_hosts: Vec<HostName>,
+    /// One permit per capture file that may be walked at a time.
+    walks: Arc<Semaphore>,
+}
+
+/// The most capture files walked at a time. A walk of a large file keeps a
+/// thread of the runtime's blocking pool for long, and file downloads need that
+/// pool too, so walks must not be able to take all of it. A request beyond this
+/// is refused rather than queued: a waiting request keeps its connection slot
+/// even if its client is gone, so clients that send one and disconnect could
+/// take all connections.
+const MAX_WALKS: usize = 2;
+// Downloads need threads of the pool while the walks have theirs.
+const _: () = assert!(MAX_WALKS < http::MAX_BLOCKING_THREADS);
+
+impl Api {
+    fn new(cmd_tx: mpsc::Sender<Request>, allowed_hosts: Vec<HostName>) -> Self {
+        Self {
+            cmd_tx,
+            allowed_hosts,
+            walks: Arc::new(Semaphore::new(MAX_WALKS)),
+        }
+    }
 }
 
 impl Handler for Api {
@@ -136,7 +163,16 @@ impl Handler for Api {
             Ok(Reply::Config(config)) => json_response(StatusCode::OK, &config),
             Ok(Reply::Metrics(metrics)) => json_response(StatusCode::OK, &metrics),
             Ok(Reply::Version(version)) => json_response(StatusCode::OK, &version),
-            Ok(Reply::Pcap(file)) => file_response(file),
+            Ok(Reply::Capture {
+                file,
+                format,
+                packets,
+            }) => match packets {
+                Packets::All => file_response(file),
+                Packets::Slice(slice) => {
+                    slice_response(self.walks.clone(), file, format, slice).await
+                }
+            },
             Err(e) => error_response(e.status, e.kind, &e.message),
         }
     }
@@ -193,7 +229,9 @@ fn route(method: &Method, segments: &[&str], body: &str) -> Result<Command, ApiE
         }
         (&Method::POST, ["monitor", "capture"]) => {
             let req: CaptureRequest = parse_body(body)?;
-            Ok(Command::GetCapture(req))
+            let query =
+                CaptureQuery::try_from(req).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+            Ok(Command::GetCapture(query))
         }
         (&Method::GET, ["capabilities", "version"]) => Ok(Command::GetVersion),
         _ => Err(ApiError::not_found("no such endpoint")),
@@ -228,21 +266,78 @@ fn json_response(status: StatusCode, value: &impl serde::Serialize) -> HttpReply
     }
 }
 
+/// A 200 reply carrying a capture file: `head`, then `len` bytes of `file`.
+fn capture_reply(head: Vec<u8>, file: File, len: u64) -> HttpReply {
+    HttpReply {
+        status: StatusCode::OK,
+        content_type: "application/octet-stream",
+        body: Body::File { head, file, len },
+    }
+}
+
 /// A 200 reply carrying the whole file, or a 500 if its length is unknown.
 fn file_response(file: File) -> HttpReply {
     let len = file.metadata().map(|m| m.len());
     match len {
-        Ok(len) => HttpReply {
-            status: StatusCode::OK,
-            content_type: "application/octet-stream",
-            body: Body::File { file, len },
-        },
+        Ok(len) => capture_reply(Vec::new(), file, len),
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
             &format!("failed to read the size of the capture file: {e}"),
         ),
     }
+}
+
+/// A 200 reply carrying a capture file of `slice` of the capture `file`, or a
+/// 500 if the packets cannot be found in it, or a 503 if none of the `walks` is
+/// free.
+async fn slice_response(
+    walks: Arc<Semaphore>,
+    mut file: File,
+    format: CaptureFormat,
+    slice: Slice,
+) -> HttpReply {
+    let walk = move || {
+        let excerpt = capture_format::locate(&file, format, slice)?;
+        file.seek(SeekFrom::Start(excerpt.offset))
+            .context("failed to go to the first packet of the capture file")?;
+        anyhow::Ok((file, excerpt))
+    };
+    let Some(walked) = spawn_walk(walks, walk) else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "internal",
+            "too many slices of capture files are being read, try again later",
+        );
+    };
+    let found = walked.await;
+    let found = found
+        .context("failed to read the capture file")
+        .and_then(|found| found);
+    match found {
+        Ok((file, excerpt)) => capture_reply(excerpt.head, file, excerpt.len),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            &format!("{e:#}"),
+        ),
+    }
+}
+
+/// Runs `walk` on the blocking pool, because walking a large file takes long
+/// and must not hold up the runtime. `None`, without running it, if none of the
+/// `walks` is free.
+fn spawn_walk<T: Send + 'static>(
+    walks: Arc<Semaphore>,
+    walk: impl FnOnce() -> T + Send + 'static,
+) -> Option<JoinHandle<T>> {
+    let permit = walks.try_acquire_owned().ok()?;
+    Some(tokio::task::spawn_blocking(move || {
+        // Held as long as the walk runs, also if nothing waits for it any more
+        // because the client is gone.
+        let _permit = permit;
+        walk()
+    }))
 }
 
 fn error_response(status: StatusCode, kind: &'static str, message: &str) -> HttpReply {
@@ -304,10 +399,7 @@ mod tests {
         let (ended_tx, ended) = mpsc::channel();
         let serve_stop = stop.clone();
         thread::spawn(move || {
-            let api = Api {
-                cmd_tx,
-                allowed_hosts: Vec::new(),
-            };
+            let api = Api::new(cmd_tx, Vec::new());
             let server = http::spawn(listener, Arc::new(api), limits, serve_stop);
             server.unwrap().join().unwrap();
             let _ = ended_tx.send(());
@@ -502,7 +594,11 @@ mod tests {
             let mut file = Some(temp_file(&format!("download-{len}"), &content));
             let server = start_server(move |request| {
                 assert!(matches!(request.cmd, Command::GetCapture(_)));
-                let _ = request.reply.send(Ok(Reply::Pcap(file.take().unwrap())));
+                let _ = request.reply.send(Ok(Reply::Capture {
+                    file: file.take().unwrap(),
+                    format: CaptureFormat::Pcapng,
+                    packets: Packets::All,
+                }));
             });
             let body = r#"{"port_name": "p1"}"#;
             let client = send(
@@ -525,6 +621,269 @@ mod tests {
             }
             assert!(received == content, "{len}: wrong content");
             server.stop.signal();
+        }
+    }
+
+    /// The reply to a request for `count` packets from `start` of a capture
+    /// file holding `content`.
+    fn request_slice(
+        name: &str,
+        format: CaptureFormat,
+        content: &[u8],
+        (start, count): (u64, u64),
+    ) -> (String, Vec<String>, Vec<u8>) {
+        let mut file = Some(temp_file(name, content));
+        let server = start_server(move |request| {
+            let Command::GetCapture(query) = request.cmd else {
+                panic!("expected GetCapture");
+            };
+            let _ = request.reply.send(Ok(Reply::Capture {
+                file: file.take().unwrap(),
+                format,
+                packets: query.packets,
+            }));
+        });
+        let body = format!(
+            r#"{{"port_name": "p1", "packets": {{"choice": "slice", "slice":
+                {{"initial": {{"start": {start}, "count": {count}}}}}}}}}"#
+        );
+        let client = send(
+            server.addr,
+            &format!(
+                "POST /monitor/capture HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        let response = read_response(&mut BufReader::new(&client));
+        server.stop.signal();
+        response
+    }
+
+    /// A pcap header and records of 1, 2, and 3 bytes of data.
+    fn pcap_file() -> Vec<u8> {
+        let mut file = capture_format::pcap_file_header(2048).to_vec();
+        for len in 1..=3 {
+            let data = vec![len; len.into()];
+            capture_format::encode_pcap_record(&mut file, Duration::from_secs(7), 9, &data);
+        }
+        file
+    }
+
+    #[test]
+    fn a_slice_request_is_answered_with_the_head_and_the_selected_records() {
+        let file = pcap_file();
+        // The records are at 24, 41, and 59.
+        for (start, count, records) in [
+            (2, 1, &file[41..59]),
+            (2, 100, &file[41..]),
+            (4, 1, &file[..0]),
+        ] {
+            let (status, headers, body) = request_slice(
+                &format!("slice-{start}-{count}"),
+                CaptureFormat::Pcap,
+                &file,
+                (start, count),
+            );
+
+            assert_eq!(status, "HTTP/1.1 200 OK");
+            let expected = [&file[..24], records].concat();
+            for header in [
+                "Content-Type: application/octet-stream".to_string(),
+                format!("Content-Length: {}", expected.len()),
+            ] {
+                assert!(headers.contains(&header), "{headers:?}");
+            }
+            assert_eq!(body, expected, "{count} from {start}");
+        }
+    }
+
+    #[test]
+    fn a_slice_of_a_pcapng_capture_is_answered_with_the_head_and_the_selected_blocks() {
+        let section: &[u8] = &[
+            0x0a, 0x0d, 0x0d, 0x0a, 28, 0, 0, 0, // type, length
+            0x4d, 0x3c, 0x2b, 0x1a, 1, 0, 0, 0, // byte-order magic, version 1.0
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // section length
+            28, 0, 0, 0,
+        ];
+        let interface: &[u8] = &[
+            1, 0, 0, 0, 20, 0, 0, 0, // type, length
+            1, 0, 0, 0, 0, 8, 0, 0, // Ethernet, snaplen
+            20, 0, 0, 0,
+        ];
+        // A packet of 1 to 4 bytes of data.
+        let packet = |len: u8| {
+            [
+                6, 0, 0, 0, 36, 0, 0, 0, // type, length
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // interface, time
+                len, 0, 0, 0, len, 0, 0, 0, // captured and original length
+                len, len, len, len, // data
+                36, 0, 0, 0,
+            ]
+        };
+        let statistics: &[u8] = &[
+            5, 0, 0, 0, 24, 0, 0, 0, // type, length
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // interface, time
+            24, 0, 0, 0,
+        ];
+        let head = [section, interface].concat();
+        let file = [&head[..], &packet(1), &packet(2), &packet(3), statistics].concat();
+
+        let (status, headers, body) =
+            request_slice("slice-pcapng", CaptureFormat::Pcapng, &file, (2, 5));
+
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let expected = [&head[..], &packet(2), &packet(3)].concat();
+        let length = format!("Content-Length: {}", expected.len());
+        assert!(headers.contains(&length), "{headers:?}");
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn a_slice_request_is_refused_while_all_walks_are_taken() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Request>();
+        let content = pcap_file();
+        thread::spawn(move || {
+            for (i, request) in cmd_rx.into_iter().enumerate() {
+                let reply = match request.cmd {
+                    Command::GetCapture(query) => Reply::Capture {
+                        file: temp_file(&format!("refused-{i}"), &content),
+                        format: CaptureFormat::Pcap,
+                        packets: query.packets,
+                    },
+                    _ => Reply::Config(Config::default()),
+                };
+                let _ = request.reply.send(Ok(reply));
+            }
+        });
+        let api = Api::new(cmd_tx, Vec::new());
+        let walks = api.walks.clone();
+        let all = u32::try_from(MAX_WALKS).unwrap();
+        // As held by walks in progress.
+        let permits = walks.clone().try_acquire_many_owned(all).unwrap();
+        assert_eq!(walks.available_permits(), 0);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = StopFlag::new();
+        http::spawn(listener, Arc::new(api), Limits::PRODUCTION, stop.clone()).unwrap();
+        let capture = |body: &str| {
+            send(
+                addr,
+                &format!(
+                    "POST /monitor/capture HTTP/1.1\r\nHost: localhost\r\n\
+                     Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+        let slice = r#"{"port_name": "p1", "packets": {"choice": "slice"}}"#;
+
+        let refused = capture(slice);
+        let (status, _, body) = read_response(&mut BufReader::new(&refused));
+        assert_eq!(status, "HTTP/1.1 503 Service Unavailable");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], 503);
+        assert_eq!(body["kind"], "internal");
+        let message = body["errors"][0].as_str().unwrap();
+        for part in ["too many slices", "try again later"] {
+            assert!(message.contains(part), "{message}");
+        }
+        let whole = capture(r#"{"port_name": "p1"}"#);
+        assert_eq!(status_line(&whole), "HTTP/1.1 200 OK");
+        assert_eq!(status_line(&get_config(addr)), "HTTP/1.1 200 OK");
+
+        drop(permits);
+        assert_eq!(status_line(&capture(slice)), "HTTP/1.1 200 OK");
+        stop.signal();
+    }
+
+    #[test]
+    fn a_walk_keeps_its_permit_until_it_ends_even_if_nothing_waits_for_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let walks = Arc::new(Semaphore::new(MAX_WALKS));
+            let (started_tx, started) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let walk = spawn_walk(walks.clone(), move || {
+                started_tx.send(()).unwrap();
+                released.recv_timeout(TIMEOUT).unwrap();
+            })
+            .expect("a permit is free");
+            started.recv_timeout(TIMEOUT).unwrap();
+
+            drop(walk);
+            assert_eq!(walks.available_permits(), MAX_WALKS - 1);
+
+            release.send(()).unwrap();
+            let all = u32::try_from(MAX_WALKS).unwrap();
+            let _back = tokio::time::timeout(TIMEOUT, walks.acquire_many(all))
+                .await
+                .expect("the permit did not come back")
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn slices_one_after_another_each_give_their_permit_back() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Request>();
+        let content = pcap_file();
+        thread::spawn(move || {
+            for (i, request) in cmd_rx.into_iter().enumerate() {
+                let Command::GetCapture(query) = request.cmd else {
+                    panic!("expected GetCapture");
+                };
+                let _ = request.reply.send(Ok(Reply::Capture {
+                    file: temp_file(&format!("in-a-row-{i}"), &content),
+                    format: CaptureFormat::Pcap,
+                    packets: query.packets,
+                }));
+            }
+        });
+        let api = Api::new(cmd_tx, Vec::new());
+        let walks = api.walks.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = StopFlag::new();
+        http::spawn(listener, Arc::new(api), Limits::PRODUCTION, stop.clone()).unwrap();
+        let body = r#"{"port_name": "p1", "packets": {"choice": "slice"}}"#;
+
+        for i in 0..MAX_WALKS + 2 {
+            let client = send(
+                addr,
+                &format!(
+                    "POST /monitor/capture HTTP/1.1\r\nHost: localhost\r\n\
+                     Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            let (status, _, _) = read_response(&mut BufReader::new(&client));
+            assert_eq!(status, "HTTP/1.1 200 OK", "slice {i}");
+            assert_eq!(walks.available_permits(), MAX_WALKS, "slice {i}");
+        }
+        stop.signal();
+    }
+
+    #[test]
+    fn a_slice_of_a_damaged_capture_file_is_answered_500() {
+        for (name, format) in [
+            ("damaged-pcap", CaptureFormat::Pcap),
+            ("damaged-pcapng", CaptureFormat::Pcapng),
+        ] {
+            let (status, headers, body) = request_slice(name, format, b"not a capture", (1, 1));
+
+            assert_eq!(status, "HTTP/1.1 500 Internal Server Error");
+            assert!(
+                headers.contains(&"Content-Type: application/json".to_string()),
+                "{headers:?}"
+            );
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], 500);
+            assert_eq!(body["kind"], "internal");
+            let message = body["errors"][0].as_str().unwrap();
+            assert!(message.contains("byte 0"), "{message}");
         }
     }
 
@@ -709,10 +1068,7 @@ mod tests {
     #[test]
     fn a_request_that_cannot_be_handled_gets_an_otg_error() {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
-        let api = Api {
-            cmd_tx,
-            allowed_hosts: Vec::new(),
-        };
+        let api = Api::new(cmd_tx, Vec::new());
         for (failure, code, kind, detail) in [
             (
                 Failure::BodyTooLarge { limit: 12345 },
@@ -984,6 +1340,17 @@ mod tests {
             panic!("expected GetCapture");
         };
         assert_eq!(req.port_name, "p1");
+    }
+
+    #[test]
+    fn an_invalid_capture_request_is_refused_by_the_route() {
+        let body = r#"{"port_name": "p1", "packets": {"choice": "slice",
+            "slice": {"initial": {"count": 0}}}}"#;
+        let err = route(&Method::POST, &["monitor", "capture"], body)
+            .err()
+            .expect("400");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("count 0"), "{}", err.message);
     }
 
     #[test]

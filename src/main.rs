@@ -13,11 +13,13 @@ use tracing::{error, info, warn};
 
 use crate::{
     backend::{
-        Backend, Port, Worker,
+        Backend, CaptureSettings, Port, Worker,
         dpdk::{DpdkBackend, tsc::Tsc},
     },
+    capture_format::CaptureFormat,
     config::Config,
     log::LogShutdown,
+    proto::filter::FrameFilter,
     worker::{
         StopFlag,
         log::LogWorker,
@@ -30,6 +32,7 @@ use crate::{
 
 mod backend;
 mod capture_file;
+mod capture_format;
 mod config;
 mod daemon;
 mod log;
@@ -161,7 +164,14 @@ fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
     let capture = match &config.capture_file {
         Some(path) => {
             let file = capture_file::open(Path::new(path))?;
-            let session = backend.setup_capture(config.port_configs[1].pci().as_str(), file)?;
+            let session = backend.setup_capture(
+                config.port_configs[1].pci().as_str(),
+                file,
+                CaptureSettings {
+                    format: CaptureFormat::Pcapng,
+                    filter: FrameFilter::default(),
+                },
+            )?;
             info!("Capture to {path}.");
             Some(PcapWorker::new(session))
         }

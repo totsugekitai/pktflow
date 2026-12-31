@@ -4,7 +4,8 @@
 //! mirrors a JSON object of the spec field-for-field, including the
 //! `{"choice": "x", "x": {...}}` shape OTG uses for tagged unions
 //! (modeled as a `choice: String` plus one `Option<T>` per variant,
-//! since only one is ever populated).
+//! since only one is ever populated). The capture request takes its
+//! `choice`s as `Option`s, whose defaults are in `capture.rs`.
 //!
 //! [`Config`] is stored verbatim (it round-trips through `GET /config`
 //! unchanged); everything that is actually *executed* is converted,
@@ -61,7 +62,6 @@ impl Config {
             .iter()
             .flat_map(Flow::warnings)
             .chain(self.layer1.iter().filter_map(Layer1::warning))
-            .chain(self.captures.iter().filter_map(Capture::warning))
             .collect()
     }
 }
@@ -296,31 +296,9 @@ pub struct Capture {
     pub filters: Vec<serde_json::Value>,
 }
 
+/// The OTG default.
 fn default_format() -> String {
-    "pcapng".into()
-}
-
-impl Capture {
-    /// Names the settings that are ignored, if any.
-    fn warning(&self) -> Option<String> {
-        (!self.filters.is_empty()).then(|| {
-            format!(
-                "capture {:?}: \"filters\" is not supported and is ignored",
-                self.name
-            )
-        })
-    }
-
-    /// Rejects what cannot be done. What is safe to ignore is accepted and
-    /// reported by [`Config::warnings`].
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.format == "pcapng",
-            "capture {:?}: only format \"pcapng\" is supported",
-            self.name
-        );
-        Ok(())
-    }
+    "pcap".into()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1174,25 +1152,20 @@ pub struct CaptureRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CaptureRequestPackets {
-    #[serde(default = "default_all")]
-    pub choice: String,
+    pub choice: Option<String>,
+    pub slice: Option<CaptureRequestSlice>,
 }
 
-fn default_all() -> String {
-    "all".into()
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CaptureRequestSlice {
+    pub choice: Option<String>,
+    pub initial: Option<CaptureRequestInitial>,
 }
 
-impl CaptureRequest {
-    pub fn validate(&self) -> Result<()> {
-        if let Some(p) = &self.packets {
-            ensure!(
-                p.choice == "all",
-                "capture request choice {:?} is not supported (only \"all\")",
-                p.choice
-            );
-        }
-        Ok(())
-    }
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CaptureRequestInitial {
+    pub start: Option<u64>,
+    pub count: Option<u64>,
 }
 
 // ---------------------------------------------------------------------
@@ -1510,45 +1483,18 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_is_accepted_in_pcapng_only() {
-        let capture = |extra: serde_json::Value| {
-            let mut capture = json!({"name": "c1", "port_names": ["p1"]});
-            capture
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            serde_json::from_value::<Capture>(capture).unwrap()
-        };
-        let msg = capture(json!({"format": "pcap"}))
-            .validate()
-            .unwrap_err()
-            .to_string();
-        assert!(msg.contains("capture \"c1\""), "{msg}");
-        assert!(msg.contains("only format \"pcapng\""), "{msg}");
-        for extra in [
-            json!({"format": "pcapng"}),
-            json!({"filters": [{"choice": "custom"}]}),
-        ] {
-            capture(extra.clone())
-                .validate()
-                .unwrap_or_else(|e| panic!("{extra}: {e}"));
-        }
-    }
-
-    #[test]
-    fn each_capture_with_filters_gets_one_warning() {
-        let filters = json!([{"choice": "custom"}, {"choice": "ethernet"}]);
-        let got = warnings(json!({"captures": [
-            {"name": "c1", "port_names": [], "filters": filters},
-            {"name": "c2", "port_names": [], "filters": []},
-            {"name": "c3", "port_names": []},
-            {"name": "c4", "port_names": [], "filters": filters},
-        ]}));
-        assert_eq!(got.len(), 2, "{got:?}");
-        for (warning, name) in got.iter().zip(["c1", "c4"]) {
-            assert!(warning.contains(&format!("capture {name:?}")), "{got:?}");
-            assert!(warning.contains("\"filters\""), "{got:?}");
-        }
+    fn captures_with_filters_give_no_warnings_and_are_returned_as_sent() {
+        let sent = json!({"captures": [
+            {"name": "c1", "port_names": ["p1"], "format": "pcapng", "filters": [
+                {"choice": "custom"},
+                {"choice": "ethernet", "ethernet": {"dst": {"value": "0xFF"}}},
+            ]},
+            {"name": "c2", "port_names": [], "format": "pcap", "filters": []},
+        ]});
+        assert_eq!(warnings(sent.clone()), Vec::<String>::new());
+        let config: Config = serde_json::from_value(sent.clone()).unwrap();
+        let returned = serde_json::to_value(&config).unwrap();
+        assert_eq!(returned["captures"], sent["captures"]);
     }
 
     #[test]
