@@ -9,7 +9,7 @@ pktflow daemon <config.toml>    daemon mode
 
 - The program normally runs through `run.sh`, which reserves at least 2048 hugepages of 2 MB and starts the binary as the current user with only `CAP_NET_RAW` and `CAP_NET_ADMIN`. It uses `sudo` for the preparation and to grant the capabilities. NICs that need `vfio-pci` are bound with `--bind`. See `bash run.sh --help`.
 - `RUST_LOG` sets the log filter (default: `info`). See [logging.md](../conventions/logging.md).
-- Ctrl-C (SIGINT) stops both modes cleanly.
+- The shutdown signals SIGINT (Ctrl-C), SIGTERM, and SIGHUP stop both modes cleanly, with exit code 0 if nothing failed. If SIGHUP is ignored at the start, as under `nohup`, it stays ignored. They do not interrupt the wait of one-shot mode for its links, so if a link does not come up, the run only ends, with an error, once that wait times out. Depending on the driver, this can take minutes. Nor do they interrupt output that blocks, such as stdout or a capture FIFO that nobody reads: then only a signal that pktflow does not handle, such as SIGKILL, ends it.
 - The exit code is 0 on success and nonzero if the config is invalid or the run fails. Without a config file argument, the usage is printed and the exit code is 1.
 
 ## One-shot mode
@@ -18,7 +18,7 @@ The first `[[dpdk.ports]]` entry transmits and the second receives. With fewer t
 
 1. Both ports are started, and pktflow waits for their links to come up.
 2. The streams are sent one after another, in the order of the file.
-3. Reception, and the capture if there is one, continues until Ctrl-C, also after all streams have been sent.
+3. Reception, and the capture if there is one, continues until a [shutdown signal](#command-line), also after all streams have been sent.
 4. The frame and byte counts of both ports are logged.
 
 ## Config file

@@ -74,7 +74,7 @@ use crate::{
 type DpdkPort = <DpdkBackend as Backend>::Port;
 
 /// How long the daemon loop sleeps in `recv_timeout` before re-checking
-/// the SIGINT flag. Also bounds how long shutdown can take.
+/// the shutdown signal flag. Also bounds how long shutdown can take.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A request from the API layer; the outcome is sent back over `reply`.
@@ -233,8 +233,8 @@ impl RateHistory {
     }
 }
 
-/// Runs the daemon until SIGINT. Ports and workers only come into being
-/// through API commands; at startup nothing but the API server runs.
+/// Runs the daemon until a shutdown signal. Ports and workers only come into
+/// being through API commands; at startup nothing but the API server runs.
 pub fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
     let meminfo = fs::read_to_string("/proc/meminfo").context("Failed to read /proc/meminfo")?;
     let flow_table_limit = memory::flow_table_limit(&meminfo)?;
@@ -262,7 +262,7 @@ pub fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
         flow_table_limit,
         pcap_dir: config.daemon.pcap_dir.clone(),
     };
-    while !signal::sigint_received() {
+    while !signal::shutdown_requested() {
         match cmd_rx.recv_timeout(POLL_INTERVAL) {
             Ok(req) => {
                 let result = daemon

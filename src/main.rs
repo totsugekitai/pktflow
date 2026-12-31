@@ -82,10 +82,10 @@ fn main() -> Result<()> {
     // dedicated worker spawned below drains them onto stdout.
     let (log_rx, log_shutdown) = log::init_forwarding(Tsc::new());
 
-    // Ctrl-C must request a graceful stop: the Rx worker polls until the
-    // flag is set, and the default handler would kill the process without
-    // releasing DPDK resources.
-    signal::install_sigint_handler()?;
+    // A shutdown signal must request a graceful stop: the Rx worker polls
+    // until the flag is set, and the default handlers would kill the process
+    // without releasing DPDK resources.
+    signal::install_shutdown_handlers()?;
 
     // The daemon does nothing at startup: its ports come from the API.
     let port_configs = if daemon_mode {
@@ -232,7 +232,7 @@ fn run_workers<B: Backend, T: Worker + 'static, R: Worker + 'static>(
     detach_capture: impl FnOnce(),
 ) -> Result<()> {
     // Tx and Rx share one flag. It is signaled only when a worker fails to
-    // start; otherwise they run until they finish or get SIGINT.
+    // start; otherwise they run until they finish or a shutdown signal arrives.
     let stop = StopFlag::new();
     let tx = tx(stop.clone());
     let rx = rx(stop.clone());
@@ -240,7 +240,7 @@ fn run_workers<B: Backend, T: Worker + 'static, R: Worker + 'static>(
     let started = start_workers(backend, capture, tx, rx, &mut handles);
     match &started {
         Ok(()) => info!("Launched."),
-        // Tx and Rx would otherwise keep running until SIGINT.
+        // Tx and Rx would otherwise keep running until a shutdown signal.
         Err(_) => stop.signal(),
     }
 

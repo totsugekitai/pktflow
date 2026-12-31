@@ -158,7 +158,7 @@ pub enum TxCount {
     /// which it is paused or waiting for its turn.
     Time(Duration),
     /// Runs until the pattern is stopped ([`QueueChange::stop`]) or the worker
-    /// is (SIGINT or its `StopFlag`).
+    /// is (a shutdown signal or its `StopFlag`).
     Continuous,
 }
 
@@ -840,7 +840,7 @@ impl<P: Port> Worker for TxWorker<P> {
     fn run(&self) {
         debug!("Tx worker running.");
         let mut total: u64 = 0;
-        let interrupted = || signal::sigint_received() || self.stop.is_signaled();
+        let interrupted = || signal::shutdown_requested() || self.stop.is_signaled();
         match self.send_queue(&mut total, interrupted) {
             Ok(End::Finished) => info!("Tx succeed, {total} frames sent."),
             Ok(End::NothingToSend) => warn!("No streams/flows configured, nothing to send."),
@@ -869,6 +869,8 @@ mod tests {
         /// Signaled while a burst is being sent, like a stop requested
         /// during a run.
         stop_on_send: Option<StopFlag>,
+        /// A shutdown signal is raised while a burst is being sent.
+        shutdown_on_send: bool,
         /// Paused while a burst is being sent, like a pause requested during a
         /// run.
         pause_on_send: Option<(PatternQueue, Vec<PatternHandle>)>,
@@ -907,6 +909,9 @@ mod tests {
             }
             if let Some(stop) = &self.stop_on_send {
                 stop.signal();
+            }
+            if self.shutdown_on_send {
+                signal::test_support::request_shutdown();
             }
             if let Some((queue, patterns)) = &self.pause_on_send {
                 let mut change = queue.change();
@@ -1242,9 +1247,9 @@ mod tests {
         assert_eq!(offered_frames(&worker), cycle_of(20));
     }
 
-    /// [`crate::worker::in_own_process`] for the tests of this module.
+    /// [`signal::test_support::in_own_process`] for the tests of this module.
     fn in_own_process(name: &str) -> bool {
-        crate::worker::in_own_process(module_path!(), name)
+        signal::test_support::in_own_process(module_path!(), name)
     }
 
     /// Runs the worker on a thread and returns it once it has ended, failing
@@ -1303,6 +1308,21 @@ mod tests {
         worker.port.write().unwrap().stop_on_send = Some(worker.stop.clone());
 
         worker.run();
+
+        assert_eq!(offered_frames(&worker), cycle_of(BURST_LEN as u8));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call `signal`")]
+    fn a_shutdown_signal_during_a_run_stops_the_worker_after_that_burst() {
+        if !in_own_process("a_shutdown_signal_during_a_run_stops_the_worker_after_that_burst") {
+            return;
+        }
+        let pattern = three_frames(TxCount::Fixed(100), Arc::new(PortCounters::new()));
+        let worker = worker_of(BURST_LEN, vec![pattern]);
+        worker.port.write().unwrap().shutdown_on_send = true;
+
+        let worker = run_to_end(worker);
 
         assert_eq!(offered_frames(&worker), cycle_of(BURST_LEN as u8));
     }
