@@ -1,4 +1,4 @@
-use std::sync::{Mutex, atomic::Ordering};
+use std::sync::{Mutex, atomic::Ordering, mpsc};
 
 use anyhow::{Error, Result};
 use tracing::{debug, error, info};
@@ -71,6 +71,27 @@ impl WriteTally {
     }
 }
 
+/// Hands everything from `packets` to `write` in batches of at most
+/// [`WRITE_BATCH`], in order, until every sender is gone and the queue is
+/// empty.
+fn drain_batches<T>(packets: &mpsc::Receiver<T>, mut write: impl FnMut(Vec<T>)) {
+    loop {
+        // Block until a packet arrives, then greedily batch what is
+        // already queued to amortize the write syscall.
+        let Ok(first) = packets.recv() else {
+            break;
+        };
+        let mut batch = vec![first];
+        while batch.len() < WRITE_BATCH {
+            let Ok(m) = packets.try_recv() else {
+                break;
+            };
+            batch.push(m);
+        }
+        write(batch);
+    }
+}
+
 /// Occupies one execution context (a DPDK lcore) and owns the capture
 /// file I/O. The Rx path only copies received mbufs and queues them;
 /// this worker is the single place where capture data hits the disk,
@@ -96,26 +117,15 @@ impl PcapWorker {
 impl Worker for PcapWorker {
     fn run(&self) {
         debug!("Pcap worker running.");
-        let mut session = self.session.lock().unwrap();
+        let mut guard = self.session.lock().unwrap();
+        let session = &mut *guard;
         let mut tally = WriteTally::default();
-        loop {
-            // Block until a packet arrives, then greedily batch what is
-            // already queued to amortize the write syscall.
-            let Ok(first) = session.packets.recv() else {
-                break;
-            };
-            let mut batch = vec![first];
-            while batch.len() < WRITE_BATCH {
-                let Ok(m) = session.packets.try_recv() else {
-                    break;
-                };
-                batch.push(m);
-            }
+        drain_batches(&session.packets, |batch| {
             let nb_pkts = batch.len() as u64;
             if let Some(e) = tally.write(nb_pkts, || session.writer.write_packets(batch)) {
                 error!("Error while writing capture, the file ends here: {e:#}");
             }
-        }
+        });
         let uncaptured = Uncaptured::from(&*session.counters);
         let port_id = session.port_id;
         if let Some(statistics) = tally.statistics(uncaptured)
@@ -134,9 +144,62 @@ impl Worker for PcapWorker {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::mpsc::RecvTimeoutError, thread, time::Duration};
+
     use anyhow::anyhow;
 
     use super::*;
+
+    /// Generous bound for anything that must happen.
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// How long the end of the loop is watched for while it must not come.
+    const QUIET: Duration = Duration::from_millis(50);
+
+    /// Runs [`drain_batches`] on a thread, which is never joined so that a loop
+    /// that does not end cannot hang a test. It reports each batch written, and
+    /// `None` when the function has returned.
+    fn spawn_drain(packets: mpsc::Receiver<usize>) -> mpsc::Receiver<Option<Vec<usize>>> {
+        let (report, events) = mpsc::channel();
+        thread::spawn(move || {
+            drain_batches(&packets, |batch| report.send(Some(batch)).unwrap());
+            report.send(None).unwrap();
+        });
+        events
+    }
+
+    #[test]
+    fn queued_packets_are_written_in_order_in_full_batches() {
+        let (sender, packets) = mpsc::channel();
+        let items: Vec<usize> = (0..2 * WRITE_BATCH + 1).collect();
+        for &item in &items {
+            sender.send(item).unwrap();
+        }
+        drop(sender);
+
+        let events = spawn_drain(packets);
+
+        for batch in items.chunks(WRITE_BATCH) {
+            assert_eq!(events.recv_timeout(TIMEOUT), Ok(Some(batch.to_vec())));
+        }
+        assert_eq!(events.recv_timeout(TIMEOUT), Ok(None));
+    }
+
+    #[test]
+    fn an_empty_queue_is_waited_on_while_a_sender_is_left() {
+        let (sender, packets) = mpsc::channel();
+        let events = spawn_drain(packets);
+
+        // Before the first packet, and again after one has been written.
+        for item in [1, 2] {
+            assert_eq!(events.recv_timeout(QUIET), Err(RecvTimeoutError::Timeout));
+            sender.send(item).unwrap();
+            assert_eq!(events.recv_timeout(TIMEOUT), Ok(Some(vec![item])));
+        }
+        assert_eq!(events.recv_timeout(QUIET), Err(RecvTimeoutError::Timeout));
+        drop(sender);
+        assert_eq!(events.recv_timeout(TIMEOUT), Ok(None));
+    }
 
     #[test]
     fn nothing_more_is_written_after_a_failed_write() {
