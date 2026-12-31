@@ -61,13 +61,17 @@ impl EtherType {
     pub const IPV4: Self = Self(0x0800);
     pub const ARP: Self = Self(0x0806);
     pub const VLAN: Self = Self(0x8100);
-    /// TPID of an IEEE 802.1ad service tag, which like [`EtherType::VLAN`]
-    /// says that a tag follows.
+    /// TPID of an IEEE 802.1ad service tag.
     pub const SERVICE_VLAN: Self = Self(0x88A8);
     pub const IPV6: Self = Self(0x86DD);
 
     pub const fn value(self) -> u16 {
         self.0
+    }
+
+    /// Whether a VLAN tag follows this EtherType.
+    pub const fn is_vlan_tag(self) -> bool {
+        matches!(self, Self::VLAN | Self::SERVICE_VLAN)
     }
 }
 
@@ -158,6 +162,14 @@ mod tests {
         assert_eq!(EtherType::VLAN.value(), 0x8100);
         assert_eq!(EtherType::SERVICE_VLAN.value(), 0x88a8);
         assert_eq!(EtherType::IPV6.value(), 0x86DD);
+    }
+
+    #[test]
+    fn is_vlan_tag_is_true_for_the_two_tag_types_only() {
+        let tags: Vec<u16> = (0..=u16::MAX)
+            .filter(|&value| EtherType(value).is_vlan_tag())
+            .collect();
+        assert_eq!(tags, [0x8100, 0x88a8]);
     }
 
     #[test]
