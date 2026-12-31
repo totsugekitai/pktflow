@@ -2124,9 +2124,13 @@ mod tests {
         });
     }
 
-    /// Checks that a client that has not read since `stalled_since` was given up
-    /// on `timeout` later: not before, and less than half a `timeout` after. An
-    /// instant before `stalled_since` counts as early.
+    /// Checks that a client was given up on a `timeout` after `stalled_since`,
+    /// the earliest instant from which its stall can be timed. The client may
+    /// have stopped reading before that.
+    ///
+    /// Giving up any earlier fails, even before `stalled_since`. So does giving
+    /// up half a `timeout` late or more. That slack is for a loaded machine, so
+    /// `timeout` must be long enough for it.
     fn assert_given_up_on_in_time(stalled_since: Instant, given_up_at: Instant, timeout: Duration) {
         let after = given_up_at.duration_since(stalled_since);
         assert!(after >= timeout, "given up on early: {after:?}");
@@ -2529,8 +2533,6 @@ mod tests {
 
     #[test]
     fn a_response_left_unread_is_discarded_after_the_stall_timeout() {
-        // Half of it is left for a loaded machine before giving up counts as
-        // late.
         let stall = Duration::from_secs(2);
         let (server, calls) = start(Limits {
             write_stall_timeout: stall,
@@ -2688,8 +2690,6 @@ mod tests {
     fn an_unread_response_is_discarded_after_the_header_timeout_and_the_stall() {
         // Long enough to cover a delayed test thread sending the request.
         let header_timeout = Duration::from_secs(1);
-        // Half of it is left for a loaded machine before giving up counts as
-        // late.
         let stall = Duration::from_secs(2);
         let (server, calls) = start(Limits {
             header_timeout,
