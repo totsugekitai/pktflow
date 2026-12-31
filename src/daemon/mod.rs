@@ -7,7 +7,7 @@
 //!
 //! Ports are configured declaratively (`POST /config`): once added, a
 //! port immediately starts its link and an Rx worker that runs for as
-//! long as the port exists (needed for capture and future Rx metrics).
+//! long as the port exists (needed for capture and Rx metrics).
 //! Flows can also be changed one by one (the `PATCH /config` endpoints),
 //! including the rate and size of those that are transmitting.
 //! Only Tx (`traffic.flow_transmit`) and capture (`port.capture`) are
@@ -45,8 +45,9 @@ use crate::{
     config::{Config, PortConfig, find_duplicate_pci},
     daemon::{
         flows::{
-            PortStart, Resources, RunningFlows, WorkerFlows, check_running_flows, flow_transmit,
-            paused_flows, plan_resume, plan_start, plan_stop, resolve_names, resume_workers,
+            FlowCounters, NewCounters, PortStart, Resources, ResumePlan, RunningFlows, WorkerFlows,
+            check_running_flows, flow_transmit, loss, paused_flows, plan_resume, plan_start,
+            plan_stop, publish, resolve_names, resume_workers, rx_tables, stale_counters,
             update_workers,
         },
         otg::{
@@ -58,11 +59,13 @@ use crate::{
         patch::PlannedUpdate,
         ports::{CurrentPort, PortOps, apply_plan, plan_ports},
     },
+    proto::signature::SignatureSource,
     signal,
     worker::{
         StopFlag,
         pcap::PcapWorker,
         rx::RxWorker,
+        rx_flows::{FlowTable, RxFlows},
         stats::{CounterSnapshot, PortCounters},
         tx::TxWorker,
     },
@@ -252,6 +255,8 @@ pub fn run(backend: &mut DpdkBackend, config: &Config) -> Result<()> {
         captures: HashMap::new(),
         layer1: Vec::new(),
         flow_counters: HashMap::new(),
+        signatures: SignatureSource::new(),
+        rx_flows: HashMap::new(),
         port_rates: RateHistory::default(),
         flow_rates: RateHistory::default(),
         flow_table_limit,
@@ -441,9 +446,22 @@ struct SavedPort {
     pcap_seq: u32,
 }
 
+/// The flows that the port `name` counts, shared with its entry of
+/// `rx_flows`, which is created if missing. A restored or re-added port so gets
+/// the same ones again.
+fn port_rx_flows(rx_flows: &mut HashMap<String, RxFlows>, name: &str) -> RxFlows {
+    rx_flows.entry(name.to_string()).or_default().clone()
+}
+
+/// Drops the entries of `rx_flows` for ports that are not among `ports`.
+fn retain_rx_flows<V>(rx_flows: &mut HashMap<String, RxFlows>, ports: &HashMap<String, V>) {
+    rx_flows.retain(|name, _| ports.contains_key(name));
+}
+
 /// [`PortOps`] on the real devices.
 struct DpdkPortOps<'a> {
     ports: &'a mut HashMap<String, PortEntry>,
+    rx_flows: &'a mut HashMap<String, RxFlows>,
     backend: &'a mut DpdkBackend,
 }
 
@@ -460,7 +478,12 @@ impl DpdkPortOps<'_> {
             return Err(e.context("failed to bring up the port"));
         }
         let stop = StopFlag::new();
-        let worker = RxWorker::new(port.clone(), stop.clone(), saved.counters.clone());
+        let worker = RxWorker::new(
+            port.clone(),
+            stop.clone(),
+            saved.counters.clone(),
+            port_rx_flows(self.rx_flows, name),
+        );
         let handle = match self.backend.spawn(worker) {
             Ok(h) => h,
             Err(e) => {
@@ -549,11 +572,17 @@ struct Daemon {
     flows: HashMap<String, model::Flow>,
     captures: HashMap<String, model::Capture>,
     layer1: Vec<model::Layer1>,
-    /// Per-flow Tx counters, keyed by flow name. Persist across
+    /// Per-flow Tx and Rx counters, keyed by flow name. Persist across
     /// start/stop cycles like port counters do, except a `start`
     /// resets the counters of the flows it (re)starts. Those of a flow that
-    /// `PATCH /config/delete` deletes are removed.
-    flow_counters: HashMap<String, Arc<PortCounters>>,
+    /// `PATCH /config/delete` deletes are removed. Each comes with the
+    /// signature that the frames of the flow carry.
+    flow_counters: HashMap<String, FlowCounters>,
+    signatures: SignatureSource,
+    /// The flows that the Rx worker of each port counts, by port name, shared
+    /// with it. Kept apart from [`PortEntry`], so that publishing can be
+    /// tested without a DPDK port.
+    rx_flows: HashMap<String, RxFlows>,
     port_rates: RateHistory,
     flow_rates: RateHistory,
     /// Most bytes the frame tables of all running flows may take. While a
@@ -633,21 +662,40 @@ impl Daemon {
             &new_ports,
         )?;
         check_running_flows(&running_flows(&self.ports), &self.flows, &new_flows)?;
-        apply_plan(
+        let applied = apply_plan(
             &plan,
             &mut DpdkPortOps {
                 ports: &mut self.ports,
+                rx_flows: &mut self.rx_flows,
                 backend,
             },
-        )?;
-
-        self.flows = new_flows;
-        self.captures = new_captures;
+        );
+        if let Err(e) = applied {
+            // Those of the ports that were rolled back.
+            retain_rx_flows(&mut self.rx_flows, &self.ports);
+            return Err(e);
+        }
+        self.store_config(new_flows, new_captures, config.layer1, &new_ports);
         for warning in &warnings {
             warn!("{warning}");
         }
-        self.layer1 = config.layer1;
         Ok(Reply::Warnings(warnings))
+    }
+
+    /// What a `POST /config` stores once its `ports` are the existing ones.
+    fn store_config(
+        &mut self,
+        flows: HashMap<String, model::Flow>,
+        captures: HashMap<String, model::Capture>,
+        layer1: Vec<model::Layer1>,
+        ports: &HashMap<String, PortConfig>,
+    ) {
+        self.captures = captures;
+        self.layer1 = layer1;
+        // Before the flows are published, which gives every port that is new or
+        // kept its table.
+        retain_rx_flows(&mut self.rx_flows, ports);
+        self.replace_flows(flows);
     }
 
     // -------------------------------------------------------------
@@ -669,9 +717,11 @@ impl Daemon {
             &update,
             ports,
             &running_flows(&self.ports),
+            &self.flow_counters,
             &Resources {
                 table_bytes: self.flow_table_limit,
                 link_speed: &|port| link_speed(&self.ports, port),
+                signatures: &self.signatures,
             },
         )?;
         let workers = self
@@ -681,6 +731,8 @@ impl Daemon {
         for (port, flows) in update_workers(workers, plan)? {
             info!("Tx updated on port {port:?} for flows {flows:?}.");
         }
+        // Not through `replace_flows`: only rates and sizes have changed, so
+        // every flow keeps its counters and is counted where it was.
         self.flows = new_flows;
         Ok(Reply::Empty)
     }
@@ -693,7 +745,7 @@ impl Daemon {
     ) -> Result<Reply> {
         let new_flows = patch::append_flows(&self.flows, &added, ports)?;
         let warnings: Vec<String> = model::flow_warnings(&added).collect();
-        self.flows = new_flows;
+        self.replace_flows(new_flows);
         for warning in &warnings {
             warn!("{warning}");
         }
@@ -702,12 +754,62 @@ impl Daemon {
 
     fn delete_config(&mut self, FlowsDelete(names): FlowsDelete) -> Result<Reply> {
         let new_flows = patch::delete_flows(&self.flows, &names, &running_flows(&self.ports))?;
-        self.flows = new_flows;
         for name in &names {
-            self.flow_counters.remove(name);
-            self.flow_rates.forget(name);
+            self.forget_counters(name);
         }
+        self.replace_flows(new_flows);
         Ok(Reply::Empty)
+    }
+
+    /// What each port has to count: the flows with counters and those of
+    /// `added`, which are about to get theirs.
+    fn rx_tables<'a>(
+        &'a self,
+        added: impl IntoIterator<Item = &'a (String, FlowCounters)>,
+    ) -> HashMap<String, FlowTable> {
+        let added = added.into_iter().map(|(name, c)| (name, c));
+        rx_tables(&self.flows, self.flow_counters.iter().chain(added))
+    }
+
+    /// Tells every Rx worker what to count, as [`Daemon::rx_tables`] has it.
+    fn publish_rx_flows<'a>(&'a self, added: impl IntoIterator<Item = &'a (String, FlowCounters)>) {
+        let ports = self.rx_flows.iter().map(|(n, f)| (n.as_str(), f));
+        publish(ports, self.rx_tables(added));
+    }
+
+    /// Replaces the stored flows by ones that may differ in more than rates and
+    /// sizes. Forgets what has been counted for the flows whose counters no
+    /// longer fit them, so that they are as flows never started, and tells the
+    /// Rx workers what to count now.
+    fn replace_flows(&mut self, flows: HashMap<String, model::Flow>) {
+        self.flows = flows;
+        for name in stale_counters(&self.flows, &self.flow_counters) {
+            self.forget_counters(&name);
+        }
+        self.publish_rx_flows([]);
+    }
+
+    /// Removes what has been counted for the flow `name`, and its rate history.
+    fn forget_counters(&mut self, name: &str) {
+        self.flow_counters.remove(name);
+        self.flow_rates.forget(name);
+    }
+
+    /// Runs `apply` on `plan`, which starts Tx of flows, with the Rx workers
+    /// counting the new counters of the plan as well as the current ones. Afterwards, also if `apply` failed, they count the current ones
+    /// only, which drops replaced signatures and those of flows that did not
+    /// start.
+    fn with_published<P: NewCounters>(
+        &mut self,
+        plan: P,
+        apply: impl FnOnce(&mut Self, P) -> Result<()>,
+    ) -> Result<()> {
+        // Before any Tx starts, so that no frame is received before its flow
+        // is known.
+        self.publish_rx_flows(&plan.new_counters());
+        let applied = apply(self, plan);
+        self.publish_rx_flows([]);
+        applied
     }
 
     fn port_configs(&self) -> HashMap<String, PortConfig> {
@@ -841,10 +943,11 @@ impl Daemon {
             &Resources {
                 table_bytes: self.flow_table_limit,
                 link_speed: &|port| link_speed(&self.ports, port),
+                signatures: &self.signatures,
             },
             &paused,
         )?;
-        self.spawn_tx(backend, plan)?;
+        self.with_published(plan, |daemon, plan| daemon.spawn_tx(backend, plan))?;
         Ok(Reply::Empty)
     }
 
@@ -933,8 +1036,22 @@ impl Daemon {
             &Resources {
                 table_bytes: self.flow_table_limit,
                 link_speed: &|port| link_speed(&self.ports, port),
+                signatures: &self.signatures,
             },
         )?;
+        self.with_published(plan, |daemon, plan| {
+            daemon.apply_resume(backend, plan, target)
+        })?;
+        Ok(Reply::Empty)
+    }
+
+    /// Starts, adds and unpauses the flows of a planned resume of `target`.
+    fn apply_resume(
+        &mut self,
+        backend: &mut DpdkBackend,
+        plan: ResumePlan,
+        target: &[String],
+    ) -> Result<()> {
         // The starts can fail, so they come first.
         self.spawn_tx(backend, plan.starts)?;
         let workers = self
@@ -946,8 +1063,7 @@ impl Daemon {
             info!("Tx resumed on port {port_name:?} for flows {flows:?}.");
         }
         // Workers that ended after the planning are started anew.
-        self.spawn_tx(backend, resumed.restarts)?;
-        Ok(Reply::Empty)
+        self.spawn_tx(backend, resumed.restarts)
     }
 
     // -------------------------------------------------------------
@@ -1003,19 +1119,27 @@ impl Daemon {
                 let mut metrics = Vec::with_capacity(names.len());
                 for name in names {
                     let parsed = FlowConfig::try_from(self.flows[&name].clone())?;
-                    let snap = self
-                        .flow_counters
-                        .get(&name)
-                        .map(|c| c.snapshot())
+                    let kept = self.flow_counters.get(&name);
+                    let snap = kept
+                        .map(|c| c.counters.snapshot())
                         .unwrap_or(CounterSnapshot {
                             tx_frames: 0,
                             tx_bytes: 0,
                             rx_frames: 0,
                             rx_bytes: 0,
                         });
+                    // What has been sent without a signature is not lost, just
+                    // not measured.
+                    let (frames_rx, bytes_rx, loss) = if kept.is_some_and(|c| c.signature.is_some())
+                    {
+                        let loss = loss(snap.tx_frames, snap.rx_frames);
+                        (snap.rx_frames, snap.rx_bytes, loss)
+                    } else {
+                        (0, 0, 0.0)
+                    };
                     let r = self
                         .flow_rates
-                        .rates(&name, [snap.tx_frames, snap.tx_bytes, 0, 0]);
+                        .rates(&name, [snap.tx_frames, snap.tx_bytes, frames_rx, 0]);
                     let worker = self
                         .ports
                         .get(&parsed.tx_name)
@@ -1027,14 +1151,13 @@ impl Daemon {
                         port_tx: parsed.tx_name,
                         port_rx: parsed.rx_names.first().cloned().unwrap_or_default(),
                         transmit,
-                        // Rx-side flow classification is not implemented (issue #8).
                         frames_tx: snap.tx_frames,
-                        frames_rx: 0,
+                        frames_rx,
                         bytes_tx: snap.tx_bytes,
-                        bytes_rx: 0,
+                        bytes_rx,
                         frames_tx_rate: r[0],
-                        frames_rx_rate: 0.0,
-                        loss: 0.0,
+                        frames_rx_rate: r[2],
+                        loss,
                     });
                 }
                 metrics.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1111,10 +1234,20 @@ mod tests {
             captures: HashMap::new(),
             layer1: Vec::new(),
             flow_counters: HashMap::new(),
+            signatures: SignatureSource::new(),
+            rx_flows: HashMap::new(),
             port_rates: RateHistory::default(),
             flow_rates: RateHistory::default(),
             flow_table_limit: u64::MAX,
             pcap_dir: PathBuf::new(),
+        }
+    }
+
+    /// Fresh counters for a flow of `daemon`.
+    fn flow_counters(daemon: &Daemon) -> FlowCounters {
+        FlowCounters {
+            signature: Some(daemon.signatures.next()),
+            counters: Arc::default(),
         }
     }
 
@@ -1136,9 +1269,12 @@ mod tests {
     fn a_delete_removes_the_flows_and_their_metrics_or_nothing() {
         let mut daemon = daemon_with(&[flow_between("a", "p1", &[]), flow_between("b", "p1", &[])]);
         for name in ["a", "b"] {
-            daemon
-                .flow_counters
-                .insert(name.to_string(), Arc::default());
+            // Unsigned, as a flow without rx_names gets them.
+            let counters = FlowCounters {
+                signature: None,
+                ..flow_counters(&daemon)
+            };
+            daemon.flow_counters.insert(name.to_string(), counters);
             daemon.flow_rates.rates(name, [1; 4]);
         }
         let delete = |names: &[&str]| FlowsDelete(names.iter().map(|n| n.to_string()).collect());
@@ -1542,5 +1678,355 @@ mod tests {
             capture_file_name("../a b", 12, CaptureFormat::Pcapng),
             "pktflow-.._a_b-12.pcapng"
         );
+    }
+
+    fn flow_metrics(daemon: &mut Daemon) -> Vec<model::FlowMetric> {
+        let selector = model::MetricsSelector::Flow(Vec::new());
+        let Ok(Reply::Metrics(response)) = daemon.get_metrics(selector) else {
+            panic!("expected metrics");
+        };
+        response.flow_metrics.unwrap()
+    }
+
+    #[test]
+    fn flow_metrics_report_what_was_received_only_where_frames_are_signed() {
+        let mut daemon = daemon_with(&[
+            flow_between("a", "p1", &["p2"]),
+            flow_between("b", "p1", &["p2"]),
+        ]);
+        for name in ["a", "b"] {
+            let mut flow = flow_counters(&daemon);
+            // The frames of "b" are not signed.
+            flow.signature = flow.signature.filter(|_| name == "a");
+            flow.counters.add_tx(100, 6400);
+            flow.counters.add_rx(75, 4800);
+            daemon.flow_counters.insert(name.to_string(), flow);
+            // As an earlier request left it.
+            daemon.flow_rates.rates(name, [0; 4]);
+        }
+
+        let metrics = flow_metrics(&mut daemon);
+
+        let [a, b] = &metrics[..] else {
+            panic!("two flows");
+        };
+        assert_eq!((a.frames_tx, a.bytes_tx), (100, 6400));
+        assert_eq!((a.frames_rx, a.bytes_rx, a.loss), (75, 4800, 25.0));
+        assert!(a.frames_rx_rate > 0.0);
+        let share = a.frames_rx_rate / a.frames_tx_rate;
+        assert!((share - 0.75).abs() < 1e-9, "{share}");
+        assert_eq!((b.frames_tx, b.bytes_tx), (100, 6400));
+        assert_eq!(
+            (b.frames_rx, b.bytes_rx, b.frames_rx_rate, b.loss),
+            (0, 0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn the_tables_to_publish_hold_current_and_added_flows_until_deleted() {
+        let mut daemon = daemon_with(&[
+            flow_between("a", "p1", &["p2"]),
+            flow_between("b", "p1", &["p2"]),
+        ]);
+        let current = flow_counters(&daemon);
+        let added = [("b".to_string(), flow_counters(&daemon))];
+        daemon
+            .flow_counters
+            .insert("a".to_string(), current.clone());
+        let published = |daemon: &Daemon| -> HashSet<_> {
+            let tables = daemon.rx_tables(&added);
+            tables
+                .get("p2")
+                .map(|t| t.keys().copied().collect())
+                .unwrap_or_default()
+        };
+
+        assert_eq!(
+            published(&daemon),
+            HashSet::from([current.signature.unwrap(), added[0].1.signature.unwrap()])
+        );
+
+        daemon
+            .delete_config(FlowsDelete(vec!["a".to_string()]))
+            .unwrap();
+        assert_eq!(
+            published(&daemon),
+            HashSet::from([added[0].1.signature.unwrap()])
+        );
+    }
+
+    #[test]
+    fn an_append_drops_the_counters_that_do_not_fit_the_flow_any_more() {
+        let mut daemon = daemon_with(&[]);
+        // As left by a flow without rx_names that POST /config removed.
+        let mut stale = flow_counters(&daemon);
+        stale.signature = None;
+        stale.counters.add_tx(1000, 60_000);
+        daemon.flow_counters.insert("a".to_string(), stale);
+        // Of a flow that stays unconfigured, which are left alone.
+        let other = flow_counters(&daemon);
+        daemon.flow_counters.insert("z".to_string(), other);
+        for name in ["a", "z"] {
+            daemon.flow_rates.rates(name, [1; 4]);
+        }
+
+        let appended = FlowsAppend(vec![flow_between("a", "p1", &["p2"])]);
+        daemon.append_config(appended, &two_ports()).unwrap();
+
+        assert_eq!(kept(&daemon)[1..], [["z"], ["z"]]);
+        let [a] = &flow_metrics(&mut daemon)[..] else {
+            panic!("one flow");
+        };
+        assert_eq!(
+            (a.frames_tx, a.bytes_tx, a.frames_rx, a.loss),
+            (0, 0, 0, 0.0)
+        );
+    }
+
+    /// A daemon that stores `flows`, with what the Rx worker of "p2" shares.
+    fn daemon_receiving(flows: &[model::Flow]) -> (Daemon, RxFlows) {
+        let mut daemon = daemon_with(flows);
+        let rx_flows = RxFlows::default();
+        daemon.rx_flows.insert("p2".to_string(), rx_flows.clone());
+        (daemon, rx_flows)
+    }
+
+    /// Runs `with_published` for a restart of "a", whose `outcome` it gets
+    /// after `spawn` has run, and returns the old and the new counters of "a".
+    fn restart(
+        daemon: &mut Daemon,
+        rx_flows: &RxFlows,
+        spawn: impl FnOnce(&mut Daemon, FlowCounters) -> Result<()>,
+    ) -> (FlowCounters, FlowCounters, Result<()>) {
+        let old = flow_counters(daemon);
+        daemon.flow_counters.insert("a".to_string(), old.clone());
+        let new = flow_counters(daemon);
+        let plan = vec![PortStart {
+            port: "p1".to_string(),
+            flow_names: Vec::new(),
+            patterns: Vec::new(),
+            new_counters: vec![("a".to_string(), new.clone())],
+        }];
+        let outcome = daemon.with_published(plan, |daemon, _| {
+            // Frames of both may arrive while the workers are replaced.
+            assert!(new.is_counted_on(rx_flows), "added");
+            assert!(old.is_counted_on(rx_flows), "current");
+            spawn(daemon, new.clone())
+        });
+        (old, new, outcome)
+    }
+
+    #[test]
+    fn flows_are_published_before_they_are_started_and_replaced_ones_dropped_after() {
+        let (mut daemon, rx_flows) = daemon_receiving(&[flow_between("a", "p1", &["p2"])]);
+
+        let (old, new, outcome) = restart(&mut daemon, &rx_flows, |daemon, new| {
+            daemon.flow_counters.insert("a".to_string(), new);
+            Ok(())
+        });
+
+        outcome.unwrap();
+        assert!(new.is_counted_on(&rx_flows));
+        assert!(!old.is_counted_on(&rx_flows));
+    }
+
+    #[test]
+    fn flows_that_fail_to_start_are_published_no_longer() {
+        let (mut daemon, rx_flows) = daemon_receiving(&[flow_between("a", "p1", &["p2"])]);
+
+        let (old, new, outcome) = restart(&mut daemon, &rx_flows, |_, _| bail!("no lcore"));
+
+        assert_eq!(outcome.unwrap_err().to_string(), "no lcore");
+        assert!(!new.is_counted_on(&rx_flows));
+        assert!(old.is_counted_on(&rx_flows));
+    }
+
+    #[test]
+    fn a_delete_takes_the_flow_from_what_the_ports_count() {
+        let (mut daemon, rx_flows) = daemon_receiving(&[flow_between("a", "p1", &["p2"])]);
+        let flow = flow_counters(&daemon);
+        daemon.flow_counters.insert("a".to_string(), flow.clone());
+        daemon.publish_rx_flows([]);
+        assert!(flow.is_counted_on(&rx_flows));
+
+        daemon
+            .delete_config(FlowsDelete(vec!["a".to_string()]))
+            .unwrap();
+
+        assert!(!flow.is_counted_on(&rx_flows));
+    }
+
+    #[test]
+    fn a_stored_config_drops_the_counters_that_do_not_fit_and_publishes_the_rest() {
+        let mut daemon = daemon_with(&[
+            flow_between("gains", "p1", &[]),
+            flow_between("loses", "p1", &["p2"]),
+            flow_between("moves", "p1", &["p2"]),
+        ]);
+        let p2 = RxFlows::default();
+        daemon.rx_flows.insert("p2".to_string(), p2.clone());
+        daemon
+            .rx_flows
+            .insert("gone".to_string(), RxFlows::default());
+        let mut kept_counters = HashMap::new();
+        for name in ["gains", "loses", "moves"] {
+            let mut flow = flow_counters(&daemon);
+            flow.signature = flow.signature.filter(|_| name != "gains");
+            flow.counters.add_tx(100, 6400);
+            flow.counters.add_rx(75, 4800);
+            daemon.flow_counters.insert(name.to_string(), flow.clone());
+            daemon.flow_rates.rates(name, [1; 4]);
+            kept_counters.insert(name, flow);
+        }
+        // As the port that is added with the config gets one.
+        let p3 = RxFlows::default();
+        daemon.rx_flows.insert("p3".to_string(), p3.clone());
+
+        let flows = stored(&[
+            flow_between("gains", "p1", &["p2"]),
+            flow_between("loses", "p1", &[]),
+            flow_between("moves", "p1", &["p3"]),
+        ]);
+        let captures = HashMap::from([("c1".to_string(), capture("c1", &["p1"]))]);
+        let layer1 = vec![model::Layer1 {
+            name: "l1".into(),
+            port_names: vec!["p1".into()],
+            mtu: Some(9000),
+            other: Default::default(),
+        }];
+        let ports = validate_ports(
+            &[
+                port("p1", "0000:0a:00.0"),
+                port("p2", "0000:0a:00.1"),
+                port("p3", "0000:0a:00.2"),
+            ],
+            &[],
+        )
+        .unwrap();
+        daemon.store_config(flows.clone(), captures.clone(), layer1.clone(), &ports);
+
+        assert_eq!(daemon.flows, flows);
+        let names: Vec<&String> = daemon.captures.keys().collect();
+        assert_eq!(names, ["c1"]);
+        assert_eq!(daemon.layer1, layer1);
+        assert_eq!(kept(&daemon)[1..], [["moves"], ["moves"]]);
+        let mut rx_ports: Vec<&String> = daemon.rx_flows.keys().collect();
+        rx_ports.sort();
+        assert_eq!(rx_ports, ["p2", "p3"]);
+        assert!(kept_counters["moves"].is_counted_on(&p3));
+        assert!(!kept_counters["moves"].is_counted_on(&p2));
+        assert!(!kept_counters["loses"].is_counted_on(&p2));
+        for metric in flow_metrics(&mut daemon) {
+            if metric.name != "moves" {
+                assert_eq!(
+                    (
+                        metric.frames_tx,
+                        metric.frames_rx,
+                        metric.bytes_rx,
+                        metric.frames_rx_rate,
+                        metric.loss
+                    ),
+                    (0, 0, 0, 0.0, 0.0),
+                    "{}",
+                    metric.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_flow_appended_again_with_its_counters_is_counted_at_once() {
+        let (mut daemon, p2) = daemon_receiving(&[]);
+        // Left by a flow that POST /config removed.
+        let kept = flow_counters(&daemon);
+        daemon.flow_counters.insert("a".to_string(), kept.clone());
+
+        let appended = FlowsAppend(vec![flow_between("a", "p1", &["p2"])]);
+        daemon.append_config(appended, &two_ports()).unwrap();
+
+        assert!(kept.is_counted_on(&p2));
+    }
+
+    #[test]
+    fn a_port_shares_its_table_with_the_entry_of_the_map_every_time() {
+        let mut rx_flows = HashMap::new();
+        let flow = FlowCounters {
+            signature: Some(SignatureSource::new().next()),
+            counters: Arc::default(),
+        };
+        let table = HashMap::from([(flow.signature.unwrap(), flow.counters.clone())]);
+
+        let first = port_rx_flows(&mut rx_flows, "p1");
+        let again = port_rx_flows(&mut rx_flows, "p1");
+        rx_flows["p1"].set(table);
+
+        assert_eq!(rx_flows.len(), 1);
+        assert!(flow.is_counted_on(&first));
+        assert!(flow.is_counted_on(&again));
+    }
+
+    /// Resources that need no port.
+    fn resources(daemon: &Daemon) -> Resources<'_> {
+        Resources {
+            table_bytes: daemon.flow_table_limit,
+            link_speed: &|port| panic!("the link speed of port {port:?} was read"),
+            signatures: &daemon.signatures,
+        }
+    }
+
+    #[test]
+    fn the_flows_of_a_start_plan_are_counted_while_it_is_applied() {
+        let (mut daemon, p2) = daemon_receiving(&[flow_between("a", "p1", &["p2"])]);
+        let idle = Vec::new();
+        let plan = plan_start(
+            &["a".to_string()],
+            &RunningFlows::from([("p1", &idle[..])]),
+            &daemon.flows,
+            &daemon.flow_counters,
+            &resources(&daemon),
+            &HashSet::new(),
+        )
+        .unwrap();
+
+        let mut applied = false;
+        daemon
+            .with_published(plan, |_, plan| {
+                assert!(plan[0].new_counters[0].1.is_counted_on(&p2));
+                applied = true;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(applied);
+    }
+
+    #[test]
+    fn the_flows_of_a_resume_plan_are_counted_while_it_is_applied() {
+        let (mut daemon, p2) = daemon_receiving(&[
+            flow_between("running", "p1", &["p2"]),
+            flow_between("added", "p1", &["p2"]),
+            flow_between("started", "p2", &["p2"]),
+        ]);
+        let (on_p1, on_p2) = (vec!["running".to_string()], Vec::new());
+        let plan = plan_resume(
+            &["added".to_string(), "started".to_string()],
+            &RunningFlows::from([("p1", &on_p1[..]), ("p2", &on_p2[..])]),
+            &daemon.flows,
+            &daemon.flow_counters,
+            &resources(&daemon),
+        )
+        .unwrap();
+
+        let mut applied = false;
+        daemon
+            .with_published(plan, |_, plan| {
+                assert!(plan.adds[0].new_counters[0].1.is_counted_on(&p2), "add");
+                assert!(plan.starts[0].new_counters[0].1.is_counted_on(&p2), "start");
+                applied = true;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(applied);
     }
 }

@@ -4,6 +4,11 @@
 //! the part of a Tx task that pauses, resumes, adds, updates and stops single
 //! flows, and may block until the worker leaves the stopped or updated ones.
 //! [`resume_workers`] applies a resume to several of them.
+//!
+//! For the Rx side, [`rx_tables`] says what each port has to count,
+//! [`stale_counters`] which counters no longer fit their flow, and [`loss`] what
+//! the counts make. [`publish`], unlike the planning functions, writes state
+//! that is shared with the Rx workers.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
@@ -14,11 +19,31 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     daemon::otg::{flow::FlowConfig, model, patch::Properties},
+    proto::signature::{Signature, SignatureSource},
     worker::{
+        rx_flows::{FlowTable, RxFlows},
         stats::PortCounters,
         tx::{PatternHandle, PatternQueue, PatternUpdate, SignaledStop, TxPattern},
     },
 };
+
+/// What counts the frames of one flow.
+#[derive(Clone)]
+pub struct FlowCounters {
+    /// Carried by the frames that are counted here; `None` if the flow had no
+    /// `rx_names` when it got its counters, so that they are not signed.
+    pub signature: Option<Signature>,
+    pub counters: Arc<PortCounters>,
+}
+
+#[cfg(test)]
+impl FlowCounters {
+    /// Whether `rx_flows` counts a frame with this signature in these counters.
+    pub fn is_counted_on(&self, rx_flows: &RxFlows) -> bool {
+        let signature = self.signature.expect("counters of signed frames");
+        crate::worker::rx_flows::test_support::counts(rx_flows, signature, &self.counters)
+    }
+}
 
 /// Every existing port, with the flows in its running Tx worker (empty if
 /// none is running). Paused and completed flows of a worker count as running,
@@ -155,7 +180,7 @@ pub fn resume_workers<'a>(
     workers: impl IntoIterator<Item = (&'a str, &'a mut WorkerFlows)>,
     adds: Vec<PortStart>,
     target: &[String],
-    flow_counters: &mut HashMap<String, Arc<PortCounters>>,
+    flow_counters: &mut HashMap<String, FlowCounters>,
 ) -> Resumed {
     let mut adds: BTreeMap<String, PortStart> = adds
         .into_iter()
@@ -301,6 +326,7 @@ pub fn plan_update(
     properties: Properties,
     running: &RunningFlows,
     flows: &HashMap<String, model::Flow>,
+    counters: &HashMap<String, FlowCounters>,
     resources: &Resources,
 ) -> Result<Vec<PortUpdate>> {
     let parsed = running
@@ -325,7 +351,7 @@ pub fn plan_update(
                 .into_iter()
                 .map(|name| {
                     let flow = &parsed[name.as_str()];
-                    let update = plan_pattern_update(port, flow, properties, resources)?;
+                    let update = plan_pattern_update(port, flow, properties, counters, resources)?;
                     Ok((name.clone(), update))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -342,6 +368,7 @@ fn plan_pattern_update(
     port: &str,
     flow: &FlowConfig,
     properties: Properties,
+    counters: &HashMap<String, FlowCounters>,
     resources: &Resources,
 ) -> Result<PatternUpdate> {
     let rate = properties
@@ -351,7 +378,17 @@ fn plan_pattern_update(
             flow.rate(link_speed)
         })
         .transpose()?;
-    let frames = properties.size.then(|| flow.frames()).transpose()?;
+    // New frames carry the signature of the old ones, so that they go on
+    // being counted.
+    let frames = properties
+        .size
+        .then(|| {
+            let kept = counters
+                .get(&flow.name)
+                .with_context(|| format!("flow {:?} is running without counters", flow.name))?;
+            flow.frames(kept.signature)
+        })
+        .transpose()?;
     Ok(PatternUpdate { frames, rate })
 }
 
@@ -382,7 +419,17 @@ pub struct PortStart {
     pub patterns: Vec<TxPattern>,
     /// Flows that start counting from zero, with the counters their
     /// patterns update.
-    pub new_counters: Vec<(String, Arc<PortCounters>)>,
+    pub new_counters: Vec<(String, FlowCounters)>,
+}
+
+/// The counters that are new with `starts`, by flow name.
+pub fn new_counters<'a>(
+    starts: impl IntoIterator<Item = &'a PortStart>,
+) -> Vec<(String, FlowCounters)> {
+    starts
+        .into_iter()
+        .flat_map(|start| start.new_counters.iter().cloned())
+        .collect()
 }
 
 /// What planning flows needs to know beyond them.
@@ -391,6 +438,8 @@ pub struct Resources<'a> {
     pub table_bytes: u64,
     /// The link speed in Mbit/s of the port of a name, `None` if not known.
     pub link_speed: &'a dyn Fn(&str) -> Result<Option<u32>>,
+    /// Gives the flows that get new counters their signatures.
+    pub signatures: &'a SignatureSource,
 }
 
 /// Plans the Tx workers, in port name order, that transmit the `target`
@@ -403,7 +452,7 @@ pub fn plan_start(
     target: &[String],
     running: &RunningFlows,
     flows: &HashMap<String, model::Flow>,
-    counters: &HashMap<String, Arc<PortCounters>>,
+    counters: &HashMap<String, FlowCounters>,
     resources: &Resources,
     paused: &HashSet<&str>,
 ) -> Result<Vec<PortStart>> {
@@ -433,7 +482,7 @@ fn plan_workers(
     target: &[String],
     running: &RunningFlows,
     flows: &HashMap<String, model::Flow>,
-    counters: &HashMap<String, Arc<PortCounters>>,
+    counters: &HashMap<String, FlowCounters>,
     resources: &Resources,
     paused: &HashSet<&str>,
     operation: Operation,
@@ -475,6 +524,24 @@ pub struct ResumePlan {
     pub adds: Vec<PortStart>,
 }
 
+/// A plan that gives flows new counters.
+pub trait NewCounters {
+    /// The counters that are new with the plan, by flow name.
+    fn new_counters(&self) -> Vec<(String, FlowCounters)>;
+}
+
+impl NewCounters for Vec<PortStart> {
+    fn new_counters(&self) -> Vec<(String, FlowCounters)> {
+        new_counters(self)
+    }
+}
+
+impl NewCounters for ResumePlan {
+    fn new_counters(&self) -> Vec<(String, FlowCounters)> {
+        new_counters(self.starts.iter().chain(&self.adds))
+    }
+}
+
 /// Plans a resume of the `target` flows. Those not in a Tx worker start from
 /// their beginning, counting on in their counters. Fails like [`plan_start`]
 /// if the frame tables of the running and the started flows together would be
@@ -483,7 +550,7 @@ pub fn plan_resume(
     target: &[String],
     running: &RunningFlows,
     flows: &HashMap<String, model::Flow>,
-    counters: &HashMap<String, Arc<PortCounters>>,
+    counters: &HashMap<String, FlowCounters>,
     resources: &Resources,
 ) -> Result<ResumePlan> {
     let stopped: Vec<String> = target
@@ -533,6 +600,70 @@ fn check_paused_flows<'a>(
     Ok(())
 }
 
+/// What each port has to count, by port name: the flows of `counters` that
+/// are among the configured `flows` and have a signature, on each of their
+/// `rx_names`. Ports with nothing to count are left out.
+pub fn rx_tables<'a>(
+    flows: &HashMap<String, model::Flow>,
+    counters: impl IntoIterator<Item = (&'a String, &'a FlowCounters)>,
+) -> HashMap<String, FlowTable> {
+    let mut tables: HashMap<String, FlowTable> = HashMap::new();
+    for (name, flow_counters) in counters {
+        let ports = flows
+            .get(name)
+            .map(model::Flow::rx_names)
+            .unwrap_or_default();
+        let Some(signature) = flow_counters.signature else {
+            continue;
+        };
+        for port in ports {
+            tables
+                .entry(port.clone())
+                .or_default()
+                .insert(signature, flow_counters.counters.clone());
+        }
+    }
+    tables
+}
+
+/// Gives each of the `ports`, by name, its table of `tables` to count, an
+/// empty one if it has none there.
+pub fn publish<'a>(
+    ports: impl IntoIterator<Item = (&'a str, &'a RxFlows)>,
+    mut tables: HashMap<String, FlowTable>,
+) {
+    for (port, rx_flows) in ports {
+        rx_flows.set(tables.remove(port).unwrap_or_default());
+    }
+}
+
+/// The names of the configured `flows` whose counters no longer fit them,
+/// because `rx_names` have been given to the flow or taken from it since it got
+/// them. Those of flows that are not configured are not looked at.
+pub fn stale_counters(
+    flows: &HashMap<String, model::Flow>,
+    counters: &HashMap<String, FlowCounters>,
+) -> Vec<String> {
+    counters
+        .iter()
+        .filter(|(name, kept)| {
+            flows
+                .get(*name)
+                .is_some_and(|flow| model::is_signed(flow.rx_names()) != kept.signature.is_some())
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// The percentage of the `tx` sent frames of a flow that are not among the
+/// `rx` received ones.
+pub fn loss(tx: u64, rx: u64) -> f64 {
+    if tx == 0 {
+        return 0.0;
+    }
+    tx.saturating_sub(rx) as f64 / tx as f64 * 100.0
+}
+
 /// The `transmit` value of the metric of flow `name`, given its port's Tx
 /// worker.
 pub fn flow_transmit(name: &str, worker: Option<&WorkerFlows>) -> &'static str {
@@ -569,7 +700,7 @@ fn plan_port(
     started: &[&String],
     running: &RunningFlows,
     parsed: &BTreeMap<&str, FlowConfig>,
-    counters: &HashMap<String, Arc<PortCounters>>,
+    counters: &HashMap<String, FlowCounters>,
     resources: &Resources,
     operation: Operation,
 ) -> Result<PortStart> {
@@ -587,17 +718,24 @@ fn plan_port(
     for name in &flow_names {
         let reset = operation == Operation::Start && started.contains(&name);
         let kept = counters.get(name).filter(|_| !reset);
+        let flow = &parsed[name.as_str()];
         let flow_counters = match kept {
             Some(c) => c.clone(),
             None => {
-                let fresh = Arc::new(PortCounters::new());
+                let fresh = FlowCounters {
+                    signature: flow.is_signed().then(|| resources.signatures.next()),
+                    counters: Arc::new(PortCounters::new()),
+                };
                 new_counters.push((name.clone(), fresh.clone()));
                 fresh
             }
         };
-        let flow = &parsed[name.as_str()];
         let link_speed = read_link_speed(port, flow, flow.needs_link_speed(), resources)?;
-        patterns.push(flow.expand(flow_counters, link_speed)?);
+        let FlowCounters {
+            signature,
+            counters,
+        } = flow_counters;
+        patterns.push(flow.expand(counters, signature, link_speed)?);
     }
     Ok(PortStart {
         port: port.to_string(),
@@ -609,12 +747,17 @@ fn plan_port(
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::{
+        sync::LazyLock,
+        time::{Duration, Instant},
+    };
 
     use serde_json::json;
 
     use super::*;
     use crate::{proto::stream::Rate, worker::tx::TxCount};
+
+    static SIGNATURES: LazyLock<SignatureSource> = LazyLock::new(SignatureSource::new);
 
     fn flow(name: &str, tx: &str, pps: u64) -> model::Flow {
         serde_json::from_value(json!({
@@ -631,6 +774,7 @@ mod tests {
         Resources {
             table_bytes,
             link_speed: &|port| panic!("the link speed of port {port:?} was read"),
+            signatures: &SIGNATURES,
         }
     }
 
@@ -723,6 +867,19 @@ mod tests {
         flow
     }
 
+    /// [`plan_update`] with counters for every flow that a test here has in a
+    /// worker.
+    fn update_plan(
+        target: &[String],
+        properties: Properties,
+        running: &RunningFlows,
+        flows: &HashMap<String, model::Flow>,
+        resources: &Resources,
+    ) -> Result<Vec<PortUpdate>> {
+        let counters = counters(&["a", "b", "c", "d", "e"]);
+        plan_update(target, properties, running, flows, &counters, resources)
+    }
+
     type PlannedFlow<'a> = (&'a str, Option<usize>, Option<Option<Rate>>);
 
     /// The flows of each port of the plan, each with the length of its new
@@ -770,7 +927,7 @@ mod tests {
             ),
         ] {
             let plan =
-                plan_update(&target, properties, &running, &flows, &limited(u64::MAX)).unwrap();
+                update_plan(&target, properties, &running, &flows, &limited(u64::MAX)).unwrap();
 
             assert_eq!(
                 planned(&plan),
@@ -791,8 +948,8 @@ mod tests {
         let flows = flows(&[sized("a", "p1", 100), sized("b", "p2", 64)]);
         let target = names(&["a"]);
 
-        plan_update(&target, SIZE, &running, &flows, &limited(252)).unwrap();
-        let err = plan_update(&target, SIZE, &running, &flows, &limited(251)).unwrap_err();
+        update_plan(&target, SIZE, &running, &flows, &limited(252)).unwrap();
+        let err = update_plan(&target, SIZE, &running, &flows, &limited(251)).unwrap_err();
 
         let msg = format!("{err:#}");
         assert!(msg.contains("252 bytes"), "{msg}");
@@ -804,7 +961,7 @@ mod tests {
         let running = RunningFlows::from([("p1", &p1[..])]);
         let flows = flows(&[sized("a", "p1", 20)]);
 
-        let err = plan_update(&p1, SIZE, &running, &flows, &limited(u64::MAX)).unwrap_err();
+        let err = update_plan(&p1, SIZE, &running, &flows, &limited(u64::MAX)).unwrap_err();
 
         let msg = format!("{err:#}");
         assert!(msg.contains("flow \"a\""), "{msg}");
@@ -820,8 +977,9 @@ mod tests {
             let resources = Resources {
                 table_bytes: u64::MAX,
                 link_speed: &move |_| Ok(speed),
+                signatures: &SIGNATURES,
             };
-            plan_update(&p1, RATE, &running, &flows, &resources)
+            update_plan(&p1, RATE, &running, &flows, &resources)
         };
 
         assert_eq!(
@@ -837,8 +995,9 @@ mod tests {
         let unreadable = Resources {
             table_bytes: u64::MAX,
             link_speed: &|_| bail!("the device is gone"),
+            signatures: &SIGNATURES,
         };
-        let err = plan_update(&p1, RATE, &running, &flows, &unreadable).unwrap_err();
+        let err = update_plan(&p1, RATE, &running, &flows, &unreadable).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("failed to read the link speed"), "{msg}");
         assert!(msg.contains("the device is gone"), "{msg}");
@@ -850,7 +1009,7 @@ mod tests {
         let running = RunningFlows::from([("p1", &p1[..])]);
         let flows = flows(&[half_speed("a", "p1")]);
 
-        let plan = plan_update(&p1, SIZE, &running, &flows, &limited(u64::MAX)).unwrap();
+        let plan = update_plan(&p1, SIZE, &running, &flows, &limited(u64::MAX)).unwrap();
 
         assert_eq!(planned(&plan), [("p1", vec![("a", Some(60), None)])]);
     }
@@ -913,7 +1072,7 @@ mod tests {
         .unwrap();
         let flows = flows(&[in_bursts]);
 
-        let plan = plan_update(&p1, RATE, &running, &flows, &limited(u64::MAX)).unwrap();
+        let plan = update_plan(&p1, RATE, &running, &flows, &limited(u64::MAX)).unwrap();
 
         assert_eq!(
             planned(&plan),
@@ -928,7 +1087,7 @@ mod tests {
         // A frame of 100 bytes takes 144 of the table.
         let flows = flows(&[sized("a", "p1", 100), sized("b", "p1", 100)]);
 
-        plan_update(&p1, SIZE, &running, &flows, &limited(144)).unwrap();
+        update_plan(&p1, SIZE, &running, &flows, &limited(144)).unwrap();
     }
 
     #[test]
@@ -1029,13 +1188,15 @@ mod tests {
     /// Like [`addition`], to `port`, with patterns that count into the
     /// counters that are new with them.
     fn counted_addition(port: &str, list: &[&str]) -> PortStart {
-        let new_counters: Vec<(String, Arc<PortCounters>)> = list
-            .iter()
-            .map(|name| (name.to_string(), Arc::new(PortCounters::new())))
-            .collect();
+        // In the order of `list`, which a map of all would not keep.
+        let new_counters: Vec<(String, FlowCounters)> =
+            list.iter().flat_map(|name| counters(&[name])).collect();
         let patterns = new_counters
             .iter()
-            .map(|(_, c)| TxPattern::cycle(vec![vec![9; 60]], TxCount::Continuous, None, c.clone()))
+            .map(|(_, c)| {
+                let counters = c.counters.clone();
+                TxPattern::cycle(vec![vec![9; 60]], TxCount::Continuous, None, counters)
+            })
             .collect();
         PortStart {
             port: port.to_string(),
@@ -1049,10 +1210,13 @@ mod tests {
     fn workers_take_their_additions_and_the_new_counters_are_registered() {
         let (mut worker_flows, _) = abc();
         let mut flow_counters = counters(&["a"]);
-        let old = flow_counters["a"].clone();
+        let old = flow_counters["a"].counters.clone();
         let add = counted_addition("p1", &["e", "d"]);
-        let of_patterns: Vec<Arc<PortCounters>> =
-            add.new_counters.iter().map(|(_, c)| c.clone()).collect();
+        let of_patterns: Vec<Arc<PortCounters>> = add
+            .new_counters
+            .iter()
+            .map(|(_, c)| c.counters.clone())
+            .collect();
 
         let resumed = resume_workers(
             [("p1", &mut worker_flows)],
@@ -1063,9 +1227,12 @@ mod tests {
 
         assert!(resumed.restarts.is_empty());
         assert_eq!(worker_flows.names(), names(&["a", "b", "c", "e", "d"]));
-        assert!(Arc::ptr_eq(&flow_counters["a"], &old));
+        assert!(Arc::ptr_eq(&flow_counters["a"].counters, &old));
         for (name, counters) in ["e", "d"].into_iter().zip(&of_patterns) {
-            assert!(Arc::ptr_eq(&flow_counters[name], counters), "{name}");
+            assert!(
+                Arc::ptr_eq(&flow_counters[name].counters, counters),
+                "{name}"
+            );
         }
         assert_eq!(flow_counters.len(), 3);
     }
@@ -1545,10 +1712,26 @@ mod tests {
         }
     }
 
-    fn counters(list: &[&str]) -> HashMap<String, Arc<PortCounters>> {
+    fn counters(list: &[&str]) -> HashMap<String, FlowCounters> {
         list.iter()
-            .map(|s| (s.to_string(), Arc::new(PortCounters::new())))
+            .map(|s| {
+                // Unsigned, as those of a flow without rx_names like [`flow`].
+                let counters = FlowCounters {
+                    signature: None,
+                    counters: Arc::default(),
+                };
+                (s.to_string(), counters)
+            })
             .collect()
+    }
+
+    /// [`counters`] of flows with rx_names.
+    fn signed_counters(list: &[&str]) -> HashMap<String, FlowCounters> {
+        let mut signed = counters(list);
+        for flow in signed.values_mut() {
+            flow.signature = Some(SIGNATURES.next());
+        }
+        signed
     }
 
     /// Port, flow names, and the names getting new counters.
@@ -1593,9 +1776,9 @@ mod tests {
         assert_eq!(plan[0].patterns.len(), 2);
         assert_eq!(plan[1].patterns.len(), 1);
         // f1 keeps counting where it was; f2 starts over.
-        assert_eq!(Arc::strong_count(&old["f1"]), 2);
-        assert_eq!(Arc::strong_count(&old["f2"]), 1);
-        assert_eq!(Arc::strong_count(&plan[0].new_counters[0].1), 2);
+        assert_eq!(Arc::strong_count(&old["f1"].counters), 2);
+        assert_eq!(Arc::strong_count(&old["f2"].counters), 1);
+        assert_eq!(Arc::strong_count(&plan[0].new_counters[0].1.counters), 2);
     }
 
     #[test]
@@ -1778,9 +1961,9 @@ mod tests {
         assert_eq!(summary(&plan), [("p1", names(&["m", "z"]), names(&["z"]))]);
         assert_eq!(plan[0].patterns.len(), 2);
         // m's pattern counts into the existing counters, z's into new ones.
-        assert_eq!(Arc::strong_count(&old["m"]), 2);
-        assert_eq!(Arc::strong_count(&old["z"]), 1);
-        assert_eq!(Arc::strong_count(&plan[0].new_counters[0].1), 2);
+        assert_eq!(Arc::strong_count(&old["m"].counters), 2);
+        assert_eq!(Arc::strong_count(&old["z"].counters), 1);
+        assert_eq!(Arc::strong_count(&plan[0].new_counters[0].1.counters), 2);
     }
 
     #[test]
@@ -1845,7 +2028,7 @@ mod tests {
         // Both are flows that can be started, not merely parsable ones.
         for f in [&terse, &spelled_out] {
             FlowConfig::try_from(f.clone())
-                .and_then(|c| c.expand(Arc::new(PortCounters::new()), None))
+                .and_then(|c| c.expand(Arc::new(PortCounters::new()), None, None))
                 .unwrap();
         }
         check(&terse, &spelled_out).unwrap();
@@ -1958,8 +2141,11 @@ mod tests {
         );
         assert_eq!(plan.starts[0].patterns.len(), 2);
         // z's pattern counts into the existing counters.
-        assert_eq!(Arc::strong_count(&old["z"]), 2);
-        assert_eq!(Arc::strong_count(&plan.starts[0].new_counters[0].1), 2);
+        assert_eq!(Arc::strong_count(&old["z"].counters), 2);
+        assert_eq!(
+            Arc::strong_count(&plan.starts[0].new_counters[0].1.counters),
+            2
+        );
     }
 
     #[test]
@@ -2024,9 +2210,12 @@ mod tests {
         assert_eq!(plan.adds[0].patterns.len(), 2);
         assert_eq!(plan.starts[0].patterns.len(), 1);
         // c's pattern counts into the existing counters.
-        assert_eq!(Arc::strong_count(&old["c"]), 2);
-        assert_eq!(Arc::strong_count(&old["a"]), 1);
-        assert_eq!(Arc::strong_count(&plan.adds[0].new_counters[0].1), 2);
+        assert_eq!(Arc::strong_count(&old["c"].counters), 2);
+        assert_eq!(Arc::strong_count(&old["a"].counters), 1);
+        assert_eq!(
+            Arc::strong_count(&plan.adds[0].new_counters[0].1.counters),
+            2
+        );
     }
 
     #[test]
@@ -2229,6 +2418,7 @@ mod tests {
         let resources = Resources {
             table_bytes: u64::MAX,
             link_speed: &speeds,
+            signatures: &SIGNATURES,
         };
         let target = names(&["a", "b"]);
 
@@ -2272,6 +2462,7 @@ mod tests {
             let resources = Resources {
                 table_bytes: u64::MAX,
                 link_speed,
+                signatures: &SIGNATURES,
             };
             let a = names(&["a"]);
             let start = plan_start(
@@ -2312,5 +2503,295 @@ mod tests {
             &HashSet::new(),
         )
         .unwrap();
+    }
+
+    /// [`flow`] received on "p2".
+    fn received(name: &str, tx: &str) -> model::Flow {
+        let mut flow = flow(name, tx, 10);
+        flow.tx_rx.port.as_mut().unwrap().rx_names = names(&["p2"]);
+        flow
+    }
+
+    /// The signature in the first frame of the pattern of the flow `name`.
+    fn planned_signature(plan: &PortStart, name: &str) -> Option<Signature> {
+        let at = plan.flow_names.iter().position(|n| n == name).unwrap();
+        Signature::read(&plan.patterns[at].frame_at(0))
+    }
+
+    #[test]
+    fn a_started_flow_gets_a_fresh_signature_and_a_running_one_keeps_its_own() {
+        let on_p1 = names(&["a"]);
+        let running = RunningFlows::from([("p1", on_p1.as_slice())]);
+        let current = flows(&[
+            received("a", "p1"),
+            received("b", "p1"),
+            received("c", "p1"),
+        ]);
+        let old = signed_counters(&["a", "b"]);
+
+        let plan = plan_start(
+            &names(&["b", "c"]),
+            &running,
+            &current,
+            &old,
+            &limited(u64::MAX),
+            &HashSet::new(),
+        )
+        .unwrap();
+
+        let [port] = &plan[..] else {
+            panic!("one port");
+        };
+        let fresh: HashMap<&str, &FlowCounters> = port
+            .new_counters
+            .iter()
+            .map(|(name, c)| (name.as_str(), c))
+            .collect();
+        assert_eq!(fresh.len(), 2);
+        let (a, b, c) = (
+            old["a"].signature,
+            fresh["b"].signature,
+            fresh["c"].signature,
+        );
+        assert_ne!(b, old["b"].signature);
+        assert!(b != c && b != a && c != a);
+        for (name, signature) in [("a", a), ("b", b), ("c", c)] {
+            assert_eq!(planned_signature(port, name), signature, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_resumed_flow_keeps_its_signature_and_gets_one_only_with_new_counters() {
+        let idle = names(&[]);
+        let running = RunningFlows::from([("p1", idle.as_slice())]);
+        let current = flows(&[received("a", "p1"), received("b", "p1")]);
+        let old = signed_counters(&["a"]);
+
+        let plan = plan_resume(
+            &names(&["a", "b"]),
+            &running,
+            &current,
+            &old,
+            &limited(u64::MAX),
+        )
+        .unwrap();
+
+        let [port] = &plan.starts[..] else {
+            panic!("one port");
+        };
+        let [(name, fresh)] = &port.new_counters[..] else {
+            panic!("new counters for \"b\" only");
+        };
+        assert_eq!(name, "b");
+        assert_ne!(fresh.signature, old["a"].signature);
+        assert_eq!(planned_signature(port, "a"), old["a"].signature);
+        assert_eq!(planned_signature(port, "b"), fresh.signature);
+    }
+
+    #[test]
+    fn a_size_update_keeps_the_signature_of_a_flow() {
+        let p1 = names(&["a"]);
+        let running = RunningFlows::from([("p1", &p1[..])]);
+        let flows = flows(&[received("a", "p1")]);
+        let counters = signed_counters(&["a"]);
+
+        let plan = plan_update(&p1, SIZE, &running, &flows, &counters, &limited(u64::MAX)).unwrap();
+
+        let frames = plan[0].flows[0].1.frames.as_ref().unwrap();
+        assert_eq!(Signature::read(&frames[0]), counters["a"].signature);
+    }
+
+    #[test]
+    fn a_size_update_of_a_running_flow_without_counters_is_an_error() {
+        let p1 = names(&["a"]);
+        let running = RunningFlows::from([("p1", &p1[..])]);
+        let flows = flows(&[received("a", "p1")]);
+
+        let plan = |properties| {
+            let none = HashMap::new();
+            plan_update(&p1, properties, &running, &flows, &none, &limited(u64::MAX))
+        };
+
+        let msg = format!("{:#}", plan(SIZE).unwrap_err());
+        assert!(
+            msg.contains("flow \"a\" is running without counters"),
+            "{msg}"
+        );
+        // No frames are built for a new rate.
+        plan(RATE).unwrap();
+    }
+
+    /// The names of the flows each port counts, in port name order, each found
+    /// by its signature.
+    fn counted<'a>(
+        tables: &HashMap<String, FlowTable>,
+        given: &[(&'a str, &FlowCounters)],
+    ) -> BTreeMap<String, Vec<&'a str>> {
+        tables
+            .iter()
+            .map(|(port, table)| {
+                let mut names: Vec<&str> = given
+                    .iter()
+                    .filter(|(_, c)| {
+                        c.signature
+                            .and_then(|signature| table.get(&signature))
+                            .is_some_and(|t| Arc::ptr_eq(t, &c.counters))
+                    })
+                    .map(|&(name, _)| name)
+                    .collect();
+                names.sort();
+                assert_eq!(names.len(), table.len(), "{port}");
+                (port.clone(), names)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_rx_port_counts_the_configured_flows_that_name_it() {
+        let receiving = |name: &str, rx_names: &[&str]| {
+            let mut flow = flow(name, "p1", 10);
+            flow.tx_rx.port.as_mut().unwrap().rx_names = names(rx_names);
+            flow
+        };
+        // Nothing is received on "p1".
+        let current = flows(&[
+            receiving("a", &["p2", "p3"]),
+            receiving("b", &["p3"]),
+            receiving("c", &[]),
+            receiving("d", &["p2"]),
+        ]);
+        // "gone" is not configured any more, and "d" has no counters.
+        let given = signed_counters(&["a", "b", "c", "gone"]);
+        // Counters of frames that are not signed, of a flow that has rx_names
+        // by now.
+        let mut unsigned = signed_counters(&["a"]);
+        unsigned.get_mut("a").unwrap().signature = None;
+        // Both the old and the new counters of a flow that is restarted.
+        let restarted = signed_counters(&["b"]);
+
+        let tables = rx_tables(&current, given.iter().chain(&restarted).chain(&unsigned));
+
+        let mut all: Vec<(&str, &FlowCounters)> =
+            given.iter().map(|(n, c)| (n.as_str(), c)).collect();
+        all.push(("b", &restarted["b"]));
+        assert_eq!(
+            counted(&tables, &all),
+            BTreeMap::from([
+                ("p2".to_string(), vec!["a"]),
+                ("p3".to_string(), vec!["a", "b", "b"]),
+            ])
+        );
+    }
+
+    #[test]
+    fn the_loss_is_the_share_of_the_sent_frames_that_were_not_received() {
+        for (tx, rx, expected) in [
+            (0, 0, 0.0),
+            (0, 5, 0.0),
+            (100, 100, 0.0),
+            (100, 75, 25.0),
+            (100, 0, 100.0),
+            (100, 101, 0.0),
+        ] {
+            assert_eq!(loss(tx, rx), expected, "({tx}, {rx})");
+        }
+    }
+
+    #[test]
+    fn publishing_replaces_the_flows_of_every_port() {
+        let all = signed_counters(&["old", "new"]);
+        let (old, new) = (&all["old"], &all["new"]);
+        let table = |flow: &FlowCounters| -> FlowTable {
+            HashMap::from([(flow.signature.unwrap(), flow.counters.clone())])
+        };
+        let (p1, p2) = (RxFlows::default(), RxFlows::default());
+        p1.set(table(old));
+        p2.set(table(old));
+
+        publish(
+            [("p1", &p1), ("p2", &p2)],
+            HashMap::from([("p1".to_string(), table(new))]),
+        );
+
+        assert!(new.is_counted_on(&p1) && !old.is_counted_on(&p1));
+        // Nothing left to count.
+        assert!(!new.is_counted_on(&p2) && !old.is_counted_on(&p2));
+    }
+
+    #[test]
+    fn a_flow_without_rx_names_gets_counters_without_a_signature() {
+        let idle = names(&[]);
+        let running = RunningFlows::from([("p1", idle.as_slice())]);
+        let current = flows(&[flow("a", "p1", 10)]);
+
+        let plan = plan_start(
+            &names(&["a"]),
+            &running,
+            &current,
+            &HashMap::new(),
+            &limited(u64::MAX),
+            &HashSet::new(),
+        )
+        .unwrap();
+
+        let [port] = &plan[..] else {
+            panic!("one port");
+        };
+        assert_eq!(port.new_counters[0].1.signature, None);
+        // Without an IP payload to hold it, a signature would show in the
+        // zeros after the header.
+        assert_eq!(port.patterns[0].frame_at(0)[34..], [0; 26]);
+    }
+
+    #[test]
+    fn counters_are_stale_once_rx_names_are_given_to_their_flow_or_taken_from_it() {
+        let current = flows(&[
+            received("kept", "p1"),
+            received("given", "p1"),
+            flow("taken", "p1", 10),
+            flow("never", "p1", 10),
+            received("fresh", "p1"),
+        ]);
+        let mut old = signed_counters(&["kept", "given", "taken", "never", "gone"]);
+        for name in ["given", "never"] {
+            old.get_mut(name).unwrap().signature = None;
+        }
+        // Not configured, with and without a signature.
+        let mut gone = old["gone"].clone();
+        gone.signature = None;
+        old.insert("gone too".to_string(), gone);
+
+        let mut stale = stale_counters(&current, &old);
+
+        stale.sort();
+        assert_eq!(stale, names(&["given", "taken"]));
+        // Which other ports receive makes no difference.
+        let mut moved = received("kept", "p1");
+        moved.tx_rx.port.as_mut().unwrap().rx_names = names(&["p3", "p4"]);
+        assert!(stale_counters(&flows(&[moved]), &old).is_empty());
+    }
+
+    #[test]
+    fn the_new_counters_of_a_resume_are_those_of_its_starts_and_its_additions() {
+        let (on_p1, on_p2) = (names(&["x"]), names(&[]));
+        let running = RunningFlows::from([("p1", &on_p1[..]), ("p2", &on_p2[..])]);
+        let current = flows(&[
+            received("x", "p1"),
+            received("added", "p1"),
+            received("started", "p2"),
+        ]);
+        let target = names(&["added", "started"]);
+        let old = signed_counters(&["x"]);
+
+        let plan = plan_resume(&target, &running, &current, &old, &limited(u64::MAX)).unwrap();
+
+        assert_eq!((plan.starts.len(), plan.adds.len()), (1, 1));
+        let collected = |counters: Vec<(String, FlowCounters)>| {
+            let mut names: Vec<String> = counters.into_iter().map(|(name, _)| name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(collected(plan.new_counters()), names(&["added", "started"]));
+        assert_eq!(collected(new_counters(&plan.adds)), names(&["added"]));
     }
 }

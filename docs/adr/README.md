@@ -13,6 +13,7 @@ An ADR records one design decision: the situation, what was decided, what was re
 | [0007](0007-discard-frames-on-link-down.md) | Discard frames in pktflow while a link is set down | Accepted |
 | [0008](0008-kani-and-miri.md) | Verify Rust code with Kani and Miri | Accepted |
 | [0009](0009-pace-by-frame-cost.md) | Pace Tx by the cost of each frame | Accepted |
+| [0010](0010-match-flows-by-signature.md) | Match received frames to flows by a signature | Accepted |
 
 ADRs 0001 to 0008 were written on 2026-12-30 from commit messages, pull requests, and design notes. Their dates are those of the decisions, so they are not in numerical order.
 

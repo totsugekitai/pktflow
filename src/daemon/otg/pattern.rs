@@ -244,7 +244,7 @@ pub struct RawPattern<S> {
     pub increment: Option<RawCounter<S>>,
     pub decrement: Option<RawCounter<S>>,
     pub random: Option<RawRandom<S>>,
-    /// Kept for `GET /config`; Rx-side metrics are not implemented.
+    /// Kept for `GET /config`; metrics per tag are not implemented.
     #[serde(
         default,
         deserialize_with = "null_as_default",

@@ -82,6 +82,17 @@ impl<const N: usize> MbufBurst<N> {
         self.len = n;
     }
 
+    /// Asks the CPU to load the first and the last data byte of every mbuf.
+    pub(super) fn prefetch_data(&self) {
+        let len = u16::try_from(self.len).expect("a burst holds at most u16::MAX mbufs");
+        // Safety: the `len` pointers from `start` are those of the mbufs that
+        // the burst holds, and `Mbuf` is a transparent wrapper of one.
+        unsafe {
+            let ptrs = self.ptrs.as_ptr().add(self.start).cast();
+            ffi::dpdk_mbuf_prefetch_data(ptrs, len);
+        }
+    }
+
     /// Marks the first `n` mbufs as consumed by DPDK (they must not be freed on Drop).
     pub(super) fn consume(&mut self, n: usize) {
         self.start += n;

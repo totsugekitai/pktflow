@@ -228,7 +228,7 @@ curl -X POST localhost:7878/monitor/metrics -d '{"choice": "port"}'
 curl -X POST localhost:7878/monitor/metrics -d '{"choice": "flow", "flow": {"flow_names": ["ipv4-flow"]}}'
 # → {"choice":"flow_metrics","flow_metrics":[
 #     {"name":"ipv4-flow","port_tx":"p1","port_rx":"p2","transmit":"stopped",
-#      "frames_tx":1000,"frames_rx":0,"bytes_tx":124000,"bytes_rx":0,
+#      "frames_tx":1000,"frames_rx":1000,"bytes_tx":124000,"bytes_rx":124000,
 #      "frames_tx_rate":0.0,"frames_rx_rate":0.0,"loss":0.0}]}
 ```
 
@@ -239,13 +239,20 @@ Port metrics (`port_metrics`) have these fields:
 - frames_tx, frames_rx, bytes_tx, bytes_rx: totals since the port was added
 - frames_tx_rate, frames_rx_rate, bytes_tx_rate, bytes_rx_rate: average per second since the previous metrics request (0 on the first request)
 
-In flow metrics (`flow_metrics`), `transmit` is `started`, `paused`, or `stopped`. A flow that has sent all its frames stays `started` until all flows on its port have finished. If sending fails, all flows of the port become `stopped`, paused ones included.
+In flow metrics (`flow_metrics`), `transmit` is `started`, `paused`, or `stopped`. A flow that has sent all its frames stays `started` until all flows on its port have finished. If sending fails, all flows of the port become `stopped`, paused ones included. These fields describe the receiving side:
+
+- frames_rx, bytes_rx: frames of the flow received on the ports in its `rx_names`, added up over these ports. Frames are recognized by their [signature](#signature), whichever way they took
+- frames_rx_rate: average per second since the previous metrics request, like `frames_tx_rate`
+- loss: percentage of the sent frames that were not received, from 0 to 100. While a flow is sent, frames still on their way count as lost. If frames arrive more than once, for example on two ports of `rx_names`, this hides losses
+
+All four are 0 for a flow without `rx_names`, because its frames are not recognized. Giving `rx_names` to a flow that had none, or taking all of them away, resets all metrics of the flow, because frames sent with and without a signature cannot be compared.
 
 Notes:
 
 - `port_names` / `flow_names` select the targets. If omitted, all ports or flows are returned
 - These are software counters and do not include the FCS (a 128-byte frame counts as 124 bytes)
-- In flow metrics, `frames_rx`, `bytes_rx`, `frames_rx_rate`, and `loss` are always 0 because received frames are not matched to flows. Use the port metrics of the receiving port instead
+- NICs pad frames to 64 bytes on the wire. For shorter frames, such as those of ARP, `bytes_rx` is therefore larger than `bytes_tx`
+- Recognizing the frames of flows costs some of the rate at which a port can receive. [ADR 0010](../adr/0010-match-flows-by-signature.md) has measurements
 
 ## 5. Stop the traffic
 
@@ -384,7 +391,7 @@ A frame is captured if it matches all filters, at most 32, and all fields given 
 
 ## flows
 
-- tx_rx: only `port`. `tx_name` is the transmitting port. `rx_names` is optional; its first entry is reported as `port_rx`
+- tx_rx: only `port`. `tx_name` is the transmitting port. `rx_names` is optional: the ports on which the flow is received, for the [flow metrics](#4-get-metrics). Its first entry is reported as `port_rx`. The frames of a flow with `rx_names` carry a [signature](#signature)
 - packet: one `ethernet` header, an optional `vlan` header, and exactly one of `ipv4`, `ipv6`, or `arp`
 - size: frame length in bytes including the FCS, see [Frame sizes](#frame-sizes) (default: `fixed`, 64)
 - rate: `pps`, `bps`, `kbps`, `mbps`, or `gbps` (integers, at least 1), or `percentage` (above 0, at most 100). Sends at full speed if omitted. Bit rates count L2 frames without the FCS, preamble, and IFG. A `kbps` or `mbps` value must fit in an unsigned 64-bit integer when converted to bits per second
@@ -407,6 +414,17 @@ A frame is captured if it matches all filters, at most 32, and all fields given 
 - `predefined` is `imix`, `ipsec_imix`, `ipv6_imix`, `standard_imix`, or `tcp_imix`, with the sizes and weights given by OTG
 - `random` and `weight_pairs` give a different sequence at each start. It repeats after the combined cycle of the header fields, or after a multiple of it if that is shorter than 4096 frames (then 4096 to 8191). Within each repetition, the number of frames of each of the `weight_pairs` is within one of its exact share, so a size with a very small weight may never be sent
 - ARP ignores the size, but the limit still applies
+
+### Signature
+
+Every frame of a flow with `rx_names` carries 6 bytes by which it is recognized when it is received:
+
+- In IPv4 and IPv6 frames, they are the last 6 bytes of the IP packet. The rest of the payload is zeros. The `size` of the frames does not change, but it must leave room: at least 44 for `ipv4` and 64 for `ipv6`, and 4 more with a `vlan` header. A smaller `size` is an error when the flow is started, or updated while it runs
+- In ARP frames, they follow the ARP packet, where the frame is padded on the wire. The frames count as 6 bytes longer in `bytes_tx`
+
+A device between the ports may change MAC addresses, TTL, and VLAN tags. Frames whose payload is changed, cut, or encapsulated in another protocol are not recognized, and neither are ARP frames whose padding is replaced.
+
+The signature is a number that a flow gets when it is started. Its value has no meaning outside the running daemon. The frames of a flow without `rx_names` carry none, and are filled with zeros.
 
 ### Durations
 
@@ -492,7 +510,6 @@ Not implemented yet:
 
 | Feature | Issue |
 |---------|-------|
-| Rx side of flow metrics (`frames_rx`, `bytes_rx`, `frames_rx_rate`, `loss`) | [#8](https://github.com/totsugekitai/pktflow/issues/8) |
 | Pattern `metric_tags` | [#12](https://github.com/totsugekitai/pktflow/issues/12) |
 | `gap` and `delay` of a flow `duration` | [#75](https://github.com/totsugekitai/pktflow/issues/75) |
 | `layer1` settings other than `mtu` and `promiscuous` | [#76](https://github.com/totsugekitai/pktflow/issues/76) |

@@ -6,6 +6,7 @@ use std::sync::{
 pub mod log;
 pub mod pcap;
 pub mod rx;
+pub mod rx_flows;
 pub mod stats;
 pub mod tx;
 
@@ -53,6 +54,34 @@ impl PauseFlag {
     pub fn is_paused(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
+}
+
+/// Returns `true` in a process that runs only the test `name` of the test
+/// module at `module_path`. Otherwise runs the test in such a process, asserts
+/// that it passed and returns `false`.
+///
+/// `signal::tests` raises SIGINT, which from then on interrupts every Tx and Rx
+/// worker of the test process.
+#[cfg(test)]
+fn in_own_process(module_path: &str, name: &str) -> bool {
+    const MARKER: &str = "PKTFLOW_TEST_IN_OWN_PROCESS";
+    // Miri cannot start processes.
+    if cfg!(miri) || std::env::var_os(MARKER).is_some() {
+        return true;
+    }
+    let (_, module) = module_path.split_once("::").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{module}::{name}")])
+        .env(MARKER, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // A wrong name would run nothing and still succeed.
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+    false
 }
 
 #[cfg(test)]

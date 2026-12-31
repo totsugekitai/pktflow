@@ -116,7 +116,7 @@ impl FrameFilter {
 }
 
 /// Where the headers of a frame are.
-struct Layout {
+pub(super) struct Layout {
     /// Number of whole VLAN tags.
     tags: usize,
     /// The EtherType after the last whole tag.
@@ -125,7 +125,7 @@ struct Layout {
 
 impl Layout {
     /// `None` if `frame` has no whole Ethernet header.
-    fn of(frame: &[u8]) -> Option<Self> {
+    pub(super) fn of(frame: &[u8]) -> Option<Self> {
         let header = frame.get(..EtherHdr::LEN)?;
         let mut ether_type = u16::from_be_bytes([header[12], header[13]]);
         let mut tags = 0;
@@ -140,6 +140,13 @@ impl Layout {
         Some(Self { tags, ether_type })
     }
 
+    /// The EtherType after the last whole tag, and where the header it names
+    /// starts.
+    pub(super) fn l3(&self) -> (u16, usize) {
+        // The header after the last tag starts where a further tag would.
+        (self.ether_type, Self::tag_start(self.tags))
+    }
+
     /// Where the tag `nth`, counted from 0, starts: after its TPID.
     fn tag_start(nth: usize) -> usize {
         EtherHdr::LEN + nth * VlanTag::LEN
@@ -148,8 +155,7 @@ impl Layout {
     /// The bytes of `header`, if it is in `frame`. `nth` says which VLAN tag,
     /// counted from 0.
     fn find(&self, header: Header, nth: usize, frame: &[u8]) -> Option<Range<usize>> {
-        // The header after the last tag starts where a further tag would.
-        let start = Self::tag_start(self.tags);
+        let (_, start) = self.l3();
         let has = |ether_type: EtherType, len| {
             self.ether_type == ether_type.value() && frame.len() >= start + len
         };

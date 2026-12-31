@@ -1242,31 +1242,9 @@ mod tests {
         assert_eq!(offered_frames(&worker), cycle_of(20));
     }
 
-    /// Returns `true` in a process that runs only the test `name` of this
-    /// module. Otherwise runs the test in such a process, asserts that it
-    /// passed and returns `false`.
-    ///
-    /// `signal::tests` raises SIGINT, which from then on interrupts every Tx
-    /// worker of the test process.
+    /// [`crate::worker::in_own_process`] for the tests of this module.
     fn in_own_process(name: &str) -> bool {
-        const MARKER: &str = "PKTFLOW_TEST_IN_OWN_PROCESS";
-        // Miri cannot start processes.
-        if cfg!(miri) || std::env::var_os(MARKER).is_some() {
-            return true;
-        }
-        let (_, module) = module_path!().split_once("::").unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("{module}::{name}")])
-            .env(MARKER, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        // A wrong name would run nothing and still succeed.
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}"
-        );
-        false
+        crate::worker::in_own_process(module_path!(), name)
     }
 
     /// Runs the worker on a thread and returns it once it has ended, failing

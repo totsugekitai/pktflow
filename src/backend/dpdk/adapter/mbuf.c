@@ -5,6 +5,7 @@
 #include <rte_build_config.h>
 #include <rte_mbuf.h>
 #include <rte_mbuf_core.h>
+#include <rte_prefetch.h>
 
 #include <assert.h>
 
@@ -36,6 +37,18 @@ void *dpdk_mbuf_data(dpdk_mbuf_t *m) {
 
 uint16_t dpdk_mbuf_data_len(dpdk_mbuf_t *m) {
         return rte_pktmbuf_data_len(to_rte_mbuf(m));
+}
+
+void dpdk_mbuf_prefetch_data(dpdk_mbuf_t *const *mbufs, uint16_t nb_mbufs) {
+        for (uint16_t i = 0; i < nb_mbufs; i++) {
+                struct rte_mbuf *m = to_rte_mbuf(mbufs[i]);
+                const uint8_t *data = rte_pktmbuf_mtod(m, const uint8_t *);
+                const uint16_t len = rte_pktmbuf_data_len(m);
+                rte_prefetch0(data);
+                if (len > 0) {
+                        rte_prefetch0(data + len - 1);
+                }
+        }
 }
 
 char *dpdk_mbuf_append(dpdk_mbuf_t *m, uint16_t len) {

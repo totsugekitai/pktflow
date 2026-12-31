@@ -15,6 +15,7 @@ typedef struct dpdk_mbuf {
 uint32_t dpdk_mbuf_pkt_len(dpdk_mbuf_t *m);
 void *dpdk_mbuf_data(dpdk_mbuf_t *m);
 uint16_t dpdk_mbuf_data_len(dpdk_mbuf_t *m);
+void dpdk_mbuf_prefetch_data(dpdk_mbuf_t *const *mbufs, uint16_t nb_mbufs);
 char *dpdk_mbuf_append(dpdk_mbuf_t *m, uint16_t len);
 dpdk_mbuf_t *dpdk_mbuf_next(dpdk_mbuf_t *m);
 void dpdk_mbuf_free(dpdk_mbuf_t *m);
