@@ -129,8 +129,7 @@ impl Layout {
         let header = frame.get(..EtherHdr::LEN)?;
         let mut ether_type = u16::from_be_bytes([header[12], header[13]]);
         let mut tags = 0;
-        while ether_type == EtherType::VLAN.value() || ether_type == EtherType::SERVICE_VLAN.value()
-        {
+        while EtherType(ether_type).is_vlan_tag() {
             let Some(tag) = frame[Self::tag_start(tags)..].get(..VlanTag::LEN) else {
                 break;
             };

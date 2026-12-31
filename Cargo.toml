@@ -27,3 +27,7 @@ walkdir = "2"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+# Needed by the Kani proofs of the dump, which stub out formatting.
+[package.metadata.kani.unstable]
+stubbing = true

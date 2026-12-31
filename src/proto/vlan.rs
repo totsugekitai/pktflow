@@ -43,8 +43,9 @@ impl fmt::Display for VlanId {
     }
 }
 
-/// IEEE 802.1Q tag body: TCI (PCP/DEI/VID) followed by the inner EtherType.
-/// The 0x8100 TPID is carried in the outer Ethernet header's EtherType field.
+/// VLAN tag body: TCI (PCP/DEI/VID) followed by the inner EtherType. The TPID,
+/// 0x8100 (IEEE 802.1Q) or 0x88a8 (802.1ad service tag), is not part of it: the
+/// EtherType field before the body carries it. Both have this body format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VlanTag {
     pub pcp: u8,

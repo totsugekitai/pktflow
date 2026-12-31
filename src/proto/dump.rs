@@ -36,7 +36,7 @@ pub fn format_frame(frame: &[u8]) -> String {
 
 fn write_upper_layer(out: &mut String, ether_type: EtherType, payload: &[u8]) {
     match ether_type {
-        EtherType::VLAN => match VlanTag::parse(payload) {
+        _ if ether_type.is_vlan_tag() => match VlanTag::parse(payload) {
             Some(tag) => {
                 let _ = writeln!(
                     out,
@@ -141,6 +141,7 @@ fn ether_type_suffix(ether_type: EtherType) -> &'static str {
         EtherType::IPV4 => " (IPv4)",
         EtherType::ARP => " (ARP)",
         EtherType::VLAN => " (VLAN)",
+        EtherType::SERVICE_VLAN => " (S-VLAN)",
         EtherType::IPV6 => " (IPv6)",
         _ => "",
     }
@@ -262,6 +263,64 @@ mod tests {
     }
 
     #[test]
+    fn formats_service_vlan_tagged_ipv4() {
+        let ip = Ipv4Hdr::new(
+            Ipv4Hdr::LEN as u16,
+            0,
+            64,
+            17,
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 2),
+        );
+        // PCP=3, DEI=1, VID=200, then the inner type of IPv4.
+        let mut l3 = vec![0x70, 0xc8, 0x08, 0x00];
+        l3.resize(4 + Ipv4Hdr::LEN, 0);
+        ip.write_to(&mut l3[4..]);
+        let dump = format_frame(&ether_frame(EtherType::SERVICE_VLAN, &l3));
+
+        assert!(dump.contains("type=0x88a8 (S-VLAN)\n"), "{dump}");
+        assert!(
+            dump.contains("VLAN: pcp=3, dei=true, vid=200, inner type=0x0800 (IPv4)\n"),
+            "{dump}"
+        );
+        assert!(dump.contains("IPv4: src=10.0.0.1, dst=10.0.0.2"), "{dump}");
+    }
+
+    #[test]
+    fn formats_double_tagged_ipv6_outer_tag_first() {
+        let ip = Ipv6Hdr::new(
+            0,
+            58,
+            64,
+            "2001:db8::1".parse::<Ipv6Addr>().unwrap(),
+            "2001:db8::2".parse::<Ipv6Addr>().unwrap(),
+        );
+        // Service tag: VID=200. Customer tag: VID=100, then IPv6.
+        let mut l3 = vec![0x00, 0xc8, 0x81, 0x00, 0x00, 0x64, 0x86, 0xdd];
+        l3.resize(8 + Ipv6Hdr::LEN, 0);
+        ip.write_to(&mut l3[8..]);
+        let dump = format_frame(&ether_frame(EtherType::SERVICE_VLAN, &l3));
+
+        assert!(
+            dump.contains(concat!(
+                "  VLAN: pcp=0, dei=false, vid=200, inner type=0x8100 (VLAN)\n",
+                "  VLAN: pcp=0, dei=false, vid=100, inner type=0x86dd (IPv6)\n",
+                "  IPv6: src=2001:db8::1, dst=2001:db8::2",
+            )),
+            "{dump}"
+        );
+    }
+
+    #[test]
+    fn formats_truncated_service_vlan_tag_as_malformed() {
+        let dump = format_frame(&ether_frame(EtherType::SERVICE_VLAN, &[0x70, 0xc8, 0x08]));
+
+        assert!(dump.contains("VLAN: malformed (3 bytes)\n"), "{dump}");
+        assert!(dump.contains("data (3 bytes):"), "{dump}");
+        assert!(dump.contains("70 c8 08"), "{dump}");
+    }
+
+    #[test]
     fn formats_unknown_ether_type_as_hex_dump() {
         let dump = format_frame(&ether_frame(EtherType(0x1234), &[0xDE, 0xAD, 0xBE, 0xEF]));
         assert!(dump.contains("type=0x1234\n"), "{dump}");
@@ -281,5 +340,49 @@ mod tests {
         // Version nibble is 6, so Ipv4Hdr::parse rejects it.
         let dump = format_frame(&ether_frame(EtherType::IPV4, &[0x65; Ipv4Hdr::LEN]));
         assert!(dump.contains("IPv4: malformed (20 bytes)"), "{dump}");
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::proto::ether::EtherHdr;
+
+    /// Formatting text is too slow to prove, and the dump's indexing does not
+    /// depend on what it prints.
+    #[allow(dead_code, reason = "only named in kani::stub")]
+    fn skip_formatting(
+        _: &mut dyn std::fmt::Write,
+        _: std::fmt::Arguments<'_>,
+    ) -> std::fmt::Result {
+        Ok(())
+    }
+
+    /// The hex dump only reads the slice it is given, through iterators.
+    #[allow(dead_code, reason = "only named in kani::stub")]
+    fn skip_payload(_: &mut String, _: &str, _: &[u8]) {}
+
+    // Frames of up to 34 bytes: up to 5 tags, whole or truncated.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    #[kani::stub(core::fmt::write, skip_formatting)]
+    #[kani::stub(write_payload, skip_payload)]
+    fn a_tagged_frame_is_dumped_without_a_panic() {
+        let buf: [u8; EtherHdr::LEN + 5 * VlanTag::LEN] = kani::any();
+        let len: usize = kani::any_where(|len| *len <= buf.len());
+        format_frame(&buf[..len]);
+    }
+
+    // The layer behind the last tag, of up to 44 bytes: longer than every
+    // header. Tags are left to the harness above.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    #[kani::stub(core::fmt::write, skip_formatting)]
+    #[kani::stub(write_payload, skip_payload)]
+    fn an_untagged_layer_is_dumped_without_a_panic() {
+        let buf: [u8; Ipv6Hdr::LEN + 4] = kani::any();
+        let len: usize = kani::any_where(|len| *len <= buf.len());
+        let ether_type = EtherType(kani::any_where(|t| !matches!(*t, 0x8100 | 0x88a8)));
+        write_upper_layer(&mut String::new(), ether_type, &buf[..len]);
     }
 }
