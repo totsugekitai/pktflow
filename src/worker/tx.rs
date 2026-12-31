@@ -1281,7 +1281,7 @@ mod tests {
         let worker = worker_with_20_frames();
         worker.stop.signal();
 
-        worker.run();
+        let worker = run_to_end(worker);
 
         assert_eq!(offered_frames(&worker), Vec::<u8>::new());
     }
@@ -1293,7 +1293,7 @@ mod tests {
         }
         let worker = worker_with_20_frames();
 
-        worker.run();
+        let worker = run_to_end(worker);
 
         assert_eq!(offered_frames(&worker), cycle_of(20));
     }
@@ -1307,7 +1307,7 @@ mod tests {
         let worker = worker_of(BURST_LEN, vec![pattern]);
         worker.port.write().unwrap().stop_on_send = Some(worker.stop.clone());
 
-        worker.run();
+        let worker = run_to_end(worker);
 
         assert_eq!(offered_frames(&worker), cycle_of(BURST_LEN as u8));
     }
