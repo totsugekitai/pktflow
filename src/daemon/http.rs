@@ -65,9 +65,10 @@ const MAX_DISCARDED_INPUT: usize = 8 * 1024 * 1024;
 const UNREAD_RESPONSE: &str = "the client does not read the response";
 /// How much of a file is read at once.
 const FILE_CHUNK_LEN: u64 = 64 * 1024;
-/// Threads for blocking file reads; more than one, so that a slow read does
-/// not stall every other download.
-const MAX_BLOCKING_THREADS: usize = 8;
+/// Threads for blocking file reads: of downloads, and of the walks that find
+/// slices. More than one, so that a slow read does not stall every other
+/// download.
+pub(super) const MAX_BLOCKING_THREADS: usize = 8;
 
 /// The limits a server enforces; tests shorten them.
 #[derive(Debug, Clone, Copy)]
@@ -120,8 +121,10 @@ pub(super) struct HttpReply {
 pub(super) enum Body {
     Bytes(Vec<u8>),
     /// Streamed from the file, so that a client that does not read its
-    /// response holds no copy of it. `len` bytes are announced and sent.
+    /// response holds no copy of it. `head` is sent, then `len` bytes of the
+    /// file from its position, and that total is announced.
     File {
+        head: Vec<u8>,
         file: File,
         len: u64,
     },
@@ -780,7 +783,8 @@ async fn read_body<B: HttpBody<Data = Bytes, Error = hyper::Error> + Unpin>(
 fn response(reply: HttpReply) -> Response<Either<Full<Bytes>, FileBody>> {
     let body = match reply.body {
         Body::Bytes(data) => Either::Left(Full::new(Bytes::from(data))),
-        Body::File { file, len } => Either::Right(FileBody {
+        Body::File { head, file, len } => Either::Right(FileBody {
+            head: head.into(),
             file: tokio::fs::File::from_std(file),
             remaining: len,
         }),
@@ -793,8 +797,10 @@ fn response(reply: HttpReply) -> Response<Either<Full<Bytes>, FileBody>> {
     response
 }
 
-/// Sends `remaining` bytes of a file, reading it as the client takes them.
+/// Sends `head` and then `remaining` bytes of a file, reading it as the client
+/// takes them.
 struct FileBody {
+    head: Bytes,
     file: tokio::fs::File,
     remaining: u64,
 }
@@ -807,6 +813,10 @@ impl HttpBody for FileBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if !self.head.is_empty() {
+            let head = std::mem::take(&mut self.head);
+            return Poll::Ready(Some(Ok(Frame::data(head))));
+        }
         if self.remaining == 0 {
             return Poll::Ready(None);
         }
@@ -827,11 +837,11 @@ impl HttpBody for FileBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.remaining == 0
+        self.head.is_empty() && self.remaining == 0
     }
 
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.remaining)
+        SizeHint::with_exact(self.head.len() as u64 + self.remaining)
     }
 }
 
@@ -839,7 +849,7 @@ impl HttpBody for FileBody {
 mod tests {
     use std::{
         ffi::CString,
-        io::{Read, Write},
+        io::{Read, Seek, SeekFrom, Write},
         net::{Shutdown, SocketAddr, TcpStream},
         os::unix::ffi::OsStrExt,
         sync::mpsc,
@@ -1030,7 +1040,11 @@ mod tests {
         HttpReply {
             status: StatusCode::OK,
             content_type: "application/octet-stream",
-            body: Body::File { file, len },
+            body: Body::File {
+                head: Vec::new(),
+                file,
+                len,
+            },
         }
     }
 
@@ -1111,6 +1125,36 @@ mod tests {
 
         assert!(!received.contains("0123456789\0"), "padded: {received:?}");
         assert!(received.len() < 200, "{received:?}");
+    }
+
+    #[test]
+    fn a_file_body_with_a_head_sends_the_head_and_then_the_file() {
+        let (server, calls) = start(Limits::PRODUCTION);
+        // From the middle of the file, within one chunk and across several.
+        for (head, len) in [(&b"HEAD"[..], 100), (b"HEAD", 100_000), (b"HEAD", 0)] {
+            let content: Vec<u8> = (0..len + 20).map(|i| b'a' + (i % 26) as u8).collect();
+            let mut file = temp_file(&format!("headed-{len}"), &content);
+            file.seek(SeekFrom::Start(10)).unwrap();
+            let mut client = send(server.addr, GET.as_bytes());
+            let call = calls.recv_timeout(TIMEOUT).unwrap();
+            let mut reply = file_reply(file, len as u64);
+            let Body::File { head: sent, .. } = &mut reply.body else {
+                unreachable!();
+            };
+            *sent = head.to_vec();
+            assert!(call.reply.send(reply).is_ok());
+
+            let response = read_head(&client);
+            let mut received = vec![0; head.len() + len];
+            client.read_exact(&mut received).unwrap();
+
+            assert!(
+                response.contains(&format!("\r\nContent-Length: {}\r\n", head.len() + len)),
+                "{response}"
+            );
+            assert_eq!(&received[..head.len()], head);
+            assert!(received[head.len()..] == content[10..10 + len], "{len}");
+        }
     }
 
     const MIB: usize = 1 << 20;
@@ -1790,6 +1834,7 @@ mod tests {
         let file = temp_file("growing", &content);
         new_runtime().unwrap().block_on(async {
             let mut body = FileBody {
+                head: Bytes::new(),
                 file: tokio::fs::File::from_std(file),
                 remaining: len as u64,
             };

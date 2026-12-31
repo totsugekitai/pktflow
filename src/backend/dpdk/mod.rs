@@ -7,16 +7,16 @@ use anyhow::{Context as aContext, Result};
 use tracing::trace;
 
 use crate::{
-    backend::{Backend, Worker},
+    backend::{Backend, CaptureSettings, Worker},
     config::PortConfig,
 };
 
+pub mod capture;
 mod context;
 mod launch;
 mod lcore;
 mod mbuf;
 mod mempool;
-pub mod pcapng;
 mod port;
 mod queue;
 mod runtime;
@@ -50,15 +50,20 @@ impl DpdkBackend {
 }
 
 impl DpdkBackend {
-    /// Attaches a pcapng capture to the Rx path of the port identified
-    /// by `pci`. Must be called before the Rx worker starts polling.
-    /// The returned session is meant to be consumed by a pcap worker.
-    pub fn setup_capture(&self, pci: &str, file: File) -> Result<pcapng::CaptureSession> {
+    /// Attaches a capture to the Rx path of the port identified by `pci`.
+    /// Must be called before the Rx worker starts polling. The returned
+    /// session is meant to be consumed by a pcap worker.
+    pub fn setup_capture(
+        &self,
+        pci: &str,
+        file: File,
+        settings: CaptureSettings,
+    ) -> Result<capture::CaptureSession> {
         let port = self
             .ctx
             .port_by_pci(pci)
             .with_context(|| format!("No port {pci} to capture"))?;
-        pcapng::setup(&mut port.write().unwrap(), file)
+        capture::setup(&mut port.write().unwrap(), file, settings)
     }
 
     /// Configures and registers a device at runtime. The device must have

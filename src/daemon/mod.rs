@@ -20,7 +20,7 @@ mod otg;
 mod ports;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -34,17 +34,22 @@ use tracing::{error, info, warn};
 
 use crate::{
     backend::{
-        Backend, Port as _, Worker,
+        Backend, CaptureSettings, Port as _, Worker,
         dpdk::{DpdkBackend, Lcore},
     },
     capture_file,
+    capture_format::CaptureFormat,
     config::{Config, PortConfig, find_duplicate_pci},
     daemon::{
         flows::{
             PortStart, Resources, RunningFlows, WorkerFlows, check_running_flows, flow_transmit,
             paused_flows, plan_resume, plan_start, plan_stop, resolve_names, resume_workers,
         },
-        otg::{flow::FlowConfig, model},
+        otg::{
+            capture::{CaptureQuery, Packets},
+            flow::FlowConfig,
+            model,
+        },
         ports::{CurrentPort, PortOps, apply_plan, plan_ports},
     },
     signal,
@@ -74,7 +79,7 @@ enum Command {
     GetConfig,
     SetControlState(model::ControlAction),
     GetMetrics(model::MetricsSelector),
-    GetCapture(model::CaptureRequest),
+    GetCapture(CaptureQuery),
     GetVersion,
 }
 
@@ -84,7 +89,12 @@ enum Reply {
     Warnings(Vec<String>),
     Config(model::Config),
     Metrics(model::MetricsResponse),
-    Pcap(File),
+    /// An open capture file and what of it to send.
+    Capture {
+        file: File,
+        format: CaptureFormat,
+        packets: Packets,
+    },
     Version(model::Version),
 }
 
@@ -119,10 +129,17 @@ struct TxTask {
     flows: WorkerFlows,
 }
 
+/// A file that a capture writes or has written.
+struct CaptureFile {
+    path: PathBuf,
+    /// Kept with the file, because the config may change after the capture.
+    format: CaptureFormat,
+}
+
 struct PcapTask {
     handle: Lcore,
     done: StopFlag,
-    path: PathBuf,
+    file: CaptureFile,
 }
 
 struct PortEntry {
@@ -137,7 +154,7 @@ struct PortEntry {
     /// has ever transmitted on this port, plus every received frame).
     counters: Arc<PortCounters>,
     /// File of the most recent finished capture, served by `GetCapture`.
-    last_pcap: Option<PathBuf>,
+    last_pcap: Option<CaptureFile>,
     /// Distinguishes capture files across start/stop cycles.
     pcap_seq: u32,
 }
@@ -165,7 +182,7 @@ impl PortEntry {
         if self.pcap.as_ref().is_some_and(|t| t.done.is_signaled()) {
             let t = self.pcap.take().unwrap();
             backend.reap(t.handle);
-            self.last_pcap = Some(t.path);
+            self.last_pcap = Some(t.file);
         }
     }
 }
@@ -271,6 +288,15 @@ fn link_speed(ports: &HashMap<String, PortEntry>, name: &str) -> Result<Option<u
     entry.port.read().unwrap().link_speed()
 }
 
+/// The name of the capture file number `seq` of the port `port`.
+fn capture_file_name(port: &str, seq: u32, format: CaptureFormat) -> String {
+    format!(
+        "pktflow-{}-{seq}.{}",
+        port.replace(['/', ' '], "_"),
+        format.extension()
+    )
+}
+
 /// Creates the file of a new capture. An existing file of that name is
 /// unlinked rather than truncated: a download may still be streaming it.
 fn create_capture_file(path: &Path) -> Result<File> {
@@ -346,11 +372,58 @@ fn validate_flows(
     Ok(new_flows)
 }
 
+/// Parses and validates the captures of a `POST /config` request against its
+/// `ports`, keyed by capture name.
+fn validate_captures(
+    captures: &[model::Capture],
+    ports: &HashMap<String, PortConfig>,
+) -> Result<HashMap<String, model::Capture>> {
+    let mut new_captures: HashMap<String, model::Capture> = HashMap::new();
+    let mut listed = HashSet::new();
+    for c in captures {
+        CaptureSettings::try_from(c)?;
+        for port_name in &c.port_names {
+            ensure!(
+                ports.contains_key(port_name),
+                "capture {:?}: references unknown port {:?}",
+                c.name,
+                port_name
+            );
+        }
+        ensure!(
+            new_captures.insert(c.name.clone(), c.clone()).is_none(),
+            "duplicate capture name {:?}",
+            c.name
+        );
+        // A port has one capture, which says how to capture on it.
+        for port_name in &c.port_names {
+            ensure!(
+                listed.insert(port_name),
+                "capture {:?}: port {port_name:?} is listed more than once in captures",
+                c.name
+            );
+        }
+    }
+    Ok(new_captures)
+}
+
+/// The settings of the capture that lists the port `port`.
+fn capture_settings(
+    captures: &HashMap<String, model::Capture>,
+    port: &str,
+) -> Result<CaptureSettings> {
+    let capture = captures
+        .values()
+        .find(|c| c.port_names.iter().any(|p| p == port))
+        .with_context(|| format!("no capture is configured for port {port:?}"))?;
+    CaptureSettings::try_from(capture)
+}
+
 /// What outlives a port's removal, so that it can be restored.
 struct SavedPort {
     location: PortConfig,
     counters: Arc<PortCounters>,
-    last_pcap: Option<PathBuf>,
+    last_pcap: Option<CaptureFile>,
     pcap_seq: u32,
 }
 
@@ -530,23 +603,7 @@ impl Daemon {
 
         let new_flows = validate_flows(&config.flows, &new_ports)?;
 
-        let mut new_captures: HashMap<String, model::Capture> = HashMap::new();
-        for c in &config.captures {
-            c.validate()?;
-            for pn in &c.port_names {
-                ensure!(
-                    new_ports.contains_key(pn),
-                    "capture {:?}: references unknown port {:?}",
-                    c.name,
-                    pn
-                );
-            }
-            ensure!(
-                new_captures.insert(c.name.clone(), c.clone()).is_none(),
-                "duplicate capture name {:?}",
-                c.name
-            );
-        }
+        let new_captures = validate_captures(&config.captures, &new_ports)?;
 
         let plan = plan_ports(
             self.ports.iter().map(|(name, e)| CurrentPort {
@@ -624,26 +681,18 @@ impl Daemon {
     fn start_pcap(&mut self, backend: &mut DpdkBackend, name: &str) -> Result<()> {
         let dir = self.pcap_dir.clone();
         let pci = self.ports[name].location.pci().clone();
-        ensure!(
-            self.captures
-                .values()
-                .any(|c| c.port_names.iter().any(|p| p == name)),
-            "no capture is configured for port {name:?}"
-        );
+        let settings = capture_settings(&self.captures, name)?;
+        let format = settings.format;
         let entry = self.ports.get_mut(name).unwrap();
         entry.reap_finished(backend);
         ensure!(
             entry.pcap.is_none(),
             "capture is already running on port {name:?}"
         );
-        let path = dir.join(format!(
-            "pktflow-{}-{}.pcapng",
-            name.replace(['/', ' '], "_"),
-            entry.pcap_seq
-        ));
+        let path = dir.join(capture_file_name(name, entry.pcap_seq, format));
         entry.pcap_seq += 1;
         let file = create_capture_file(&path)?;
-        let session = match backend.setup_capture(pci.as_str(), file) {
+        let session = match backend.setup_capture(pci.as_str(), file, settings) {
             Ok(s) => s,
             Err(e) => {
                 let _ = fs::remove_file(&path);
@@ -664,7 +713,11 @@ impl Daemon {
             }
         };
         info!("Capture started on port {name:?} to {}.", path.display());
-        entry.pcap = Some(PcapTask { handle, done, path });
+        entry.pcap = Some(PcapTask {
+            handle,
+            done,
+            file: CaptureFile { path, format },
+        });
         Ok(())
     }
 
@@ -681,7 +734,7 @@ impl Daemon {
         };
         entry.port.write().unwrap().disable_capture();
         backend.reap(task.handle);
-        entry.last_pcap = Some(task.path);
+        entry.last_pcap = Some(task.file);
         info!("Capture stopped on port {name:?}.");
         Ok(())
     }
@@ -913,24 +966,23 @@ impl Daemon {
     // POST /monitor/capture
     // -------------------------------------------------------------
 
-    fn get_capture(
-        &mut self,
-        backend: &mut DpdkBackend,
-        req: model::CaptureRequest,
-    ) -> Result<Reply> {
-        req.validate()?;
+    fn get_capture(&mut self, backend: &mut DpdkBackend, req: CaptureQuery) -> Result<Reply> {
         self.stop_pcap(backend, &req.port_name)?;
         let entry = self
             .ports
             .get(&req.port_name)
             .with_context(|| format!("no port {:?}", req.port_name))?;
-        let path = entry
+        let CaptureFile { path, format } = entry
             .last_pcap
             .as_ref()
             .with_context(|| format!("no finished capture for port {:?}", req.port_name))?;
         let file = File::open(path)
             .with_context(|| format!("failed to open capture file {}", path.display()))?;
-        Ok(Reply::Pcap(file))
+        Ok(Reply::Capture {
+            file,
+            format: *format,
+            packets: req.packets,
+        })
     }
 
     /// Stops and reaps everything so the backend can drop safely.
@@ -940,7 +992,10 @@ impl Daemon {
             if let Some(t) = entry.pcap.take() {
                 entry.port.write().unwrap().disable_capture();
                 backend.reap(t.handle);
-                info!("Capture on port {name:?} finished at {}.", t.path.display());
+                info!(
+                    "Capture on port {name:?} finished at {}.",
+                    t.file.path.display()
+                );
             }
             entry.rx.stop.signal();
             backend.reap(entry.rx.handle);
@@ -1180,5 +1235,104 @@ mod tests {
             flow_between("f1", "p2", &["p1"]),
         ];
         assert_eq!(flow_error(&flows), "duplicate flow name \"f1\"");
+    }
+
+    fn capture(name: &str, port_names: &[&str]) -> model::Capture {
+        serde_json::from_value(serde_json::json!({"name": name, "port_names": port_names})).unwrap()
+    }
+
+    fn capture_error(captures: &[model::Capture]) -> String {
+        format!(
+            "{:#}",
+            validate_captures(captures, &two_ports()).unwrap_err()
+        )
+    }
+
+    #[test]
+    fn valid_captures_are_returned_by_name() {
+        let captures = [capture("c1", &["p1"]), capture("c2", &["p2"])];
+        let by_name = validate_captures(&captures, &two_ports()).unwrap();
+        assert_eq!(by_name.len(), 2);
+        assert_eq!(by_name["c1"].port_names, ["p1"]);
+        assert_eq!(by_name["c2"].port_names, ["p2"]);
+    }
+
+    #[test]
+    fn a_capture_of_an_unknown_port_is_rejected() {
+        assert_eq!(
+            capture_error(&[capture("c1", &["p1", "p3"])]),
+            "capture \"c1\": references unknown port \"p3\""
+        );
+    }
+
+    #[test]
+    fn duplicate_capture_names_are_rejected() {
+        assert_eq!(
+            capture_error(&[capture("c1", &["p1"]), capture("c1", &["p2"])]),
+            "duplicate capture name \"c1\""
+        );
+    }
+
+    #[test]
+    fn each_port_gets_the_settings_of_the_capture_that_lists_it() {
+        let mut first = capture("c1", &["p1"]);
+        first.format = "pcap".into();
+        first.filters = vec![serde_json::json!({"custom": {"value": "01"}})];
+        let mut second = capture("c2", &["p2"]);
+        second.format = "pcapng".into();
+        second.filters = vec![serde_json::json!({"custom": {"value": "02"}})];
+        let captures = validate_captures(&[first, second], &two_ports()).unwrap();
+
+        for (port, format, matching, other) in [
+            ("p1", CaptureFormat::Pcap, 0x01, 0x02),
+            ("p2", CaptureFormat::Pcapng, 0x02, 0x01),
+        ] {
+            let settings = capture_settings(&captures, port).unwrap();
+            assert_eq!(settings.format, format, "{port}");
+            assert!(settings.filter.matches(&[matching]), "{port}");
+            assert!(!settings.filter.matches(&[other]), "{port}");
+        }
+        assert_eq!(
+            capture_settings(&captures, "p3").unwrap_err().to_string(),
+            "no capture is configured for port \"p3\""
+        );
+    }
+
+    #[test]
+    fn a_port_listed_twice_in_captures_is_rejected() {
+        for captures in [
+            vec![capture("c1", &["p1", "p1"])],
+            vec![capture("c2", &["p1"]), capture("c1", &["p2", "p1"])],
+        ] {
+            assert_eq!(
+                capture_error(&captures),
+                "capture \"c1\": port \"p1\" is listed more than once in captures"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_capture_filter_or_format_is_rejected() {
+        let mut filtered = capture("c1", &["p1"]);
+        filtered.filters = vec![serde_json::json!({"choice": "tcp"})];
+        let msg = capture_error(&[filtered]);
+        assert!(msg.starts_with("capture \"c1\": filter 0: "), "{msg}");
+        let mut formatted = capture("c1", &["p1"]);
+        formatted.format = "erf".into();
+        let msg = capture_error(&[formatted]);
+        assert!(msg.starts_with("capture \"c1\": format \"erf\""), "{msg}");
+    }
+
+    #[test]
+    fn a_capture_file_is_named_after_its_port_number_and_format() {
+        assert_eq!(
+            capture_file_name("p1", 0, CaptureFormat::Pcap),
+            "pktflow-p1-0.pcap"
+        );
+        // Nothing of the port name leads out of the directory.
+        assert_eq!(
+            capture_file_name("../a b", 12, CaptureFormat::Pcapng),
+            "pktflow-.._a_b-12.pcapng"
+        );
     }
 }

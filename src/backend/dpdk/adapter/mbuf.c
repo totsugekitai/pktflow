@@ -9,6 +9,7 @@
 #include <assert.h>
 
 #include "dpdk_api.h"
+#include "mempool.h"
 
 // Comparing two equal values is the point of this check.
 // NOLINTBEGIN(misc-redundant-expression)
@@ -46,6 +47,11 @@ dpdk_mbuf_t *dpdk_mbuf_next(dpdk_mbuf_t *m) {
                 return nullptr;
         }
         return from_rte_mbuf(to_rte_mbuf(m)->next);
+}
+
+dpdk_mbuf_t *
+dpdk_mbuf_copy(const dpdk_mbuf_t *m, dpdk_mempool_t *pool, uint32_t length) {
+        return from_rte_mbuf(rte_pktmbuf_copy(&m->m, pool->mp, 0, length));
 }
 
 void dpdk_mbuf_free(dpdk_mbuf_t *m) {

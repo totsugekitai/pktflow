@@ -10,10 +10,10 @@ use anyhow::{Context, Error, Result, ensure};
 use crate::backend::{
     self, DEFAULT_MTU,
     dpdk::{
+        capture::Capture,
         ffi,
         mbuf::MbufBurst,
         mempool::{self, Mempool},
-        pcapng::Capture,
         queue::{self, RxQueue, TX_DESC, TxQueue},
     },
 };
