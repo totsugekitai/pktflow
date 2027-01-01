@@ -31,9 +31,6 @@ impl Signature {
         let at = position(frame).context("the frame has no room for a signature")?;
         // Only an ARP frame may end before its signature does.
         if frame.len() < at + Self::LEN {
-            // No more than needed: the frame tables of daemon mode are limited
-            // by the lengths of their frames.
-            frame.reserve_exact(at + Self::LEN - frame.len());
             frame.resize(at + Self::LEN, 0);
         }
         frame[at..at + Self::LEN].copy_from_slice(&self.0);

@@ -4,11 +4,13 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::{
+    backend::tx_frame::TxFrame,
     capture_format::CaptureFormat,
     proto::{ether::EtherHdr, filter::FrameFilter, vlan::VlanTag},
 };
 
 pub mod dpdk;
+pub mod tx_frame;
 
 /// MTU of a port that is not configured with another one.
 pub const DEFAULT_MTU: u16 = 1500;
@@ -64,7 +66,7 @@ pub trait Port: Send + Sync {
     /// really sent, which are the first ones of `frames`. Frames are
     /// discarded, not sent, while the link is set down with
     /// [`Port::set_link`].
-    fn send_frames(&mut self, frames: &[&[u8]]) -> Result<usize>;
+    fn send_frames(&mut self, frames: &[&TxFrame]) -> Result<usize>;
     /// Polls once for received frames and invokes `on_frame` for each.
     /// Returns the number of frames received. While the link is set down with
     /// [`Port::set_link`], received frames are drained and discarded: they

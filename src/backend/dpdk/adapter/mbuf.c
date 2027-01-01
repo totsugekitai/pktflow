@@ -51,8 +51,30 @@ void dpdk_mbuf_prefetch_data(dpdk_mbuf_t *const *mbufs, uint16_t nb_mbufs) {
         }
 }
 
-char *dpdk_mbuf_append(dpdk_mbuf_t *m, uint16_t len) {
-        return rte_pktmbuf_append(to_rte_mbuf(m), len);
+// Prefetches the data for writing and the private area for reading. The first
+// must be a prefetchw: rte_prefetch0 loses the gain (10 % at 64 bytes), and
+// rte_prefetch0_write is experimental. Compilers emit prefetchw only with this
+// target, and CPUs without the feature ignore the instruction. The second
+// matters as much on a P-core, and was slower as a write prefetch.
+__attribute__((target("prfchw"))) uint16_t dpdk_mbuf_prepare_tx(
+        dpdk_mbuf_t *const *mbufs,
+        const uint16_t *lens,
+        uint16_t nb_mbufs,
+        void **data,
+        void **priv) {
+        uint16_t room = 0;
+        for (uint16_t i = 0; i < nb_mbufs; i++) {
+                struct rte_mbuf *m = to_rte_mbuf(mbufs[i]);
+                // Before the lengths are set, all the data room is tailroom.
+                room = rte_pktmbuf_tailroom(m);
+                data[i] = rte_pktmbuf_mtod(m, void *);
+                priv[i] = rte_mbuf_to_priv(m);
+                __builtin_prefetch(data[i], 1, 3);
+                __builtin_prefetch(priv[i], 0, 3);
+                m->data_len = lens[i];
+                m->pkt_len = lens[i];
+        }
+        return room;
 }
 
 dpdk_mbuf_t *dpdk_mbuf_next(dpdk_mbuf_t *m) {

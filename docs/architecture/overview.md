@@ -28,6 +28,7 @@ pktflow is one process with two modes. One-shot mode sends the streams of a conf
 | `src/proto/` | Wire formats: parsing, building, dumping, and filtering frames, and the signature that marks the frames of a flow. No I/O |
 | `src/worker/` | Long-running loops, one per lcore, and what is shared with them: the counters, the table of the flows to count, and the stop and pause flags |
 | `src/backend/mod.rs` | The traits `Backend`, `Port`, and `Worker`: packet I/O at the level of frames |
+| `src/backend/tx_frame.rs` | `TxFrame`, a frame to send without its long runs of zeros, and the writing of it into a reused buffer |
 | `src/backend/dpdk/` | The DPDK implementation: EAL, lcores, ports, queues, mempools, mbufs, captures |
 | `src/backend/dpdk/adapter/` | C wrapper around DPDK. `dpdk_api.h` is the only header Rust sees |
 | `src/daemon/mod.rs` | The daemon loop: owns ports, flows, and captures, and executes commands one at a time |
@@ -54,6 +55,6 @@ pktflow is one process with two modes. One-shot mode sends the streams of a conf
 - The header exposes neither DPDK headers nor struct internals: Rust holds opaque pointers. Statistics structs are the exception.
 - Each C object has one Rust owner that frees it in `Drop`.
 - The C side is thin. Decisions belong in Rust, where they can be tested.
-- `Mbuf`, `MbufBurst`, and mempools do not leave `backend/dpdk`. The rest of the code sees frames as byte slices.
+- `Mbuf`, `MbufBurst`, and mempools do not leave `backend/dpdk`. The rest of the code sees received frames as byte slices, and hands over frames to send as `TxFrame`.
 
 Coding rules for this boundary are in [c.md](../conventions/c.md) and [rust.md](../conventions/rust.md).

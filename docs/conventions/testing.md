@@ -57,7 +57,7 @@ The container uses the libraries of the host. One of the tests needs the sysctl 
 
 - Neither Miri nor Kani can check calls into DPDK. Kani does not support concurrency or `async`.
 - Kani 0.69.0 crashes on code that reaches the thread-local generator of `rand`, such as `Pattern::resolve`.
-- The proof of `port_pool_size` did not finish within 60 seconds.
+- The proof of `port_pool_size`, now split into `rx_pool_size` and `tx_pool_size`, did not finish within 60 seconds.
 - Parallel runs of `cargo mutants` can fill a `/tmp` that is a tmpfs. Mutants are then counted as `unviable` without having been tested. Set `TMPDIR` to a directory on disk, and look for `No space left` or `quota exceeded` in the log.
 
 ## Real NICs
