@@ -74,7 +74,7 @@ Known limits of Kani here:
 
 - It does not support concurrency, `async`, or calls into DPDK or other C code, and has no stack unwinding. Do not try to prove worker loops or the HTTP server.
 - Kani 0.69.0 itself crashes on code that reaches `rand`'s thread-local generator, such as `Pattern::resolve`. A crash or `unsupported` failure says nothing about the code.
-- Code that builds `anyhow` errors or formatted strings can be too slow to prove, as `port_pool_size` was.
+- Code that builds `anyhow` errors or formatted strings can be too slow to prove, as `port_pool_size` (now `rx_pool_size` and `tx_pool_size`) was.
 
 # Confirming a failure
 

@@ -434,7 +434,8 @@ pub fn new_counters<'a>(
 
 /// What planning flows needs to know beyond them.
 pub struct Resources<'a> {
-    /// Most bytes the frame tables of all running flows may take.
+    /// Most bytes the frame tables of all running flows may count for (see
+    /// [`FlowConfig::table_bytes`]).
     pub table_bytes: u64,
     /// The link speed in Mbit/s of the port of a name, `None` if not known.
     pub link_speed: &'a dyn Fn(&str) -> Result<Option<u32>>,
@@ -445,9 +446,9 @@ pub struct Resources<'a> {
 /// Plans the Tx workers, in port name order, that transmit the `target`
 /// flows in addition to the ones already running on the same ports. Fails,
 /// before expanding any flow, if the frame tables of all flows then running
-/// on any port would take more than `limit` bytes, or if the worker of a port
-/// would be restarted without one of its flows in `paused` (the paused flows
-/// of all ports).
+/// on any port would count for more than `limit` bytes, or if the worker of a
+/// port would be restarted without one of its flows in `paused` (the paused
+/// flows of all ports).
 pub fn plan_start(
     target: &[String],
     running: &RunningFlows,
@@ -681,7 +682,8 @@ fn parse_flow(flows: &HashMap<String, model::Flow>, name: &str) -> Result<FlowCo
     FlowConfig::try_from(flow.clone())
 }
 
-/// Rejects flows whose frame tables together exceed `limit` bytes.
+/// Rejects flows whose frame tables together count for more than `limit` bytes
+/// (see [`FlowConfig::table_bytes`]).
 fn check_table_size(flows: &BTreeMap<&str, FlowConfig>, limit: u64) -> Result<()> {
     let needed = flows.values().try_fold(0u64, |sum, flow| {
         sum.checked_add(flow.table_bytes()?)
@@ -824,7 +826,7 @@ mod tests {
         let queue = worker_flows.queue();
         let changes = queue.change_count();
         let update = |frames: usize, pps| PatternUpdate {
-            frames: Some(vec![vec![0; 60]; frames]),
+            frames: Some(vec![vec![0; 60].into(); frames]),
             rate: Some(Some(Rate::Pps(pps))),
         };
 
@@ -1017,7 +1019,7 @@ mod tests {
     /// The update of the flow `name` of `port` to `frames` frames.
     fn port_update(port: &str, name: &str, frames: usize) -> PortUpdate {
         let update = PatternUpdate {
-            frames: Some(vec![vec![0; 60]; frames]),
+            frames: Some(vec![vec![0; 60].into(); frames]),
             rate: None,
         };
         PortUpdate {
@@ -2598,7 +2600,10 @@ mod tests {
         let plan = plan_update(&p1, SIZE, &running, &flows, &counters, &limited(u64::MAX)).unwrap();
 
         let frames = plan[0].flows[0].1.frames.as_ref().unwrap();
-        assert_eq!(Signature::read(&frames[0]), counters["a"].signature);
+        assert_eq!(
+            Signature::read(&frames[0].to_bytes()),
+            counters["a"].signature
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # 0004. Give each port its own mempool
 
-- Status: Accepted
+- Status: Superseded by [0011](0011-write-only-what-differs.md)
 - Date: 2026-12-29
 - Source: commit `f406be9`
 

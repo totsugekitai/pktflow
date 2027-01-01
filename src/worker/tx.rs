@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::{
-    backend::{Port, Worker},
+    backend::{Port, Worker, tx_frame::TxFrame},
     proto::stream::Rate,
     signal,
     worker::{PauseFlag, StopFlag, stats::PortCounters},
@@ -165,7 +165,7 @@ pub enum TxCount {
 /// What a pattern sends.
 #[derive(Debug)]
 struct PatternTable {
-    frames: Vec<Vec<u8>>,
+    frames: Vec<TxFrame>,
     rate: Option<Rate>,
 }
 
@@ -319,7 +319,7 @@ impl PatternQueue {
 /// What [`QueueChange::update`] changes of a pattern; `None` stays as it is.
 #[derive(Debug)]
 pub struct PatternUpdate {
-    pub frames: Option<Vec<Vec<u8>>>,
+    pub frames: Option<Vec<TxFrame>>,
     pub rate: Option<Option<Rate>>,
 }
 
@@ -331,7 +331,7 @@ pub struct QueueChange<'a> {
     change_count: &'a std::sync::atomic::AtomicUsize,
     /// Frames that updates replaced. Freeing them takes time, so they are kept
     /// until after `state`, and with it the lock, is dropped.
-    replaced: Vec<Vec<Vec<u8>>>,
+    replaced: Vec<Vec<TxFrame>>,
 }
 
 impl Drop for QueueChange<'_> {
@@ -427,9 +427,17 @@ impl Burst {
 }
 
 /// The next `n` frames of the cycle `frames` once `handed_over` frames are out.
-fn next_frames(frames: &[Vec<u8>], handed_over: u64, n: usize) -> impl Iterator<Item = &[u8]> {
-    let start = handed_over as usize;
-    (0..n).map(move |j| frames[(start + j) % frames.len()].as_slice())
+fn next_frames(frames: &[TxFrame], handed_over: u64, n: usize) -> impl Iterator<Item = &TxFrame> {
+    // One division for the burst, not one for each frame of it.
+    let mut at = handed_over.checked_rem(frames.len() as u64).unwrap_or(0) as usize;
+    (0..n).map(move |_| {
+        let frame = &frames[at];
+        at += 1;
+        if at == frames.len() {
+            at = 0;
+        }
+        frame
+    })
 }
 
 /// A precomputed cycle of on-wire frames sent at a target rate, optionally in
@@ -452,24 +460,25 @@ impl TxPattern {
     /// A pattern that always sends the same, single frame (the
     /// one-shot mode case: `StreamSpec::build_frame()` is called once
     /// per `[[tx.streams]]` entry).
-    pub fn single(frame: Vec<u8>, count: TxCount, rate: Option<Rate>) -> Self {
-        Self::new(vec![frame], count, rate, None)
+    pub fn single(frame: impl Into<TxFrame>, count: TxCount, rate: Option<Rate>) -> Self {
+        Self::new(vec![frame.into()], count, rate, None)
     }
 
     /// A pattern that cycles through several precomputed frame
     /// variants (daemon mode: an OTG Flow whose header fields vary
     /// across packets).
     pub fn cycle(
-        frames: Vec<Vec<u8>>,
+        frames: Vec<impl Into<TxFrame>>,
         count: TxCount,
         rate: Option<Rate>,
         flow_counters: Arc<PortCounters>,
     ) -> Self {
+        let frames = frames.into_iter().map(Into::into).collect();
         Self::new(frames, count, rate, Some(flow_counters))
     }
 
     fn new(
-        frames: Vec<Vec<u8>>,
+        frames: Vec<TxFrame>,
         count: TxCount,
         rate: Option<Rate>,
         flow_counters: Option<Arc<PortCounters>>,
@@ -525,9 +534,16 @@ impl TxPattern {
         self.burst.map(|b| (b.packets.get(), b.gap))
     }
 
+    /// Frames the table has room for.
+    #[cfg(test)]
+    pub fn table_capacity(&self) -> usize {
+        let table = self.handle.table.lock().unwrap();
+        table.as_ref().map_or(0, |table| table.frames.capacity())
+    }
+
     #[cfg(test)]
     pub fn frame_at(&self, i: usize) -> Vec<u8> {
-        self.handle.table.lock().unwrap().as_ref().unwrap().frames[i].clone()
+        self.handle.table.lock().unwrap().as_ref().unwrap().frames[i].to_bytes()
     }
 }
 
@@ -752,7 +768,7 @@ impl<P: Port> TxWorker<P> {
             let want = gapped.map_or(progress.want(), |burst| {
                 progress.want().min(burst.room(progress.handed_over))
             });
-            let lens = next_frames(frames, progress.handed_over, want as usize).map(<[u8]>::len);
+            let lens = next_frames(frames, progress.handed_over, want as usize).map(TxFrame::len);
             let limit = match pattern.count {
                 TxCount::Time(limit) => Some(limit),
                 TxCount::Fixed(_) | TxCount::Continuous => None,
@@ -815,11 +831,11 @@ impl<P: Port> TxWorker<P> {
     fn send_next_burst(
         &self,
         pattern: &TxPattern,
-        frames: &[Vec<u8>],
+        frames: &[TxFrame],
         n: usize,
         progress: &mut Progress,
     ) -> Result<u64> {
-        let burst: Vec<&[u8]> = next_frames(frames, progress.handed_over, n).collect();
+        let burst: Vec<&TxFrame> = next_frames(frames, progress.handed_over, n).collect();
         let sent = self.port.write().unwrap().send_frames(&burst)? as u64;
         progress.advance(n as u64);
         // Those sent are the first ones of the burst.
@@ -893,8 +909,8 @@ mod tests {
         fn set_link(&mut self, _up: bool) -> Result<()> {
             unimplemented!()
         }
-        fn send_frames(&mut self, frames: &[&[u8]]) -> Result<usize> {
-            self.offered.extend(frames.iter().map(|f| f.to_vec()));
+        fn send_frames(&mut self, frames: &[&TxFrame]) -> Result<usize> {
+            self.offered.extend(frames.iter().map(|f| f.to_bytes()));
             self.calls.push(frames.len());
             if let Some((started, release)) = self.hold_next_send.take() {
                 // Errors mean that the test has given up, so the port goes on.
@@ -952,7 +968,7 @@ mod tests {
         TxPattern::cycle(frames, count, None, flow_counters)
     }
 
-    fn frames_of(pattern: &TxPattern) -> Vec<Vec<u8>> {
+    fn frames_of(pattern: &TxPattern) -> Vec<TxFrame> {
         let table = pattern.handle.table.lock().unwrap();
         table.as_ref().unwrap().frames.clone()
     }
@@ -2232,8 +2248,8 @@ mod tests {
     }
 
     /// Frames of 60 bytes, one of each of `ids`.
-    fn frames_with(ids: std::ops::Range<u8>) -> Vec<Vec<u8>> {
-        ids.map(|i| vec![i; 60]).collect()
+    fn frames_with(ids: std::ops::Range<u8>) -> Vec<TxFrame> {
+        ids.map(|i| vec![i; 60].into()).collect()
     }
 
     /// Runs `worker` in the background and updates the pattern of `handle`
@@ -2868,5 +2884,28 @@ mod proofs {
         assert!(granted * cost <= units);
         assert!(granted == 3 || units < (granted + 1) * cost);
         kani::cover!(granted == 1 && cost > 1);
+    }
+
+    // Against the cycle computed in a wider type, after any number of frames.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn the_next_frames_continue_the_cycle() {
+        let all: [TxFrame; 5] = std::array::from_fn(|_| TxFrame::from(Vec::new()));
+        // A pattern has at least one frame.
+        let len: usize = kani::any_where(|len| *len >= 1 && *len <= 5);
+        let frames = &all[..len];
+        let handed_over: u64 = kani::any();
+        // The worker asks for at most one burst.
+        let n: usize = kani::any_where(|n| *n <= BURST_LEN);
+        let j: usize = kani::any_where(|j| *j < n);
+
+        let mut next = next_frames(frames, handed_over, n);
+        for _ in 0..j {
+            assert!(next.next().is_some());
+        }
+        let frame = next.next().unwrap();
+
+        let at = (u128::from(handed_over) + j as u128) % len as u128;
+        assert!(std::ptr::eq(frame, &frames[at as usize]));
     }
 }

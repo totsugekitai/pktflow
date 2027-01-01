@@ -90,7 +90,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        backend::PortStats,
+        backend::{PortStats, tx_frame::TxFrame},
         proto::signature::Signature,
         signal::test_support::in_own_process,
         worker::rx_flows::{FlowTable, test_support::signed_frame},
@@ -121,7 +121,7 @@ mod tests {
             bail!("not used")
         }
 
-        fn send_frames(&mut self, _frames: &[&[u8]]) -> Result<usize> {
+        fn send_frames(&mut self, _frames: &[&TxFrame]) -> Result<usize> {
             bail!("not used")
         }
 
@@ -232,7 +232,7 @@ mod tests {
         fn set_link(&mut self, up: bool) -> Result<()> {
             self.port.set_link(up)
         }
-        fn send_frames(&mut self, frames: &[&[u8]]) -> Result<usize> {
+        fn send_frames(&mut self, frames: &[&TxFrame]) -> Result<usize> {
             self.port.send_frames(frames)
         }
         fn recv_frames(&mut self, on_frame: &mut dyn FnMut(&[u8])) -> Result<usize> {

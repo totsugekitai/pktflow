@@ -329,7 +329,7 @@ mod tests {
     use anyhow::bail;
 
     use super::*;
-    use crate::backend::PortStats;
+    use crate::backend::{PortStats, tx_frame::TxFrame};
 
     fn command_line_of(args: &[&[u8]]) -> Option<CommandLine> {
         CommandLine::parse(args.iter().map(|arg| OsStr::from_bytes(arg).to_owned()))
@@ -474,7 +474,7 @@ mod tests {
         fn set_link(&mut self, _up: bool) -> Result<()> {
             unimplemented!()
         }
-        fn send_frames(&mut self, _frames: &[&[u8]]) -> Result<usize> {
+        fn send_frames(&mut self, _frames: &[&TxFrame]) -> Result<usize> {
             unimplemented!()
         }
         fn recv_frames(&mut self, _on_frame: &mut dyn FnMut(&[u8])) -> Result<usize> {

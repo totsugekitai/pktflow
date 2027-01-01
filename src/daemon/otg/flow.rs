@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
-    backend::max_frame_len,
+    backend::{max_frame_len, tx_frame::TxFrame},
     daemon::otg::{
         model::{self, DurationSpec, MAX_HEADERS, RateSpec, ResolvedHeader},
         pattern::{self, MAX_PATTERN_PERIOD, Pattern, PatternStep, Resolved},
@@ -128,9 +128,20 @@ enum Lengths {
     Ip { headers: usize },
 }
 
-/// Memory a frame of the table takes beyond its bytes: the `Vec` header
-/// (24), plus the allocator's chunk header and rounding (under 24).
+/// Memory counted for a frame of the table beyond its bytes. A `TxFrame` takes
+/// 32 bytes and the allocator's chunk header and rounding less than 24, which
+/// can exceed this by a few bytes for a frame in which nothing is left out.
 const FRAME_OVERHEAD: u64 = 48;
+
+/// A table of `len` frames made by `frame`, with room for those and no more.
+/// Collecting them would double the room as it fills up.
+fn table_of(len: usize, frame: impl FnMut(usize) -> Result<TxFrame>) -> Result<Vec<TxFrame>> {
+    let mut table = Vec::with_capacity(len);
+    for made in (0..len).map(frame) {
+        table.push(made?);
+    }
+    Ok(table)
+}
 
 fn combine_period(period: u64, field_period: u64, name: &str) -> Result<u64> {
     let combined = pattern::lcm(period, field_period)
@@ -185,7 +196,9 @@ impl FlowConfig {
             .with_context(|| format!("flow {:?}", self.name))
     }
 
-    /// Estimated memory of the frame table [`Self::expand`] builds.
+    /// What the frame table [`Self::expand`] builds counts toward the memory
+    /// limit: the full length of each frame and [`FRAME_OVERHEAD`]. That is
+    /// more than what is kept of a frame whose zeros a `TxFrame` leaves out.
     pub fn table_bytes(&self) -> Result<u64> {
         let Shape {
             period, lengths, ..
@@ -342,7 +355,7 @@ impl FlowConfig {
 
     /// The precomputed cycle of frames, which carry `signature`. One has to be
     /// given if, and only if, the flow [is signed](Self::is_signed).
-    pub fn frames(&self, signature: Option<Signature>) -> Result<Vec<Vec<u8>>> {
+    pub fn frames(&self, signature: Option<Signature>) -> Result<Vec<TxFrame>> {
         let Shape {
             dst,
             src,
@@ -393,7 +406,18 @@ impl FlowConfig {
             Lengths::Ip { headers } => sizes[i] as usize - FCS_LEN - headers,
         };
 
-        let mut frames: Vec<Vec<u8>> = match l3 {
+        // Each frame is converted as soon as it is whole, so that the complete
+        // bytes of all of them are never in memory together.
+        let finish = |mut frame: Vec<u8>| -> Result<TxFrame> {
+            if let Some(signature) = signature {
+                signature
+                    .write_to(&mut frame)
+                    .with_context(|| format!("flow {:?}", self.name))?;
+            }
+            Ok(frame.into())
+        };
+
+        let frames = match l3 {
             ResolvedHeader::Ipv4 {
                 src,
                 dst,
@@ -404,23 +428,20 @@ impl FlowConfig {
                 let ip_dst_r = self.resolve(dst)?;
                 let ttl_r = self.resolve(ttl)?;
                 let proto_r = self.resolve(protocol)?;
-                (0..period)
-                    .map(|i| {
-                        let i = i as usize;
-                        build(
-                            src_r.at(i),
-                            dst_r.at(i),
-                            vlan_id_r.as_ref().map(|v| v.at(i)),
-                            L3Spec::Ipv4 {
-                                src: ip_src_r.at(i),
-                                dst: ip_dst_r.at(i),
-                                ttl: ttl_r.at(i),
-                                protocol: proto_r.at(i),
-                            },
-                            payload_len(i),
-                        )
-                    })
-                    .collect()
+                table_of(period as usize, |i| {
+                    finish(build(
+                        src_r.at(i),
+                        dst_r.at(i),
+                        vlan_id_r.as_ref().map(|v| v.at(i)),
+                        L3Spec::Ipv4 {
+                            src: ip_src_r.at(i),
+                            dst: ip_dst_r.at(i),
+                            ttl: ttl_r.at(i),
+                            protocol: proto_r.at(i),
+                        },
+                        payload_len(i),
+                    ))
+                })?
             }
             ResolvedHeader::Ipv6 {
                 src,
@@ -432,23 +453,20 @@ impl FlowConfig {
                 let ip_dst_r = self.resolve(dst)?;
                 let hop_r = self.resolve(hop_limit)?;
                 let next_r = self.resolve(next_header)?;
-                (0..period)
-                    .map(|i| {
-                        let i = i as usize;
-                        build(
-                            src_r.at(i),
-                            dst_r.at(i),
-                            vlan_id_r.as_ref().map(|v| v.at(i)),
-                            L3Spec::Ipv6 {
-                                src: ip_src_r.at(i),
-                                dst: ip_dst_r.at(i),
-                                hop_limit: hop_r.at(i),
-                                next_header: next_r.at(i),
-                            },
-                            payload_len(i),
-                        )
-                    })
-                    .collect()
+                table_of(period as usize, |i| {
+                    finish(build(
+                        src_r.at(i),
+                        dst_r.at(i),
+                        vlan_id_r.as_ref().map(|v| v.at(i)),
+                        L3Spec::Ipv6 {
+                            src: ip_src_r.at(i),
+                            dst: ip_dst_r.at(i),
+                            hop_limit: hop_r.at(i),
+                            next_header: next_r.at(i),
+                        },
+                        payload_len(i),
+                    ))
+                })?
             }
             ResolvedHeader::Arp {
                 operation,
@@ -458,43 +476,33 @@ impl FlowConfig {
                 let op_r = self.resolve(operation)?;
                 let sender_r = self.resolve(sender_protocol_addr)?;
                 let target_r = self.resolve(target_protocol_addr)?;
-                (0..period)
-                    .map(|i| -> Result<Vec<u8>> {
-                        let i = i as usize;
-                        let op = match op_r.at(i) {
-                            1 => ArpOp::REQUEST,
-                            2 => ArpOp::REPLY,
-                            other => bail!(
-                                "flow {:?}: unsupported arp operation {other} (expected 1=request or 2=reply)",
-                                self.name
-                            ),
-                        };
-                        Ok(build(
-                            src_r.at(i),
-                            dst_r.at(i),
-                            vlan_id_r.as_ref().map(|v| v.at(i)),
-                            L3Spec::Arp {
-                                op,
-                                sender_ip: sender_r.at(i),
-                                target_ip: target_r.at(i),
-                            },
-                            payload_len(i),
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?
+                table_of(period as usize, |i| {
+                    let op = match op_r.at(i) {
+                        1 => ArpOp::REQUEST,
+                        2 => ArpOp::REPLY,
+                        other => bail!(
+                            "flow {:?}: unsupported arp operation {other} (expected 1=request or 2=reply)",
+                            self.name
+                        ),
+                    };
+                    finish(build(
+                        src_r.at(i),
+                        dst_r.at(i),
+                        vlan_id_r.as_ref().map(|v| v.at(i)),
+                        L3Spec::Arp {
+                            op,
+                            sender_ip: sender_r.at(i),
+                            target_ip: target_r.at(i),
+                        },
+                        payload_len(i),
+                    ))
+                })?
             }
             ResolvedHeader::Ethernet { .. } | ResolvedHeader::Vlan { .. } => unreachable!(
                 "ethernet/vlan headers are consumed above, never seen as the l3 header"
             ),
         };
 
-        if let Some(signature) = signature {
-            for frame in &mut frames {
-                signature
-                    .write_to(frame)
-                    .with_context(|| format!("flow {:?}", self.name))?;
-            }
-        }
         Ok(frames)
     }
 
@@ -612,7 +620,7 @@ mod tests {
 
         assert_eq!(frames.len(), 3);
         for (i, frame) in frames.iter().enumerate() {
-            assert_eq!(frame, &pattern.frame_at(i), "frame {i}");
+            assert_eq!(frame.to_bytes(), pattern.frame_at(i), "frame {i}");
         }
         assert_eq!(
             flow.rate(Some(1000)).unwrap(),
@@ -1050,6 +1058,11 @@ mod tests {
             .and_then(|c| c.expand(Arc::new(PortCounters::new()), None, None))
     }
 
+    fn built(flow: &FlowConfig, signature: Option<Signature>) -> Vec<Vec<u8>> {
+        let frames = flow.frames(signature).unwrap();
+        frames.iter().map(TxFrame::to_bytes).collect()
+    }
+
     fn frames(pattern: &TxPattern) -> Vec<Vec<u8>> {
         (0..pattern.frame_count())
             .map(|i| pattern.frame_at(i))
@@ -1372,7 +1385,7 @@ mod tests {
                 });
                 let flow = received_by(&["p2"], extra);
 
-                let frames = flow.frames(SIGNATURE).unwrap();
+                let frames = built(&flow, SIGNATURE);
                 let pattern = flow
                     .expand(Arc::new(PortCounters::new()), SIGNATURE, None)
                     .unwrap();
@@ -1418,7 +1431,7 @@ mod tests {
             count: 1,
             rate: None,
         };
-        let frames = flow.frames(None).unwrap();
+        let frames = built(&flow, None);
 
         assert_eq!(frames.len(), 1);
         let built = &frames[0];
@@ -1494,14 +1507,34 @@ mod tests {
     }
 
     #[test]
-    fn a_signed_arp_frame_takes_no_more_memory_than_its_bytes() {
-        for vlan in [false, true] {
-            let flow = received_by(&["p2"], json!({"packet": packet(vlan, "arp", json!({}))}));
+    fn the_frames_of_a_table_keep_their_headers_and_signature_but_no_payload() {
+        let extra = json!({
+            "packet": packet(true, "ipv4", json!({})),
+            "size": {"choice": "fixed", "fixed": 1522},
+        });
+        let frames = received_by(&["p2"], extra).frames(SIGNATURE).unwrap();
 
-            for frame in flow.frames(SIGNATURE).unwrap() {
-                // What `table_bytes` counts.
-                assert_eq!(frame.capacity(), frame.len(), "vlan: {vlan}");
-            }
+        assert_eq!(frames[0].len(), 1518);
+        // 14 of Ethernet, 4 of the VLAN tag, 20 of IPv4 and 6 of signature.
+        assert!(frames[0].stored_len() <= 44, "{}", frames[0].stored_len());
+    }
+
+    #[test]
+    fn a_table_has_room_for_its_frames_and_no_more() {
+        for l3 in ["ipv4", "ipv6", "arp"] {
+            let flow = otg_flow(json!({"packet": [
+                {"choice": "ethernet", "ethernet": {"src": mac_counter(5)}},
+                {"choice": l3, l3: {}},
+            ]}));
+            let flow = FlowConfig::try_from(flow).unwrap();
+
+            let frames = flow.frames(None).unwrap();
+            let pattern = flow
+                .expand(Arc::new(PortCounters::new()), None, None)
+                .unwrap();
+
+            assert_eq!((frames.len(), frames.capacity()), (5, 5), "{l3}");
+            assert_eq!(pattern.table_capacity(), 5, "{l3}");
         }
     }
 

@@ -18,7 +18,7 @@ The API server runs on its own OS thread, not on a worker lcore.
 
 ## Data flow
 
-**Tx**: the frames of a stream or flow are built before the worker starts, or before it is given a flow or a new size of one while it runs. The Tx worker takes as many as the pacer allows, up to 16, and passes them to `Port::send_frames`, which copies them into mbufs and polls until the NIC has accepted all of them. Streams or flows of one port are sent one after another: the worker is always on the first one that is neither finished, stopped, nor paused.
+**Tx**: the frames of a stream or flow are built before the worker starts, or before it is given a flow or a new size of one while it runs. The Tx worker takes as many as the pacer allows, up to 16, and passes them to `Port::send_frames`, which writes them into mbufs and polls until the NIC has accepted all of them. Only the parts that are not zero are written, mostly the headers and the signature, because the payload of an mbuf in the Tx mempool is zero already (see [ADR 0011](../adr/0011-write-only-what-differs.md)). Streams or flows of one port are sent one after another: the worker is always on the first one that is neither finished, stopped, nor paused.
 
 **Rx**: the Rx worker polls `Port::recv_frames` without pause and counts what arrives, for the port and, in daemon mode, for the flows received there. It recognizes the frames of a flow by a signature in them (see [ADR 0010](../adr/0010-match-flows-by-signature.md)). Payloads are not kept.
 

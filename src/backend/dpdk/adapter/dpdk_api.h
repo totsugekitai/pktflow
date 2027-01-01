@@ -37,11 +37,18 @@ int dpdk_lcore_launch(unsigned int lcore_id, dpdk_lcore_fn_t fn, void *arg);
 int dpdk_lcore_wait(unsigned int lcore_id);
 
 // Mempool
+// The size of a private area must be a multiple of this
+// (RTE_MBUF_PRIV_ALIGN).
+#define DPDK_MBUF_PRIV_ALIGN 8
+// priv_size is that of the private area of each mbuf, which is zeroed.
 dpdk_mempool_t *dpdk_mempool_create(
         const char *name,
         const uint32_t num_mbufs,
         const uint32_t cache_size,
+        const uint16_t priv_size,
         const uint16_t data_room_size);
+// Zeros the data room of every mbuf of a pool none of whose mbufs is in use.
+void dpdk_mempool_zero_data(dpdk_mempool_t *pool);
 void dpdk_mempool_free(dpdk_mempool_t *pool);
 int dpdk_mempool_alloc_bulk(
         dpdk_mempool_t *pool,
@@ -117,7 +124,18 @@ void *dpdk_mbuf_data(dpdk_mbuf_t *m);
 uint16_t dpdk_mbuf_data_len(dpdk_mbuf_t *m);
 // Prefetches the first and the last data byte of each of the mbufs.
 void dpdk_mbuf_prefetch_data(dpdk_mbuf_t *const *mbufs, uint16_t nb_mbufs);
-char *dpdk_mbuf_append(dpdk_mbuf_t *m, uint16_t len);
+// Prepares mbufs for Tx, all of one pool and just allocated: sets the data and
+// packet length of mbufs[i] to lens[i], gives its data pointer in data[i] and
+// its private area in priv[i], and prefetches the first line of the data for
+// writing and the private area for reading. Returns the room for data, the
+// same for all. The lengths are not checked against it: the caller must not
+// send a burst with a longer one.
+uint16_t dpdk_mbuf_prepare_tx(
+        dpdk_mbuf_t *const *mbufs,
+        const uint16_t *lens,
+        uint16_t nb_mbufs,
+        void **data,
+        void **priv);
 void dpdk_mbuf_free(dpdk_mbuf_t *m);
 // A copy, in an mbuf of pool, of at most length bytes from the start of the
 // frame. NULL if the pool is exhausted.

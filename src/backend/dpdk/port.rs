@@ -13,9 +13,10 @@ use crate::backend::{
         capture::Capture,
         ffi,
         mbuf::MbufBurst,
-        mempool::{self, Mempool},
+        mempool::{self, Mempool, TxPool},
         queue::{self, RxQueue, TX_DESC, TxQueue},
     },
+    tx_frame::TxFrame,
 };
 
 const BURST_SIZE: usize = 16;
@@ -61,7 +62,9 @@ impl PortLink {
 
 pub struct Port {
     ptr: NonNull<ffi::dpdk_port_t>,
-    pool: Arc<Mutex<Mempool>>,
+    // The pools are freed after `drop` has closed or detached the device.
+    rx_pool: Arc<Mutex<Mempool>>,
+    tx_pool: TxPool,
 
     rxqs: Vec<RxQueue<queue::Setup>>,
     txqs: Vec<TxQueue<queue::Setup>>,
@@ -162,22 +165,12 @@ impl backend::Port for Port {
         Ok(())
     }
 
-    fn send_frames(&mut self, frames: &[&[u8]]) -> Result<usize> {
+    fn send_frames(&mut self, frames: &[&TxFrame]) -> Result<usize> {
         if self.link_set_down {
             return Ok(0);
         }
         for chunk in frames.chunks(BURST_SIZE) {
-            let mut burst = MbufBurst::<BURST_SIZE>::new();
-            self.pool
-                .lock()
-                .unwrap()
-                .alloc_bulk(&mut burst, chunk.len())?;
-            for (frame, m) in chunk.iter().zip(burst.iter_mut()) {
-                let buf = m
-                    .append(frame.len())
-                    .context("Frame does not fit in mbuf")?;
-                buf.copy_from_slice(frame);
-            }
+            let mut burst = self.tx_pool.frame_burst::<BURST_SIZE>(chunk)?;
             self.send_burst(&mut burst)?;
         }
         Ok(frames.len())
@@ -334,7 +327,7 @@ impl PortBuilder {
         self
     }
 
-    /// Number of lcores that may use the port; sizes its mempool.
+    /// Number of lcores that may use the port; sizes its mempools.
     pub(super) fn lcores(mut self, n: usize) -> Self {
         self.nb_lcores = n;
         self
@@ -342,31 +335,40 @@ impl PortBuilder {
 
     pub(super) unsafe fn build(self) -> Result<Port> {
         // Computed before attaching so a bad configuration never touches the device.
-        let pool_size =
-            mempool::port_pool_size(self.nb_rxqs, self.nb_rxd, self.nb_txqs, self.nb_lcores)?;
+        let rx_pool_size = mempool::rx_pool_size(self.nb_rxqs, self.nb_rxd, self.nb_lcores)?;
+        let tx_pool_size = mempool::tx_pool_size(self.nb_txqs, self.nb_lcores)?;
         let pci_addr =
             CString::new(self.pci_addr.as_str()).context("PCI address contains null byte")?;
         let p = unsafe { ffi::dpdk_port_attach(pci_addr.as_ptr()) };
         let p = NonNull::new(p)
             .context("Failed to find or probe port (is it bound to a DPDK driver?)")?;
         let port_id = unsafe { ffi::dpdk_port_get_id(p.as_ptr()) };
-        let pool = Mempool::new(
-            // Must be unique among live mempools.
-            &format!("port-p{port_id}"),
-            pool_size,
-            mempool::MBUF_CACHE_SIZE,
-            mempool::data_room(self.mtu),
-        )
-        .inspect_err(|_| {
+        let detach = || {
             if unsafe { ffi::dpdk_port_detach(p.as_ptr()) } < 0 {
                 tracing::error!("Failed to detach port from the EAL");
             }
-        })?;
+        };
+        // The names must be unique among live mempools.
+        let rx_pool = Mempool::new(
+            &format!("port-p{port_id}"),
+            rx_pool_size,
+            mempool::MBUF_CACHE_SIZE,
+            mempool::data_room(self.mtu),
+        )
+        .inspect_err(|_| detach())?;
+        // A failure detaches the device while the Rx pool still exists.
+        let tx_pool = TxPool::new(
+            &format!("port-tx-p{port_id}"),
+            tx_pool_size,
+            mempool::data_room(self.mtu),
+        )
+        .inspect_err(|_| detach())?;
         // From here on, an early return drops `port`, which detaches the
-        // device before the pool is freed.
+        // device before the pools are freed.
         let mut port = Port {
             ptr: p,
-            pool,
+            rx_pool,
+            tx_pool,
             rxqs: Vec::new(),
             txqs: Vec::new(),
             capture: None,
@@ -399,7 +401,7 @@ impl PortBuilder {
                     self.mtu
                 );
             }
-            let mut pool = port.pool.lock().unwrap();
+            let mut pool = port.rx_pool.lock().unwrap();
             for i in 0..self.nb_rxqs {
                 port.rxqs
                     .push(RxQueue::new(port_id, i).setup(&mut pool, self.nb_rxd)?);

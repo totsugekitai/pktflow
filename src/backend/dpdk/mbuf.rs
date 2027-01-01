@@ -1,11 +1,17 @@
 use std::{
-    marker::PhantomData,
+    ffi::c_void,
     mem::MaybeUninit,
-    ops::{Index, IndexMut},
+    ops::Index,
+    ptr::null_mut,
     slice::{from_raw_parts, from_raw_parts_mut},
 };
 
-use crate::backend::dpdk::ffi;
+use anyhow::{Error, Result};
+
+use crate::backend::{
+    dpdk::ffi,
+    tx_frame::{TxFrame, Written},
+};
 
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,26 +32,6 @@ impl Mbuf {
         unsafe {
             let ptr = ffi::dpdk_mbuf_data(self.ptr) as *const u8;
             from_raw_parts(ptr, self.len())
-        }
-    }
-
-    #[allow(unused)]
-    pub fn data_mut(&mut self) -> &mut [u8] {
-        unsafe {
-            let ptr = ffi::dpdk_mbuf_data(self.ptr) as *mut u8;
-            from_raw_parts_mut(ptr, self.len())
-        }
-    }
-
-    pub fn append(&mut self, len: usize) -> Option<&mut [u8]> {
-        let dpdk_len = u16::try_from(len).ok()?;
-        unsafe {
-            let ptr = ffi::dpdk_mbuf_append(self.ptr, dpdk_len);
-            if ptr.is_null() {
-                None
-            } else {
-                Some(from_raw_parts_mut(ptr as *mut u8, len))
-            }
         }
     }
 }
@@ -82,6 +68,49 @@ impl<const N: usize> MbufBurst<N> {
         self.len = n;
     }
 
+    /// Makes `frames`, one for each mbuf, the data of the mbufs, writing only
+    /// what differs from the zeros and the recorded frame that an mbuf holds.
+    /// After an error the burst must not be sent, as lengths may be set.
+    ///
+    /// # Safety
+    ///
+    /// The mbufs must be of a [`super::mempool::TxPool`], just allocated.
+    pub(super) unsafe fn write_frames(&mut self, frames: &[&TxFrame]) -> Result<()> {
+        // The error for every frame that is too long for an mbuf.
+        let too_long = || Error::msg("Frame does not fit in mbuf");
+        assert_eq!(frames.len(), self.len, "a burst takes one frame per mbuf");
+        let mut lens = [0; N];
+        for (len, frame) in lens.iter_mut().zip(frames) {
+            *len = u16::try_from(frame.len()).map_err(|_| too_long())?;
+        }
+        let mut data = [null_mut::<c_void>(); N];
+        let mut records = [null_mut::<c_void>(); N];
+        // Safety: the burst holds the `len` mbufs, and `len` is at most `N`,
+        // the length of each array.
+        let room = unsafe {
+            ffi::dpdk_mbuf_prepare_tx(
+                self.as_mut_ptr(),
+                lens.as_ptr(),
+                self.len as u16,
+                data.as_mut_ptr(),
+                records.as_mut_ptr(),
+            )
+        };
+        for ((frame, data), record) in frames.iter().zip(data).zip(records) {
+            // Safety: the data of a new mbuf starts its data room behind the
+            // headroom, of `room` bytes. The private area of a Tx pool holds a
+            // `Written`, apart from the data room.
+            let (buf, written) = unsafe {
+                (
+                    from_raw_parts_mut(data.cast::<u8>(), room.into()),
+                    &mut *record.cast::<Written>(),
+                )
+            };
+            frame.write_into(buf, written).map_err(|_| too_long())?;
+        }
+        Ok(())
+    }
+
     /// Asks the CPU to load the first and the last data byte of every mbuf.
     pub(super) fn prefetch_data(&self) {
         let len = u16::try_from(self.len).expect("a burst holds at most u16::MAX mbufs");
@@ -104,15 +133,6 @@ impl<const N: usize> MbufBurst<N> {
         Iter {
             burst: self,
             index: 0,
-        }
-    }
-
-    pub fn iter_mut(&mut self) -> IterMut<'_> {
-        let ptr = unsafe { self.ptrs.as_mut_ptr().add(self.start).cast::<Mbuf>() };
-        IterMut {
-            current: ptr,
-            end: unsafe { ptr.add(self.len) },
-            _marker: PhantomData,
         }
     }
 }
@@ -139,14 +159,6 @@ impl<const N: usize> Index<usize> for MbufBurst<N> {
     }
 }
 
-impl<const N: usize> IndexMut<usize> for MbufBurst<N> {
-    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        assert!(index < self.len);
-        let idx = self.start + index;
-        unsafe { self.ptrs[idx].assume_init_mut() }
-    }
-}
-
 #[allow(unused)]
 pub struct Iter<'a, const N: usize> {
     burst: &'a MbufBurst<N>,
@@ -166,35 +178,21 @@ impl<'a, const N: usize> Iterator for Iter<'a, N> {
     }
 }
 
-pub struct IterMut<'a> {
-    current: *mut Mbuf,
-    end: *mut Mbuf,
-    _marker: PhantomData<&'a mut Mbuf>,
-}
-
-impl<'a> Iterator for IterMut<'a> {
-    type Item = &'a mut Mbuf;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.current == self.end {
-            return None;
-        }
-        let ptr = self.current;
-        self.current = unsafe { self.current.add(1) };
-        Some(unsafe { &mut *ptr })
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::ptr::null_mut;
-
     use super::*;
 
     #[test]
-    fn append_rejects_a_length_above_u16_without_calling_dpdk() {
+    fn write_frames_rejects_a_length_above_u16_without_calling_dpdk() {
         // DPDK would dereference the null pointer and crash the test.
-        let mut mbuf = Mbuf { ptr: null_mut() };
-        assert!(mbuf.append(usize::from(u16::MAX) + 1).is_none());
+        let mut burst = MbufBurst::<1>::new();
+        burst.ptrs[0].write(Mbuf { ptr: null_mut() });
+        burst.set_len(1);
+        let frame = TxFrame::from(vec![0; usize::from(u16::MAX) + 1]);
+
+        // Safety: fails before the mbuf is used.
+        let err = unsafe { burst.write_frames(&[&frame]) }.unwrap_err();
+
+        assert_eq!(err.to_string(), "Frame does not fit in mbuf");
     }
 }

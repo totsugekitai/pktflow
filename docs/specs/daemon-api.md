@@ -215,7 +215,7 @@ curl -X POST localhost:7878/control/state -d '{
 - Starting a flow resets its flow metrics
 - Starting a flow on a port that is already transmitting restarts the flows running on that port from the beginning. The request must include those of them that are paused, otherwise it is an error
 - Flows on the same port are sent one after another in the order of `flow_names`, or in no particular order if it is omitted (running flows that are not being started again go first). Flows after one without an end (`continuous`, or `burst` with 0 `bursts`) are not sent until that one is stopped or paused
-- The frames of all running flows are kept in memory. If they would need more than a quarter of the memory that was available when the daemon started (`MemAvailable` in `/proc/meminfo`), the start fails. The limit is logged at startup. A flow with 65536 frames of 1522 bytes takes about 100 MB
+- The frames of all running flows are kept in memory. If they would need more than a quarter of the memory that was available when the daemon started (`MemAvailable` in `/proc/meminfo`), the start fails. The limit is logged at startup. Each frame counts with its full length, although less is kept of it: a flow with 65536 frames of 1522 bytes counts as about 100 MB
 - If a flow cannot be built (for example, its `size` is too small for its headers), the start fails and running flows and flow metrics are left as they were
 - A flow whose `rate` is a `percentage`, or whose `inter_burst_gap` is in `bytes`, uses the link speed that its Tx port has at the start, so the start fails while the link is down. The link may take a few seconds to come up after a port is added. A later change of the speed does not affect a running flow, unless its `rate` is [updated](#change-some-flows), which leaves the gap as it is
 
@@ -346,7 +346,7 @@ Optional settings of ports. A port can be listed in only one entry.
 - mtu: from 64 to 14000 (default: 1500). It limits the `size` of the flows a port sends. Longer frames than that may not be received either, so set it on the receiving port too. Adding the port fails if the NIC does not accept the value
 - Other settings are ignored with a warning, except `promiscuous`: `true`, which is always the case
 
-A large MTU needs more hugepage memory, because each buffer of the port and of its capture holds a whole frame: about 55 MB for an MTU of 9000 with the default `rxd` and 8 lcores, and about 75 MB more while capturing.
+A large MTU needs more hugepage memory, because each buffer of the port and of its capture holds a whole frame: about 65 MB for an MTU of 9000 with the default `rxd` and 8 lcores, and about 75 MB more while capturing.
 
 With some NICs, such as those using mlx5, the MTU is a setting of the kernel's network interface. While a port exists, that interface has the MTU of the port, also if it is the default. pktflow restores the previous value when the port is removed or the daemon exits, also on a [shutdown signal](oneshot-config.md#command-line), but not if it crashes or another signal, such as SIGKILL, ends it. Linux removes the IPv6 addresses of an interface with an MTU below 1280, and the IPv4 ones below 68; restoring the MTU does not bring back addresses that were set by hand. Use a smaller MTU only on an interface the host does not need.
 
