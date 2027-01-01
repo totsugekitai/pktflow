@@ -34,10 +34,7 @@ int dpdk_port_configure(
         const uint16_t mtu);
 int dpdk_port_start(dpdk_port_t *p);
 int dpdk_port_stop(dpdk_port_t *p);
-int dpdk_port_get_link(
-        const dpdk_port_t *p,
-        int *link_up,
-        uint32_t *link_speed);
+int dpdk_port_get_link(uint16_t port_id, int *link_up, uint32_t *link_speed);
 int dpdk_port_set_link(dpdk_port_t *p, int up);
 int dpdk_port_wait_linkup(dpdk_port_t *p);
 int dpdk_port_get_mtu(const dpdk_port_t *p, uint16_t *mtu);

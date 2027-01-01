@@ -133,12 +133,9 @@ int dpdk_port_get_stats(const dpdk_port_t *p, dpdk_port_stats_t *out) {
         return 0;
 }
 
-int dpdk_port_get_link(
-        const dpdk_port_t *p,
-        int *link_up,
-        uint32_t *link_speed) {
+int dpdk_port_get_link(uint16_t port_id, int *link_up, uint32_t *link_speed) {
         struct rte_eth_link link;
-        const int ret = rte_eth_link_get_nowait(p->port_id, &link);
+        const int ret = rte_eth_link_get_nowait(port_id, &link);
         if (ret < 0) {
                 return ret;
         }

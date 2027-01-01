@@ -39,7 +39,7 @@ The daemon loop executes commands one at a time, which keeps every control call 
 
 ## Shared state
 
-- A port is an `Arc<RwLock<Port>>`. Sending and receiving both take the write lock for one burst, so the Tx and Rx workers of the same port take turns.
+- A port is an `Arc<RwLock<Port>>`. Sending and receiving both take the write lock for one burst, so the Tx and Rx workers of the same port take turns. The daemon loop reads the status and the speed of the link through `PortLink`, which does not take this lock: the driver can take milliseconds to answer, and frames would be lost if Rx had to wait for it.
 - Workers are stopped through a `StopFlag`, which they check between bursts. The [shutdown signals](../specs/oneshot-config.md#command-line) set a process-wide flag that Tx and Rx workers and the daemon loop also check.
 - The flows of a running Tx worker are controlled through a `PatternQueue`. The daemon loop stops, pauses, resumes, changes, and adds flows while it holds the lock of the queue, so that the worker sees all changes of one request at once. It then sets a flag, which the worker checks between bursts. Only when the flag is set, or when it is done with a flow, does the worker take the lock and choose the flow to send again. It is not restarted, and it keeps the position of every flow. While it is not on a flow, the pacer of that flow accrues no credit.
 - The worker holds the lock of a flow's frames while it is on that flow. To stop a flow, the daemon loop takes that lock to wait until the worker has left the flow, then frees the frames, which no longer count toward the memory limit.

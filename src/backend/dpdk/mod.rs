@@ -30,6 +30,7 @@ mod ffi {
 use context::{AllInited, Context};
 pub use lcore::Lcore;
 use lcore::check_lcore_ids;
+pub use port::PortLink;
 use runtime::Runtime;
 
 pub struct DpdkBackend {
@@ -67,9 +68,14 @@ impl DpdkBackend {
     }
 
     /// Configures and registers a device at runtime. The device must have
-    /// been bound to a DPDK driver before the EAL was initialized.
-    pub fn add_port(&mut self, cfg: &PortConfig) -> Result<Arc<RwLock<port::Port>>> {
-        self.ctx.add_port(cfg)
+    /// been bound to a DPDK driver before the EAL was initialized. Returns
+    /// the port, and the handle that reads its link without the lock of the
+    /// port.
+    pub fn add_port(&mut self, cfg: &PortConfig) -> Result<(Arc<RwLock<port::Port>>, PortLink)> {
+        let port = self.ctx.add_port(cfg)?;
+        // No worker has the port yet, so the lock is free.
+        let link = port.read().unwrap().link();
+        Ok((port, link))
     }
 
     /// Unregisters a port added with [`DpdkBackend::add_port`]. No worker

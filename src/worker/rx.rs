@@ -117,14 +117,6 @@ mod tests {
             bail!("not used")
         }
 
-        fn link_up(&self) -> Result<bool> {
-            bail!("not used")
-        }
-
-        fn link_speed(&self) -> Result<Option<u32>> {
-            bail!("not used")
-        }
-
         fn set_link(&mut self, _up: bool) -> Result<()> {
             bail!("not used")
         }
@@ -236,12 +228,6 @@ mod tests {
         }
         fn wait_linkup(&self) -> Result<()> {
             self.port.wait_linkup()
-        }
-        fn link_up(&self) -> Result<bool> {
-            self.port.link_up()
-        }
-        fn link_speed(&self) -> Result<Option<u32>> {
-            self.port.link_speed()
         }
         fn set_link(&mut self, up: bool) -> Result<()> {
             self.port.set_link(up)
