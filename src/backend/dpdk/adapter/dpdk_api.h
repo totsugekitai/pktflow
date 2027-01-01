@@ -66,11 +66,10 @@ int dpdk_port_get_mtu(const dpdk_port_t *p, uint16_t *mtu);
 int dpdk_port_set_mtu(dpdk_port_t *p, uint16_t mtu);
 // Reads the link status without waiting for negotiation; *link_up is
 // set to 1 when the link is up, 0 otherwise. *link_speed is the speed in
-// Mbit/s as the driver reports it, RTE_ETH_SPEED_NUM_* included.
-int dpdk_port_get_link(
-        const dpdk_port_t *p,
-        int *link_up,
-        uint32_t *link_speed);
+// Mbit/s as the driver reports it, RTE_ETH_SPEED_NUM_* included. Takes the
+// port id instead of the handle, so that it can be called without access to
+// the handle. Returns -ENODEV if there is no port with that id.
+int dpdk_port_get_link(uint16_t port_id, int *link_up, uint32_t *link_speed);
 // Forces the link administratively up or down (up != 0 means up).
 // Not every PHY/driver supports this; unsupported returns a negative
 // DPDK errno.

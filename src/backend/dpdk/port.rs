@@ -23,6 +23,42 @@ const BURST_SIZE: usize = 16;
 /// before the queue is considered stuck (link down, ...).
 const TX_STALL_LIMIT: u32 = 10_000;
 
+/// The link of one port, read by its DPDK port id alone.
+///
+/// It exists so that the link can be read without the lock of the [`Port`]:
+/// the driver may take milliseconds to answer, and the workers take that lock
+/// for every burst. Reading it this way neither delays them nor waits for them.
+///
+/// Once the port is removed, DPDK finds the id unused and reading fails. A
+/// port added later can get the same id, so the handle must not be kept longer
+/// than its port.
+pub struct PortLink {
+    port_id: u16,
+}
+
+impl PortLink {
+    /// Reads the current link status without waiting for negotiation.
+    pub fn up(&self) -> Result<bool> {
+        Ok(self.read()?.0)
+    }
+
+    /// The speed of the link in Mbit/s, `None` if the link is down or the
+    /// driver does not know it. Does not wait either.
+    pub fn speed(&self) -> Result<Option<u32>> {
+        let (up, speed) = self.read()?;
+        Ok(known_link_speed(up, speed))
+    }
+
+    /// Whether the link is up, and its speed in Mbit/s as the driver reports
+    /// it.
+    fn read(&self) -> Result<(bool, u32)> {
+        let mut up = 0;
+        let mut speed = 0;
+        let ret = unsafe { ffi::dpdk_port_get_link(self.port_id, &mut up, &mut speed) };
+        check_link(ret, up, speed)
+    }
+}
+
 pub struct Port {
     ptr: NonNull<ffi::dpdk_port_t>,
     pool: Arc<Mutex<Mempool>>,
@@ -69,16 +105,9 @@ impl Port {
         self.detach_on_drop = true;
     }
 
-    /// Whether the link is up, and its speed in Mbit/s as the driver reports
-    /// it, without waiting for negotiation.
-    fn link(&self) -> Result<(bool, u32)> {
-        let mut up = 0;
-        let mut speed = 0;
-        let ret = unsafe { ffi::dpdk_port_get_link(self.ptr.as_ptr(), &mut up, &mut speed) };
-        if ret < 0 {
-            return Err(Error::msg(format!("Failed to read link status ({ret})")));
-        }
-        Ok((up != 0, speed))
+    /// A handle that reads the link of this port without access to it.
+    pub(super) fn link(&self) -> PortLink {
+        PortLink { port_id: self.id() }
     }
 
     fn send_burst<const N: usize>(&mut self, burst: &mut MbufBurst<N>) -> Result<()> {
@@ -119,15 +148,6 @@ impl backend::Port for Port {
             return Err(Error::msg("Port link up timed out"));
         }
         Ok(())
-    }
-
-    fn link_up(&self) -> Result<bool> {
-        Ok(self.link()?.0)
-    }
-
-    fn link_speed(&self) -> Result<Option<u32>> {
-        let (up, speed) = self.link()?;
-        Ok(known_link_speed(up, speed))
     }
 
     fn set_link(&mut self, up: bool) -> Result<()> {
@@ -244,6 +264,15 @@ fn check_configure(ret: i32, nb_rxqs: u16, nb_txqs: u16, mtu: u16) -> Result<()>
         )));
     }
     Ok(())
+}
+
+/// Judges the return value of `dpdk_port_get_link`, and gives whether the link
+/// is up, and its speed in Mbit/s, from what it wrote.
+fn check_link(ret: i32, up: i32, speed: u32) -> Result<(bool, u32)> {
+    if ret < 0 {
+        return Err(Error::msg(format!("Failed to read link status ({ret})")));
+    }
+    Ok((up != 0, speed))
 }
 
 /// The speed of a link in Mbit/s, if it is known.
@@ -395,6 +424,24 @@ mod tests {
             err.to_string(),
             "Failed to configure port with 2000 rx and 1 tx queues and an MTU of 9000 (-22)"
         );
+    }
+
+    #[test]
+    fn check_link_gives_the_status_and_speed_dpdk_wrote() {
+        assert_eq!(check_link(0, 1, 100_000).unwrap(), (true, 100_000));
+        assert_eq!(check_link(0, 0, 0).unwrap(), (false, 0));
+        // The status is not derived from the speed, nor the other way round.
+        assert_eq!(check_link(0, 1, 0).unwrap(), (true, 0));
+        assert_eq!(check_link(0, 0, 100_000).unwrap(), (false, 100_000));
+    }
+
+    #[test]
+    fn check_link_reports_the_dpdk_error() {
+        // -ENODEV. What is in `up` does not matter then.
+        for up in [0, 1] {
+            let err = check_link(-19, up, 0).expect_err("a failure was accepted");
+            assert_eq!(err.to_string(), "Failed to read link status (-19)");
+        }
     }
 
     #[test]

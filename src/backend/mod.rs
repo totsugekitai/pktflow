@@ -55,12 +55,6 @@ pub struct PortStats {
 pub trait Port: Send + Sync {
     fn start(&mut self) -> Result<()>;
     fn wait_linkup(&self) -> Result<()>;
-    /// Reads the current link status without waiting for negotiation.
-    /// Safe to call from any thread while workers are polling the port.
-    fn link_up(&self) -> Result<bool>;
-    /// The speed of the link in Mbit/s, `None` if the link is down or the
-    /// driver does not know it. Does not wait either.
-    fn link_speed(&self) -> Result<Option<u32>>;
     /// Forces the link administratively up or down. Not every PHY/driver
     /// supports this. While it is down the port neither sends nor delivers
     /// frames, even where the driver would keep passing them; a new port is

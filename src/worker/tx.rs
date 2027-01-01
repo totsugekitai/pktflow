@@ -890,12 +890,6 @@ mod tests {
         fn wait_linkup(&self) -> Result<()> {
             unimplemented!()
         }
-        fn link_up(&self) -> Result<bool> {
-            unimplemented!()
-        }
-        fn link_speed(&self) -> Result<Option<u32>> {
-            unimplemented!()
-        }
         fn set_link(&mut self, _up: bool) -> Result<()> {
             unimplemented!()
         }

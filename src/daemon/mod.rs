@@ -38,7 +38,7 @@ use tracing::{error, info, warn};
 use crate::{
     backend::{
         Backend, CaptureSettings, Port as _, Worker,
-        dpdk::{DpdkBackend, Lcore},
+        dpdk::{DpdkBackend, Lcore, PortLink},
     },
     capture_file,
     capture_format::CaptureFormat,
@@ -156,6 +156,8 @@ struct PcapTask {
 
 struct PortEntry {
     port: Arc<RwLock<DpdkPort>>,
+    /// Reads the link of `port` without its lock.
+    link: PortLink,
     location: PortConfig,
     /// Always running from the moment the port is added until it is
     /// removed from the config.
@@ -299,12 +301,12 @@ fn running_flows(ports: &HashMap<String, PortEntry>) -> RunningFlows<'_> {
         .collect()
 }
 
-/// The link speed of the port `name`, as [`crate::backend::Port::link_speed`].
+/// The link speed of the port `name`, as [`PortLink::speed`].
 fn link_speed(ports: &HashMap<String, PortEntry>, name: &str) -> Result<Option<u32>> {
     let entry = ports
         .get(name)
         .with_context(|| format!("no port {name:?}"))?;
-    entry.port.read().unwrap().link_speed()
+    entry.link.speed()
 }
 
 /// The name of the capture file number `seq` of the port `port`.
@@ -470,7 +472,7 @@ impl DpdkPortOps<'_> {
     /// device is removed from the backend again.
     fn bring_up(&mut self, name: &str, saved: SavedPort) -> Result<()> {
         let pci = saved.location.pci().clone();
-        let port = self.backend.add_port(&saved.location)?;
+        let (port, link) = self.backend.add_port(&saved.location)?;
         let up = port.write().unwrap().start();
         if let Err(e) = up {
             drop(port);
@@ -497,6 +499,7 @@ impl DpdkPortOps<'_> {
             name.to_string(),
             PortEntry {
                 port,
+                link,
                 location: saved.location,
                 rx: Task {
                     handle,
@@ -1078,7 +1081,8 @@ impl Daemon {
                 for name in names {
                     let entry = &self.ports[&name];
                     let snap = entry.counters.snapshot();
-                    let link = entry.port.read().unwrap().link_up().unwrap_or(false);
+                    // A link that cannot be read is reported as down.
+                    let link = entry.link.up().unwrap_or(false);
                     let r = self.port_rates.rates(
                         &name,
                         [snap.tx_frames, snap.rx_frames, snap.tx_bytes, snap.rx_bytes],
