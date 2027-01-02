@@ -1,9 +1,10 @@
 //! Decisions about flows that depend on what is currently transmitting, and
 //! the resolution of requested names (used for ports too). Nothing here
 //! touches DPDK. The planning functions only decide, while [`WorkerFlows`] is
-//! the part of a Tx task that pauses, resumes, adds, updates and stops single
-//! flows, and may block until the worker leaves the stopped or updated ones.
-//! [`resume_workers`] applies a resume to several of them.
+//! the part of a Tx task that starts, pauses, resumes, updates and stops single
+//! flows, and may block until the worker leaves the stopped, replaced or
+//! updated ones. [`apply_to_workers`] applies a start or a resume to several of
+//! them.
 //!
 //! For the Rx side, [`rx_tables`] says what each port has to count,
 //! [`stale_counters`] which counters no longer fit their flow, and [`loss`] what
@@ -23,7 +24,7 @@ use crate::{
     worker::{
         rx_flows::{FlowTable, RxFlows},
         stats::PortCounters,
-        tx::{PatternHandle, PatternQueue, PatternUpdate, SignaledStop, TxPattern},
+        tx::{PatternHandle, PatternQueue, PatternUpdate, QueueChange, SignaledStop, TxPattern},
     },
 };
 
@@ -105,18 +106,32 @@ impl WorkerFlows {
             .filter(|(_, handle)| change.resume(handle))
             .map(|(name, _)| name.clone())
             .collect();
-        if let Some(mut added) = added {
-            let handles: Vec<PatternHandle> =
-                added.patterns.iter().map(TxPattern::handle).collect();
-            if let Err(patterns) = change.add(std::mem::take(&mut added.patterns)) {
-                added.patterns = patterns;
-                return Err(added);
-            }
-            changed.extend_from_slice(&added.flow_names);
-            self.names.append(&mut added.flow_names);
+        if let Some(added) = added {
+            let (mut names, handles) = add_to(&mut change, added)?;
+            changed.extend_from_slice(&names);
+            self.names.append(&mut names);
             self.handles.extend(handles);
         }
         Ok(changed)
+    }
+
+    /// Gives the worker the flows `started`, last, and stops its patterns of
+    /// those it already has, all at once; then waits until it has left these
+    /// and frees them. Returns the names of the started flows.
+    ///
+    /// If the worker has ended, nothing changes, and `started` is handed back.
+    pub fn start(&mut self, started: PortStart) -> Result<Vec<String>, PortStart> {
+        // Cloned, as the change has to live while `remove` borrows all of `self`.
+        let queue = self.queue();
+        let mut change = queue.change();
+        // Added first: on an ended worker, nothing may be stopped.
+        let (names, handles) = add_to(&mut change, started)?;
+        // One change: a worker without other flows would end in between two.
+        let replaced = self.remove(&names);
+        self.names.extend_from_slice(&names);
+        self.handles.extend(handles);
+        stop_and_free(change, &replaced);
+        Ok(names)
     }
 
     /// Changes what the flows named in `updates` send, all at once, without
@@ -145,26 +160,62 @@ impl WorkerFlows {
 
     /// Stops the flows `names` and removes them. Other names are ignored.
     pub fn stop(&mut self, names: &[String]) {
-        let (stopped, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.names)
+        let stopped = self.remove(names);
+        stop_and_free(self.queue.change(), &stopped);
+    }
+
+    /// Removes the flows `names`, and returns the handles of their patterns,
+    /// which go on being sent until they are stopped.
+    fn remove(&mut self, names: &[String]) -> Vec<PatternHandle> {
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.names)
             .into_iter()
             .zip(std::mem::take(&mut self.handles))
             .partition(|(name, _)| names.contains(name));
         (self.names, self.handles) = kept.into_iter().unzip();
-        // All are signaled before any is waited for, or the worker could leave
-        // one and send some of the next, which is being stopped too.
-        let mut change = self.queue.change();
-        let signaled: Vec<SignaledStop> = stopped
-            .iter()
-            .map(|(_, handle)| change.stop(handle))
-            .collect();
-        // The worker waits for the lock once it has left a stopped pattern.
-        drop(change);
-        signaled.into_iter().for_each(SignaledStop::wait_and_free);
+        removed.into_iter().map(|(_, handle)| handle).collect()
     }
 }
 
-/// What [`resume_workers`] did.
-pub struct Resumed {
+/// Stops the patterns of `handles` as the last step of `change`, then waits
+/// until the worker has left them and frees them.
+fn stop_and_free(mut change: QueueChange, handles: &[PatternHandle]) {
+    // All are signaled before any is waited for, or the worker could leave one
+    // and send some of the next, which is being stopped too.
+    let signaled: Vec<SignaledStop> = handles.iter().map(|handle| change.stop(handle)).collect();
+    // The worker waits for the lock once it has left a stopped pattern.
+    drop(change);
+    signaled.into_iter().for_each(SignaledStop::wait_and_free);
+}
+
+/// Gives the worker of `change` the patterns of `added`, and returns the names
+/// of their flows with the handles of the patterns. Hands `added` back whole if
+/// the worker has ended.
+fn add_to(
+    change: &mut QueueChange,
+    mut added: PortStart,
+) -> Result<(Vec<String>, Vec<PatternHandle>), PortStart> {
+    let handles = added.patterns.iter().map(TxPattern::handle).collect();
+    match change.add(std::mem::take(&mut added.patterns)) {
+        Ok(()) => Ok((added.flow_names, handles)),
+        Err(patterns) => {
+            added.patterns = patterns;
+            Err(added)
+        }
+    }
+}
+
+/// How [`apply_to_workers`] gives workers the flows of a plan, which the plan
+/// says itself.
+#[derive(Debug)]
+pub enum Operation {
+    /// See [`WorkerFlows::start`].
+    Start,
+    /// Also unpauses these flows. See [`WorkerFlows::resume`].
+    Resume(Vec<String>),
+}
+
+/// What [`apply_to_workers`] did.
+pub struct Applied {
     /// The ports with the flows that were changed; ports without any are left
     /// out.
     pub changed: Vec<(String, Vec<String>)>,
@@ -172,16 +223,16 @@ pub struct Resumed {
     pub restarts: Vec<PortStart>,
 }
 
-/// Resumes the `target` flows in `workers` (by port name), gives each the
+/// Applies a start or a resume to `workers` (by port name), gives each the
 /// addition of its port from `adds` and registers the new counters of the
 /// additions taken in `flow_counters`. Those of the returned ones are left to
 /// whoever starts their workers, which can fail.
-pub fn resume_workers<'a>(
+pub fn apply_to_workers<'a>(
     workers: impl IntoIterator<Item = (&'a str, &'a mut WorkerFlows)>,
     adds: Vec<PortStart>,
-    target: &[String],
+    operation: &Operation,
     flow_counters: &mut HashMap<String, FlowCounters>,
-) -> Resumed {
+) -> Applied {
     let mut adds: BTreeMap<String, PortStart> = adds
         .into_iter()
         .map(|add| (add.port.clone(), add))
@@ -191,7 +242,11 @@ pub fn resume_workers<'a>(
     for (port, worker) in workers {
         let add = adds.remove(port);
         let new_counters = add.as_ref().map(|a| a.new_counters.clone());
-        match worker.resume(target, add) {
+        let taken = match operation {
+            Operation::Start => add.map_or_else(|| Ok(Vec::new()), |add| worker.start(add)),
+            Operation::Resume(target) => worker.resume(target, add),
+        };
+        match taken {
             Ok(flows) => {
                 flow_counters.extend(new_counters.into_iter().flatten());
                 if !flows.is_empty() {
@@ -202,15 +257,7 @@ pub fn resume_workers<'a>(
         }
     }
     restarts.extend(adds.into_values());
-    Resumed { changed, restarts }
-}
-
-/// The names of the paused flows of all `workers`.
-pub fn paused_flows<'a>(workers: impl IntoIterator<Item = &'a WorkerFlows>) -> HashSet<&'a str> {
-    workers
-        .into_iter()
-        .flat_map(WorkerFlows::paused_names)
-        .collect()
+    Applied { changed, restarts }
 }
 
 /// Resolves the names of a request against the `existing` ones: an empty
@@ -410,8 +457,8 @@ fn read_link_speed(
     })
 }
 
-/// The flows to give to the Tx worker of one port, be it a new one or, on a
-/// resume, the running one.
+/// The flows to give to the Tx worker of one port, be it a new one or the
+/// running one.
 pub struct PortStart {
     pub port: String,
     /// The names of the flows, in the order of `patterns`.
@@ -420,16 +467,6 @@ pub struct PortStart {
     /// Flows that start counting from zero, with the counters their
     /// patterns update.
     pub new_counters: Vec<(String, FlowCounters)>,
-}
-
-/// The counters that are new with `starts`, by flow name.
-pub fn new_counters<'a>(
-    starts: impl IntoIterator<Item = &'a PortStart>,
-) -> Vec<(String, FlowCounters)> {
-    starts
-        .into_iter()
-        .flat_map(|start| start.new_counters.iter().cloned())
-        .collect()
 }
 
 /// What planning flows needs to know beyond them.
@@ -443,51 +480,60 @@ pub struct Resources<'a> {
     pub signatures: &'a SignatureSource,
 }
 
-/// Plans the Tx workers, in port name order, that transmit the `target`
-/// flows in addition to the ones already running on the same ports. Fails,
-/// before expanding any flow, if the frame tables of all flows then running
-/// on any port would count for more than `limit` bytes, or if the worker of a
-/// port would be restarted without one of its flows in `paused` (the paused
-/// flows of all ports).
+/// The patterns that a start or a resume has to give to Tx workers, and how,
+/// which says what it changes of the flows already in them.
+pub struct TxPlan {
+    /// Tx workers to start on ports that have none.
+    pub starts: Vec<PortStart>,
+    /// Flows to add to the Tx workers of ports that have one.
+    pub adds: Vec<PortStart>,
+    /// How [`apply_to_workers`] has to give `adds` to the workers.
+    pub operation: Operation,
+}
+
+impl TxPlan {
+    /// The counters that are new with the plan, by flow name.
+    pub fn new_counters(&self) -> Vec<(String, FlowCounters)> {
+        self.starts
+            .iter()
+            .chain(&self.adds)
+            .flat_map(|start| start.new_counters.iter().cloned())
+            .collect()
+    }
+}
+
+/// Plans a start of the `target` flows, each from its beginning with new
+/// counters and a new signature. The other flows of their ports are not
+/// planned, as their workers go on with them. Fails, before expanding any flow,
+/// if the frame tables of all flows then running on any port would count for
+/// more than `table_bytes`.
 pub fn plan_start(
     target: &[String],
     running: &RunningFlows,
     flows: &HashMap<String, model::Flow>,
-    counters: &HashMap<String, FlowCounters>,
     resources: &Resources,
-    paused: &HashSet<&str>,
-) -> Result<Vec<PortStart>> {
+) -> Result<TxPlan> {
     plan_workers(
         target,
         running,
         flows,
-        counters,
+        &HashMap::new(),
         resources,
-        paused,
         Operation::Start,
     )
 }
 
-/// What flows are being planned for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Operation {
-    /// The worker of a port is restarted with its running flows and the
-    /// started ones, which count from zero.
-    Start,
-    /// Only the started flows are planned, counting on.
-    Resume,
-}
-
-/// [`plan_start`], for either operation.
+/// Plans the `target` flows, in port name order, for [`plan_start`] and
+/// [`plan_resume`]. A flow with `counters` goes on in them, any other gets new
+/// ones.
 fn plan_workers(
     target: &[String],
     running: &RunningFlows,
     flows: &HashMap<String, model::Flow>,
     counters: &HashMap<String, FlowCounters>,
     resources: &Resources,
-    paused: &HashSet<&str>,
     operation: Operation,
-) -> Result<Vec<PortStart>> {
+) -> Result<TxPlan> {
     // The Tx worker sends its flows one after another, so keep the order of
     // the request (first occurrence of each name).
     let mut started: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
@@ -506,41 +552,23 @@ fn plan_workers(
             port_flows.push(name);
         }
     }
-    check_paused_flows(started.keys().copied(), target, running, paused)?;
-    started
+    let plans = started
         .into_iter()
         .map(|(port, started)| {
-            plan_port(
-                port, &started, running, &parsed, counters, resources, operation,
-            )
+            ensure!(running.contains_key(port), "no port {port:?}");
+            plan_port(port, &started, &parsed, counters, resources)
         })
-        .collect()
-}
-
-/// The flows a resume has to start, beside unpausing the ones in a worker.
-pub struct ResumePlan {
-    /// Tx workers to start on ports that have none.
-    pub starts: Vec<PortStart>,
-    /// Flows to add to the Tx workers of ports that have one.
-    pub adds: Vec<PortStart>,
-}
-
-/// A plan that gives flows new counters.
-pub trait NewCounters {
-    /// The counters that are new with the plan, by flow name.
-    fn new_counters(&self) -> Vec<(String, FlowCounters)>;
-}
-
-impl NewCounters for Vec<PortStart> {
-    fn new_counters(&self) -> Vec<(String, FlowCounters)> {
-        new_counters(self)
-    }
-}
-
-impl NewCounters for ResumePlan {
-    fn new_counters(&self) -> Vec<(String, FlowCounters)> {
-        new_counters(self.starts.iter().chain(&self.adds))
-    }
+        .collect::<Result<Vec<_>>>()?;
+    let (adds, starts) = plans.into_iter().partition(|plan| {
+        running
+            .get(plan.port.as_str())
+            .is_some_and(|flows| !flows.is_empty())
+    });
+    Ok(TxPlan {
+        starts,
+        adds,
+        operation,
+    })
 }
 
 /// Plans a resume of the `target` flows. Those not in a Tx worker start from
@@ -553,52 +581,21 @@ pub fn plan_resume(
     flows: &HashMap<String, model::Flow>,
     counters: &HashMap<String, FlowCounters>,
     resources: &Resources,
-) -> Result<ResumePlan> {
+) -> Result<TxPlan> {
     let stopped: Vec<String> = target
         .iter()
         .filter(|&n| !running.values().any(|flows| flows.contains(n)))
         .cloned()
         .collect();
-    let (adds, starts) = plan_workers(
+    plan_workers(
         &stopped,
         running,
         flows,
         counters,
         resources,
-        // A resume restarts no worker.
-        &HashSet::new(),
-        Operation::Resume,
-    )?
-    .into_iter()
-    .partition(|plan| {
-        running
-            .get(plan.port.as_str())
-            .is_some_and(|flows| !flows.is_empty())
-    });
-    Ok(ResumePlan { starts, adds })
-}
-
-/// Rejects a start on `ports` that would restart a Tx worker without one of
-/// its paused flows.
-fn check_paused_flows<'a>(
-    ports: impl Iterator<Item = &'a str>,
-    target: &[String],
-    running: &RunningFlows,
-    paused: &HashSet<&str>,
-) -> Result<()> {
-    for port in ports {
-        let flows = running.get(port).copied().unwrap_or_default();
-        if let Some(name) = flows
-            .iter()
-            .find(|n| paused.contains(n.as_str()) && !target.contains(n))
-        {
-            bail!(
-                "port {port:?}: flow {name:?} is paused and not in the request; resume or \
-                 stop the paused flows first, or start them all together"
-            );
-        }
-    }
-    Ok(())
+        // All of them: those in a worker are unpaused through this.
+        Operation::Resume(target.to_vec()),
+    )
 }
 
 /// What each port has to count, by port name: the flows of `counters` that
@@ -700,28 +697,16 @@ fn check_table_size(flows: &BTreeMap<&str, FlowConfig>, limit: u64) -> Result<()
 fn plan_port(
     port: &str,
     started: &[&String],
-    running: &RunningFlows,
     parsed: &BTreeMap<&str, FlowConfig>,
     counters: &HashMap<String, FlowCounters>,
     resources: &Resources,
-    operation: Operation,
 ) -> Result<PortStart> {
-    let running_flows = running
-        .get(port)
-        .with_context(|| format!("no port {port:?}"))?;
-    let flow_names: Vec<String> = running_flows
-        .iter()
-        .filter(|n| operation == Operation::Start && !started.contains(n))
-        .chain(started.iter().copied())
-        .cloned()
-        .collect();
+    let flow_names: Vec<String> = started.iter().copied().cloned().collect();
     let mut patterns = Vec::with_capacity(flow_names.len());
     let mut new_counters = Vec::new();
     for name in &flow_names {
-        let reset = operation == Operation::Start && started.contains(&name);
-        let kept = counters.get(name).filter(|_| !reset);
         let flow = &parsed[name.as_str()];
-        let flow_counters = match kept {
+        let flow_counters = match counters.get(name) {
             Some(c) => c.clone(),
             None => {
                 let fresh = FlowCounters {
@@ -1170,6 +1155,15 @@ mod tests {
         }
     }
 
+    /// Whether each pattern has been signaled to stop, and the frames it still
+    /// has.
+    fn states(handles: &[PatternHandle]) -> Vec<(bool, usize)> {
+        handles
+            .iter()
+            .map(|h| (h.is_signaled(), h.frame_count()))
+            .collect()
+    }
+
     /// The addition of the flows `list` to port p1, with the handles of their
     /// patterns.
     fn addition(list: &[&str]) -> (PortStart, Vec<PatternHandle>) {
@@ -1220,10 +1214,10 @@ mod tests {
             .map(|(_, c)| c.counters.clone())
             .collect();
 
-        let resumed = resume_workers(
+        let resumed = apply_to_workers(
             [("p1", &mut worker_flows)],
             vec![add],
-            &names(&["e", "d"]),
+            &Operation::Resume(names(&["e", "d"])),
             &mut flow_counters,
         );
 
@@ -1247,10 +1241,10 @@ mod tests {
         let add = counted_addition("p1", &["e", "d"]);
         let handles: Vec<PatternHandle> = add.patterns.iter().map(TxPattern::handle).collect();
 
-        let resumed = resume_workers(
+        let resumed = apply_to_workers(
             [("p1", &mut worker_flows)],
             vec![add],
-            &names(&["e", "d"]),
+            &Operation::Resume(names(&["e", "d"])),
             &mut flow_counters,
         );
 
@@ -1278,7 +1272,7 @@ mod tests {
         p3.pause(&names(&["a", "b"]));
         let mut flow_counters = HashMap::new();
 
-        let resumed = resume_workers(
+        let resumed = apply_to_workers(
             [
                 ("p1", &mut p1),
                 ("p2", &mut p2),
@@ -1290,7 +1284,7 @@ mod tests {
                 counted_addition("p1", &["d", "e"]),
             ],
             // p3 has no addition; its "a" is only resumed.
-            &names(&["d", "e", "f", "a"]),
+            &Operation::Resume(names(&["d", "e", "f", "a"])),
             &mut flow_counters,
         );
 
@@ -1316,14 +1310,14 @@ mod tests {
         let (mut p1, _) = abc();
         let mut flow_counters = HashMap::new();
 
-        let resumed = resume_workers(
+        let resumed = apply_to_workers(
             [("p1", &mut p1)],
             vec![
                 counted_addition("p3", &["f"]),
                 counted_addition("p1", &["d"]),
                 counted_addition("p2", &["e"]),
             ],
-            &names(&["d", "e", "f"]),
+            &Operation::Resume(names(&["d", "e", "f"])),
             &mut flow_counters,
         );
 
@@ -1339,45 +1333,133 @@ mod tests {
     }
 
     #[test]
-    fn the_paused_flows_of_all_workers_hold_back_a_start_without_them() {
-        let (mut p1, _) = abc();
-        let patterns = (0..2)
-            .map(|i| TxPattern::single(vec![i; 60], TxCount::Continuous, None))
+    fn a_start_gives_each_worker_its_flows_and_registers_the_counters_of_those_taken() {
+        let (mut p1, p1_handles) = abc();
+        let (mut p2, _) = abc();
+        let (mut ended, _) = abc();
+        ended.queue().close_as_the_worker();
+        let mut flow_counters = counters(&["a", "b", "c", "x"]);
+        let old: HashMap<String, Arc<PortCounters>> = flow_counters
+            .iter()
+            .map(|(name, c)| (name.clone(), c.counters.clone()))
             .collect();
-        let mut p2 = WorkerFlows::new(names(&["d", "e"]), patterns);
-        p1.pause(&names(&["a"]));
-        p2.pause(&names(&["e"]));
+        let adds = vec![
+            counted_addition("p3", &["b"]),
+            counted_addition("p2", &["c"]),
+            counted_addition("p1", &["d", "a"]),
+        ];
+        let new: HashMap<String, Arc<PortCounters>> = adds
+            .iter()
+            .flat_map(|add| &add.new_counters)
+            .map(|(name, c)| (name.clone(), c.counters.clone()))
+            .collect();
 
-        let paused = paused_flows([&p1, &p2]);
+        let applied = apply_to_workers(
+            [("p1", &mut p1), ("p2", &mut p2), ("p3", &mut ended)],
+            adds,
+            &Operation::Start,
+            &mut flow_counters,
+        );
 
-        assert_eq!(paused, HashSet::from(["a", "e"]));
-        let running = RunningFlows::from([("p1", p1.names()), ("p2", p2.names())]);
+        assert_eq!(p1.names(), names(&["b", "c", "d", "a"]));
+        assert_eq!(p2.names(), names(&["a", "b", "c"]));
+        assert_eq!(ended.names(), names(&["a", "b", "c"]));
+        assert_eq!(states(&p1_handles), [(true, 0), (false, 1), (false, 1)]);
+        assert_eq!(
+            applied.changed,
+            [
+                ("p1".to_string(), names(&["d", "a"])),
+                ("p2".to_string(), names(&["c"])),
+            ]
+        );
+        assert_eq!(
+            summary(&applied.restarts),
+            [("p3", names(&["b"]), names(&["b"]))]
+        );
+        assert_eq!(flow_counters.len(), 5);
+        for (name, expected) in [
+            ("a", &new["a"]),
+            ("b", &old["b"]),
+            ("c", &new["c"]),
+            ("d", &new["d"]),
+            ("x", &old["x"]),
+        ] {
+            assert!(
+                Arc::ptr_eq(&flow_counters[name].counters, expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_planned_start_of_a_running_flow_replaces_it_in_its_worker() {
+        let (mut worker_flows, handles) = abc();
+        let on_p1 = worker_flows.names().to_vec();
+        let running = RunningFlows::from([("p1", on_p1.as_slice())]);
         let current = flows(&[
             flow("a", "p1", 10),
             flow("b", "p1", 10),
             flow("c", "p1", 10),
-            flow("d", "p2", 10),
-            flow("e", "p2", 10),
         ]);
-        let start = |target: &[&str]| {
-            plan_start(
-                &names(target),
-                &running,
-                &current,
-                &HashMap::new(),
-                &limited(u64::MAX),
-                &paused,
-            )
-            .map(|_| ())
-        };
-        for (target, left_out) in [("b", "a"), ("d", "e")] {
-            let msg = start(&[target]).unwrap_err().to_string();
-            assert!(
-                msg.contains(&format!("flow {left_out:?} is paused")),
-                "{msg}"
-            );
-        }
-        start(&["a", "e"]).unwrap();
+        let target = names(&["a"]);
+        let plan = plan_start(&target, &running, &current, &limited(u64::MAX)).unwrap();
+        let added: Vec<PatternHandle> = plan.adds[0]
+            .patterns
+            .iter()
+            .map(TxPattern::handle)
+            .collect();
+
+        apply_to_workers(
+            [("p1", &mut worker_flows)],
+            plan.adds,
+            &plan.operation,
+            &mut HashMap::new(),
+        );
+
+        assert_eq!(worker_flows.names(), names(&["b", "c", "a"]));
+        assert_eq!(states(&handles), [(true, 0), (false, 1), (false, 1)]);
+        assert_eq!(states(&added), [(false, 1)]);
+    }
+
+    #[test]
+    fn a_planned_resume_unpauses_the_flow_in_the_worker_and_adds_the_stopped_one() {
+        let (mut worker_flows, handles) = abc();
+        worker_flows.pause(&names(&["a"]));
+        let on_p1 = worker_flows.names().to_vec();
+        let running = RunningFlows::from([("p1", on_p1.as_slice())]);
+        let current = flows(&[
+            flow("a", "p1", 10),
+            flow("b", "p1", 10),
+            flow("c", "p1", 10),
+            flow("d", "p1", 10),
+        ]);
+        let target = names(&["d", "a"]);
+        let plan = plan_resume(
+            &target,
+            &running,
+            &current,
+            &HashMap::new(),
+            &limited(u64::MAX),
+        )
+        .unwrap();
+        let added: Vec<PatternHandle> = plan.adds[0]
+            .patterns
+            .iter()
+            .map(TxPattern::handle)
+            .collect();
+
+        apply_to_workers(
+            [("p1", &mut worker_flows)],
+            plan.adds,
+            &plan.operation,
+            &mut HashMap::new(),
+        );
+
+        assert_eq!(worker_flows.names(), names(&["a", "b", "c", "d"]));
+        assert_eq!(paused(&worker_flows), names(&[]));
+        assert!(!handles[0].is_paused());
+        assert_eq!(states(&handles), [(false, 1), (false, 1), (false, 1)]);
+        assert_eq!(states(&added), [(false, 1)]);
     }
 
     #[test]
@@ -1400,6 +1482,87 @@ mod tests {
         assert_eq!(handles[0].frame_count(), 0);
         assert_eq!(handles[1].frame_count(), 1);
         assert_eq!(paused(&worker_flows), ["a", "d"]);
+    }
+
+    #[test]
+    fn started_flows_go_last_replacing_their_old_patterns_and_leaving_the_others() {
+        let (mut worker_flows, handles) = abc();
+        worker_flows.pause(&names(&["b"]));
+        let queue = worker_flows.queue();
+        let changes = queue.change_count();
+        let (add, added) = addition(&["d", "a"]);
+
+        let Ok(changed) = worker_flows.start(add) else {
+            panic!("the queue is open");
+        };
+
+        assert_eq!(queue.change_count(), changes + 1);
+        assert_eq!(changed, names(&["d", "a"]));
+        assert_eq!(worker_flows.names(), names(&["b", "c", "d", "a"]));
+        assert_eq!(paused(&worker_flows), ["b"]);
+        assert_eq!(states(&handles), [(true, 0), (false, 1), (false, 1)]);
+        assert_eq!(states(&added), [(false, 1), (false, 1)]);
+        // Each name still goes with its own pattern.
+        worker_flows.pause(&names(&["c", "d"]));
+        assert!(handles[2].is_paused() && added[0].is_paused());
+        assert!(!added[1].is_paused());
+        worker_flows.stop(&names(&["a"]));
+        assert_eq!(states(&added), [(false, 1), (true, 0)]);
+    }
+
+    #[test]
+    fn starting_all_flows_of_a_worker_over_stops_every_old_pattern() {
+        let (mut worker_flows, handles) = abc();
+        let queue = worker_flows.queue();
+        let (add, added) = addition(&["c", "a", "b"]);
+
+        let Ok(changed) = worker_flows.start(add) else {
+            panic!("the queue is open");
+        };
+
+        assert_eq!(queue.change_count(), 1);
+        assert_eq!(changed, names(&["c", "a", "b"]));
+        assert_eq!(worker_flows.names(), names(&["c", "a", "b"]));
+        assert_eq!(states(&handles), [(true, 0), (true, 0), (true, 0)]);
+        assert_eq!(states(&added), [(false, 1), (false, 1), (false, 1)]);
+    }
+
+    #[test]
+    fn starting_a_paused_flow_replaces_it_by_one_that_is_not_paused() {
+        let (mut worker_flows, handles) = abc();
+        worker_flows.pause(&names(&["a"]));
+        let (add, added) = addition(&["a"]);
+
+        assert!(worker_flows.start(add).is_ok());
+
+        assert_eq!(worker_flows.names(), names(&["b", "c", "a"]));
+        assert_eq!(paused(&worker_flows), names(&[]));
+        assert!(!added[0].is_paused());
+        assert_eq!(states(&handles), [(true, 0), (false, 1), (false, 1)]);
+    }
+
+    #[test]
+    fn a_start_on_a_closed_queue_hands_the_flows_back_and_changes_nothing() {
+        let (mut worker_flows, handles) = abc();
+        worker_flows.pause(&names(&["a"]));
+        worker_flows.queue().close_as_the_worker();
+        // "a" is in the worker, "d" is not.
+        let (add, added) = addition(&["d", "a"]);
+
+        let Err(handed_back) = worker_flows.start(add) else {
+            panic!("the queue is closed");
+        };
+
+        assert_eq!(handed_back.port, "p1");
+        assert_eq!(handed_back.flow_names, names(&["d", "a"]));
+        assert_eq!(handed_back.patterns.len(), 2);
+        assert_eq!(states(&added), [(false, 1), (false, 1)]);
+        assert_eq!(worker_flows.names(), names(&["a", "b", "c"]));
+        assert_eq!(paused(&worker_flows), ["a"]);
+        assert_eq!(states(&handles), [(false, 1), (false, 1), (false, 1)]);
+        // Each name still goes with its own pattern.
+        worker_flows.stop(&names(&["a"]));
+        assert_eq!(states(&handles), [(true, 0), (false, 1), (false, 1)]);
     }
 
     #[test]
@@ -1477,6 +1640,27 @@ mod tests {
     }
 
     #[test]
+    fn the_queue_is_free_while_a_start_waits_for_an_old_pattern() {
+        let (mut worker_flows, handles) = abc();
+        let queue = worker_flows.queue();
+        // As a worker on the first pattern does, so that waiting for it blocks.
+        let on_a = handles[0].hold();
+        let (add, _) = addition(&["a"]);
+
+        let starting = std::thread::spawn(move || worker_flows.start(add).is_ok());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Free before the stop is signaled too, so that is waited for first.
+        while !(handles[0].is_signaled() && !queue.is_locked()) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let free = handles[0].is_signaled() && !queue.is_locked();
+        drop(on_a);
+
+        assert!(starting.join().unwrap(), "the queue is open");
+        assert!(free, "the queue stays locked while the start waits");
+    }
+
+    #[test]
     fn repeated_names_resolve_once_in_first_occurrence_order() {
         let existing = HashMap::from([("a".to_string(), ()), ("b".to_string(), ())]);
         for (requested, expected) in [
@@ -1532,18 +1716,9 @@ mod tests {
         let (f1, f2) = (sized("f1", "p2", 1000), sized("f2", "p1", 100));
         let needed = table_bytes(&f1) + table_bytes(&f2);
         let current = flows(&[f1, f2]);
-        let start = |limit| {
-            plan_start(
-                &names(&["f2"]),
-                &running,
-                &current,
-                &HashMap::new(),
-                &limited(limit),
-                &HashSet::new(),
-            )
-        };
+        let start = |limit| plan_start(&names(&["f2"]), &running, &current, &limited(limit));
 
-        assert_eq!(start(needed).unwrap().len(), 1);
+        assert_eq!(start(needed).unwrap().starts.len(), 1);
         let Err(err) = start(needed - 1) else {
             panic!("expected an error");
         };
@@ -1556,6 +1731,27 @@ mod tests {
     }
 
     #[test]
+    fn a_start_is_limited_together_with_the_running_flows_of_its_port() {
+        let on_p1 = names(&["f1", "f2"]);
+        let running = RunningFlows::from([("p1", on_p1.as_slice())]);
+        let (f1, f2) = (sized("f1", "p1", 1000), sized("f2", "p1", 100));
+        // f2, which is started over, counts once.
+        let needed = table_bytes(&f1) + table_bytes(&f2);
+        let current = flows(&[f1, f2]);
+        let start = |limit| plan_start(&names(&["f2"]), &running, &current, &limited(limit));
+
+        assert_eq!(start(needed).unwrap().adds.len(), 1);
+        let Err(err) = start(needed - 1) else {
+            panic!("expected an error");
+        };
+        assert!(
+            err.to_string()
+                .contains(&format!("limit of {} bytes", needed - 1)),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn the_limit_counts_a_restarted_flow_once() {
         let f1 = names(&["f1"]);
         let running = RunningFlows::from([("p1", f1.as_slice())]);
@@ -1563,15 +1759,7 @@ mod tests {
         let needed = table_bytes(&flow);
         let current = flows(&[flow]);
 
-        plan_start(
-            &f1,
-            &running,
-            &current,
-            &HashMap::new(),
-            &limited(needed),
-            &HashSet::new(),
-        )
-        .unwrap();
+        plan_start(&f1, &running, &current, &limited(needed)).unwrap();
     }
 
     #[test]
@@ -1586,14 +1774,7 @@ mod tests {
         let current = flows(&[bad]);
         let start = |limit| {
             let f1 = names(&["f1"]);
-            match plan_start(
-                &f1,
-                &running,
-                &current,
-                &HashMap::new(),
-                &limited(limit),
-                &HashSet::new(),
-            ) {
+            match plan_start(&f1, &running, &current, &limited(limit)) {
                 Ok(_) => panic!("expected an error"),
                 Err(e) => format!("{e:#}"),
             }
@@ -1628,14 +1809,7 @@ mod tests {
         ] {
             let current = flows(&[bad]);
             let f1 = names(&["f1"]);
-            let Err(err) = plan_start(
-                &f1,
-                &running,
-                &current,
-                &HashMap::new(),
-                &limited(u64::MAX),
-                &HashSet::new(),
-            ) else {
+            let Err(err) = plan_start(&f1, &running, &current, &limited(u64::MAX)) else {
                 panic!("{cause}: expected an error");
             };
             let msg = format!("{err:#}");
@@ -1747,6 +1921,45 @@ mod tests {
     }
 
     #[test]
+    fn a_start_plans_only_the_started_flows_adding_them_to_running_workers() {
+        let (on_p1, idle) = (names(&["z", "m"]), names(&[]));
+        let running = RunningFlows::from([("p1", on_p1.as_slice()), ("p2", idle.as_slice())]);
+        let current = flows(&[
+            received("a", "p1"),
+            received("m", "p1"),
+            received("z", "p1"),
+            received("c", "p2"),
+        ]);
+
+        let plan = plan_start(
+            &names(&["a", "z", "c"]),
+            &running,
+            &current,
+            &limited(u64::MAX),
+        )
+        .unwrap();
+
+        assert_eq!(
+            summary(&plan.adds),
+            [("p1", names(&["a", "z"]), names(&["a", "z"]))]
+        );
+        assert_eq!(
+            summary(&plan.starts),
+            [("p2", names(&["c"]), names(&["c"]))]
+        );
+        let (add, start) = (&plan.adds[0], &plan.starts[0]);
+        assert_eq!((add.patterns.len(), start.patterns.len()), (2, 1));
+        let mut signatures = HashSet::new();
+        for port in [add, start] {
+            for (name, fresh) in &port.new_counters {
+                assert_eq!(planned_signature(port, name), fresh.signature, "{name}");
+                assert!(signatures.insert(fresh.signature.unwrap()), "{name}");
+            }
+        }
+        assert_eq!(signatures.len(), 3);
+    }
+
+    #[test]
     fn starting_a_flow_joins_the_running_ones_of_its_port() {
         let f1 = names(&["f1"]);
         let idle = names(&[]);
@@ -1756,31 +1969,28 @@ mod tests {
             flow("f2", "p1", 10),
             flow("f3", "p2", 10),
         ]);
-        let old = counters(&["f1", "f2"]);
 
         let plan = plan_start(
             &names(&["f3", "f2"]),
             &running,
             &current,
-            &old,
             &limited(u64::MAX),
-            &HashSet::new(),
         )
         .unwrap();
 
         assert_eq!(
-            summary(&plan),
-            [
-                ("p1", names(&["f1", "f2"]), names(&["f2"])),
-                ("p2", names(&["f3"]), names(&["f3"])),
-            ]
+            summary(&plan.adds),
+            [("p1", names(&["f2"]), names(&["f2"]))]
         );
-        assert_eq!(plan[0].patterns.len(), 2);
-        assert_eq!(plan[1].patterns.len(), 1);
-        // f1 keeps counting where it was; f2 starts over.
-        assert_eq!(Arc::strong_count(&old["f1"].counters), 2);
-        assert_eq!(Arc::strong_count(&old["f2"].counters), 1);
-        assert_eq!(Arc::strong_count(&plan[0].new_counters[0].1.counters), 2);
+        assert_eq!(
+            summary(&plan.starts),
+            [("p2", names(&["f3"]), names(&["f3"]))]
+        );
+        assert_eq!(plan.adds[0].patterns.len(), 1);
+        assert_eq!(plan.starts[0].patterns.len(), 1);
+        for port in [&plan.adds[0], &plan.starts[0]] {
+            assert_eq!(Arc::strong_count(&port.new_counters[0].1.counters), 2);
+        }
     }
 
     #[test]
@@ -1793,14 +2003,17 @@ mod tests {
             &names(&["f1", "f1"]),
             &running,
             &current,
-            &counters(&["f1"]),
             &limited(u64::MAX),
-            &HashSet::new(),
         )
         .unwrap();
 
-        assert_eq!(summary(&plan), [("p1", names(&["f1"]), names(&["f1"]))]);
-        assert_eq!(plan[0].patterns.len(), 1);
+        assert!(plan.starts.is_empty());
+
+        assert_eq!(
+            summary(&plan.adds),
+            [("p1", names(&["f1"]), names(&["f1"]))]
+        );
+        assert_eq!(plan.adds[0].patterns.len(), 1);
     }
 
     #[test]
@@ -1810,9 +2023,7 @@ mod tests {
             &names(&["f1"]),
             &RunningFlows::new(),
             &current,
-            &HashMap::new(),
             &limited(u64::MAX),
-            &HashSet::new(),
         ) else {
             panic!("expected an error");
         };
@@ -1831,16 +2042,13 @@ mod tests {
             ..Default::default()
         }));
         let current = flows(&[flow("f1", "p1", 10), flow("f2", "p1", 10), too_small]);
-        let old = counters(&["f1", "f2", "f3"]);
 
         // p1 expands before p2 fails; nothing of it may survive.
         let Err(err) = plan_start(
             &names(&["f2", "f3"]),
             &running,
             &current,
-            &old,
             &limited(u64::MAX),
-            &HashSet::new(),
         ) else {
             panic!("expected an error");
         };
@@ -1862,9 +2070,7 @@ mod tests {
             &names(&["f1"]),
             &running,
             &flows(&[ranged]),
-            &HashMap::new(),
             &limited(u64::MAX),
-            &HashSet::new(),
         ) else {
             panic!("expected an error");
         };
@@ -1883,14 +2089,12 @@ mod tests {
             &names(&["z", "a", "z"]),
             &running,
             &current,
-            &HashMap::new(),
             &limited(u64::MAX),
-            &HashSet::new(),
         )
         .unwrap();
 
-        assert_eq!(plan[0].flow_names, names(&["z", "a"]));
-        assert_eq!(plan[0].patterns.len(), 2);
+        assert_eq!(plan.starts[0].flow_names, names(&["z", "a"]));
+        assert_eq!(plan.starts[0].patterns.len(), 2);
     }
 
     #[test]
@@ -1899,25 +2103,17 @@ mod tests {
         let running = RunningFlows::from([("p1", idle.as_slice())]);
         let current = flows(&[flow("a", "p1", 10), flow("z", "p1", 10)]);
 
-        let plan = plan_start(
-            &names(&["z", "a"]),
-            &running,
-            &current,
-            &HashMap::new(),
-            &limited(u64::MAX),
-            &HashSet::new(),
-        )
-        .unwrap();
+        let plan = plan_start(&names(&["z", "a"]), &running, &current, &limited(u64::MAX)).unwrap();
 
         assert_eq!(
-            summary(&plan),
+            summary(&plan.starts),
             [("p1", names(&["z", "a"]), names(&["z", "a"]))]
         );
-        assert_eq!(plan[0].patterns.len(), 2);
+        assert_eq!(plan.starts[0].patterns.len(), 2);
     }
 
     #[test]
-    fn a_new_flow_is_appended_to_the_running_ones_in_their_order() {
+    fn only_a_new_flow_is_added_to_the_worker_of_its_port() {
         let on_p1 = names(&["z", "m"]);
         let running = RunningFlows::from([("p1", on_p1.as_slice())]);
         let current = flows(&[
@@ -1926,46 +2122,28 @@ mod tests {
             flow("z", "p1", 10),
         ]);
 
-        let plan = plan_start(
-            &names(&["a"]),
-            &running,
-            &current,
-            &counters(&["z", "m"]),
-            &limited(u64::MAX),
-            &HashSet::new(),
-        )
-        .unwrap();
+        let plan = plan_start(&names(&["a"]), &running, &current, &limited(u64::MAX)).unwrap();
 
-        assert_eq!(
-            summary(&plan),
-            [("p1", names(&["z", "m", "a"]), names(&["a"]))]
-        );
-        assert_eq!(plan[0].patterns.len(), 3);
+        assert_eq!(summary(&plan.adds), [("p1", names(&["a"]), names(&["a"]))]);
+        assert!(plan.starts.is_empty());
+        assert_eq!(plan.adds[0].patterns.len(), 1);
     }
 
     #[test]
-    fn restarting_one_of_several_flows_moves_it_last_and_resets_only_it() {
+    fn restarting_one_of_several_flows_plans_and_resets_only_it() {
         let on_p1 = names(&["z", "m"]);
         let running = RunningFlows::from([("p1", on_p1.as_slice())]);
         let current = flows(&[flow("m", "p1", 10), flow("z", "p1", 10)]);
-        let old = counters(&["z", "m"]);
 
-        let plan = plan_start(
-            &names(&["z"]),
-            &running,
-            &current,
-            &old,
-            &limited(u64::MAX),
-            &HashSet::new(),
-        )
-        .unwrap();
+        let plan = plan_start(&names(&["z"]), &running, &current, &limited(u64::MAX)).unwrap();
 
-        assert_eq!(summary(&plan), [("p1", names(&["m", "z"]), names(&["z"]))]);
-        assert_eq!(plan[0].patterns.len(), 2);
-        // m's pattern counts into the existing counters, z's into new ones.
-        assert_eq!(Arc::strong_count(&old["m"].counters), 2);
-        assert_eq!(Arc::strong_count(&old["z"].counters), 1);
-        assert_eq!(Arc::strong_count(&plan[0].new_counters[0].1.counters), 2);
+        assert_eq!(summary(&plan.adds), [("p1", names(&["z"]), names(&["z"]))]);
+        assert!(plan.starts.is_empty());
+        assert_eq!(plan.adds[0].patterns.len(), 1);
+        assert_eq!(
+            Arc::strong_count(&plan.adds[0].new_counters[0].1.counters),
+            2
+        );
     }
 
     #[test]
@@ -2249,79 +2427,6 @@ mod tests {
     }
 
     #[test]
-    fn starting_on_a_paused_port_requires_all_of_its_flows() {
-        let (on_p1, on_p2) = (names(&["a", "b"]), names(&["c"]));
-        let running = RunningFlows::from([("p1", on_p1.as_slice()), ("p2", on_p2.as_slice())]);
-        let current = flows(&[
-            flow("a", "p1", 10),
-            flow("b", "p1", 10),
-            flow("c", "p2", 10),
-            flow("d", "p1", 10),
-        ]);
-        let check = |target: &[&str], paused: &[&str]| {
-            plan_start(
-                &names(target),
-                &running,
-                &current,
-                &HashMap::new(),
-                &limited(u64::MAX),
-                &paused.iter().copied().collect(),
-            )
-            .map(|_| ())
-        };
-
-        // All flows of p1, and that of p2.
-        let (p1, p2, both) = (&["a", "b"][..], &["c"][..], &["a", "b", "c"][..]);
-
-        // A restart of one flow of the port, and a new flow joining it.
-        for target in [&["a"][..], &["d"][..]] {
-            let msg = check(target, p1).unwrap_err().to_string();
-            assert!(msg.contains("port \"p1\""), "{msg}");
-            assert!(msg.contains("resume or stop"), "{msg}");
-            assert!(msg.contains("start them all together"), "{msg}");
-        }
-        let msg = check(&["a"], p1).unwrap_err().to_string();
-        assert!(msg.contains("flow \"b\""), "{msg}");
-
-        check(&["a", "b"], p1).unwrap();
-        check(&["d", "b", "a"], p1).unwrap();
-        // The start does not touch p2.
-        check(&["a", "b"], both).unwrap();
-        // Nothing paused on the port being started.
-        check(&["a"], p2).unwrap();
-    }
-
-    #[test]
-    fn a_start_requires_only_the_paused_flows_of_its_port() {
-        let (on_p1, on_p2) = (names(&["a", "b", "c"]), names(&["e"]));
-        let running = RunningFlows::from([("p1", on_p1.as_slice()), ("p2", on_p2.as_slice())]);
-        let current = flows(&[
-            flow("a", "p1", 10),
-            flow("b", "p1", 10),
-            flow("c", "p1", 10),
-            flow("d", "p1", 10),
-            flow("e", "p2", 10),
-        ]);
-        let check = |target: &[&str]| {
-            plan_start(
-                &names(target),
-                &running,
-                &current,
-                &HashMap::new(),
-                &limited(u64::MAX),
-                &HashSet::from(["b", "c", "e"]),
-            )
-            .map(|_| ())
-        };
-
-        // The paused "c" is missing, the unpaused "a" may be.
-        let msg = check(&["b", "d"]).unwrap_err().to_string();
-        assert!(msg.contains("port \"p1\": flow \"c\" is paused"), "{msg}");
-        check(&["c", "b"]).unwrap();
-        check(&["d", "b", "c"]).unwrap();
-    }
-
-    #[test]
     fn a_flow_of_a_tx_worker_is_started_or_paused_and_any_other_stopped() {
         let (mut worker_flows, _) = abc();
         for paused in [false, true] {
@@ -2338,57 +2443,6 @@ mod tests {
             }
         }
         assert_eq!(flow_transmit("a", None), "stopped");
-    }
-
-    #[test]
-    fn a_paused_later_port_is_checked_after_an_unpaused_one() {
-        let (on_p1, on_p2) = (names(&["a"]), names(&["b", "c"]));
-        let running = RunningFlows::from([("p1", on_p1.as_slice()), ("p2", on_p2.as_slice())]);
-        let current = flows(&[
-            flow("a", "p1", 10),
-            flow("b", "p2", 10),
-            flow("c", "p2", 10),
-        ]);
-        let Err(err) = plan_start(
-            &names(&["a", "b"]),
-            &running,
-            &current,
-            &HashMap::new(),
-            &limited(u64::MAX),
-            &HashSet::from(["b", "c"]),
-        ) else {
-            panic!("expected an error");
-        };
-
-        let msg = err.to_string();
-        assert!(msg.contains("port \"p2\""), "{msg}");
-        assert!(msg.contains("flow \"c\""), "{msg}");
-    }
-
-    #[test]
-    fn a_paused_port_rejects_a_start_before_any_flow_is_expanded() {
-        let on_p1 = names(&["a"]);
-        let running = RunningFlows::from([("p1", on_p1.as_slice())]);
-        // Expanding this flow fails on its arp operation.
-        let mut bad = flow("b", "p1", 10);
-        bad.packet[1] =
-            serde_json::from_value(json!({"choice": "arp", "arp": {"operation": {"value": 3}}}))
-                .unwrap();
-        let current = flows(&[flow("a", "p1", 10), bad]);
-
-        let Err(err) = plan_start(
-            &names(&["b"]),
-            &running,
-            &current,
-            &HashMap::new(),
-            &limited(u64::MAX),
-            &HashSet::from(["a"]),
-        ) else {
-            panic!("expected an error");
-        };
-
-        let msg = format!("{err:#}");
-        assert!(msg.contains("flow \"a\" is paused"), "{msg}");
     }
 
     /// A flow at 10 % of the line rate.
@@ -2424,15 +2478,7 @@ mod tests {
         };
         let target = names(&["a", "b"]);
 
-        let started = plan_start(
-            &target,
-            &running,
-            &current,
-            &HashMap::new(),
-            &resources,
-            &HashSet::new(),
-        )
-        .unwrap();
+        let started = plan_start(&target, &running, &current, &resources).unwrap();
         let resumed =
             plan_resume(&target, &running, &current, &HashMap::new(), &resources).unwrap();
 
@@ -2440,8 +2486,8 @@ mod tests {
             Some(Rate::LineBps(100_000_000)),
             Some(Rate::LineBps(1_000_000_000)),
         );
-        // The restart of p2 reads the speed for c again.
-        assert_eq!(rates(&started), [slow, fast, fast]);
+        assert_eq!(rates(&started.starts), [slow]);
+        assert_eq!(rates(&started.adds), [fast]);
         assert_eq!(rates(&resumed.starts), [slow]);
         assert_eq!(rates(&resumed.adds), [fast]);
     }
@@ -2467,15 +2513,7 @@ mod tests {
                 signatures: &SIGNATURES,
             };
             let a = names(&["a"]);
-            let start = plan_start(
-                &a,
-                &running,
-                &current,
-                &HashMap::new(),
-                &resources,
-                &HashSet::new(),
-            )
-            .map(|_| ());
+            let start = plan_start(&a, &running, &current, &resources).map(|_| ());
             let resume =
                 plan_resume(&a, &running, &current, &HashMap::new(), &resources).map(|_| ());
 
@@ -2496,15 +2534,16 @@ mod tests {
         // c stays in its worker, which this start does not touch.
         let current = flows(&[flow("a", "p1", 10), percent("c", "p2")]);
 
-        plan_start(
-            &names(&["a"]),
-            &running,
-            &current,
-            &HashMap::new(),
-            &limited(u64::MAX),
-            &HashSet::new(),
-        )
-        .unwrap();
+        plan_start(&names(&["a"]), &running, &current, &limited(u64::MAX)).unwrap();
+    }
+
+    #[test]
+    fn a_start_reads_no_link_speed_for_the_running_flows_of_its_port() {
+        let on_p1 = names(&["c"]);
+        let running = RunningFlows::from([("p1", on_p1.as_slice())]);
+        let current = flows(&[flow("a", "p1", 10), percent("c", "p1")]);
+
+        plan_start(&names(&["a"]), &running, &current, &limited(u64::MAX)).unwrap();
     }
 
     /// [`flow`] received on "p2".
@@ -2521,7 +2560,7 @@ mod tests {
     }
 
     #[test]
-    fn a_started_flow_gets_a_fresh_signature_and_a_running_one_keeps_its_own() {
+    fn every_started_flow_gets_a_fresh_signature_of_its_own() {
         let on_p1 = names(&["a"]);
         let running = RunningFlows::from([("p1", on_p1.as_slice())]);
         let current = flows(&[
@@ -2531,17 +2570,9 @@ mod tests {
         ]);
         let old = signed_counters(&["a", "b"]);
 
-        let plan = plan_start(
-            &names(&["b", "c"]),
-            &running,
-            &current,
-            &old,
-            &limited(u64::MAX),
-            &HashSet::new(),
-        )
-        .unwrap();
+        let plan = plan_start(&names(&["b", "c"]), &running, &current, &limited(u64::MAX)).unwrap();
 
-        let [port] = &plan[..] else {
+        let [port] = &plan.adds[..] else {
             panic!("one port");
         };
         let fresh: HashMap<&str, &FlowCounters> = port
@@ -2549,6 +2580,10 @@ mod tests {
             .iter()
             .map(|(name, c)| (name.as_str(), c))
             .collect();
+        // The running "a" is not planned, so its pattern keeps what it has.
+        assert!(plan.starts.is_empty());
+        assert_eq!(port.flow_names, names(&["b", "c"]));
+        assert_eq!(port.patterns.len(), 2);
         assert_eq!(fresh.len(), 2);
         let (a, b, c) = (
             old["a"].signature,
@@ -2557,7 +2592,7 @@ mod tests {
         );
         assert_ne!(b, old["b"].signature);
         assert!(b != c && b != a && c != a);
-        for (name, signature) in [("a", a), ("b", b), ("c", c)] {
+        for (name, signature) in [("b", b), ("c", c)] {
             assert_eq!(planned_signature(port, name), signature, "{name}");
         }
     }
@@ -2729,17 +2764,9 @@ mod tests {
         let running = RunningFlows::from([("p1", idle.as_slice())]);
         let current = flows(&[flow("a", "p1", 10)]);
 
-        let plan = plan_start(
-            &names(&["a"]),
-            &running,
-            &current,
-            &HashMap::new(),
-            &limited(u64::MAX),
-            &HashSet::new(),
-        )
-        .unwrap();
+        let plan = plan_start(&names(&["a"]), &running, &current, &limited(u64::MAX)).unwrap();
 
-        let [port] = &plan[..] else {
+        let [port] = &plan.starts[..] else {
             panic!("one port");
         };
         assert_eq!(port.new_counters[0].1.signature, None);
@@ -2797,6 +2824,14 @@ mod tests {
             names
         };
         assert_eq!(collected(plan.new_counters()), names(&["added", "started"]));
-        assert_eq!(collected(new_counters(&plan.adds)), names(&["added"]));
+        assert_eq!(
+            collected(
+                plan.adds
+                    .iter()
+                    .flat_map(|add| add.new_counters.clone())
+                    .collect()
+            ),
+            names(&["added"])
+        );
     }
 }

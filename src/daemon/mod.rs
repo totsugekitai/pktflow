@@ -45,10 +45,9 @@ use crate::{
     config::{Config, PortConfig, find_duplicate_pci},
     daemon::{
         flows::{
-            FlowCounters, NewCounters, PortStart, Resources, ResumePlan, RunningFlows, WorkerFlows,
-            check_running_flows, flow_transmit, loss, paused_flows, plan_resume, plan_start,
-            plan_stop, publish, resolve_names, resume_workers, rx_tables, stale_counters,
-            update_workers,
+            FlowCounters, Operation, PortStart, Resources, RunningFlows, TxPlan, WorkerFlows,
+            apply_to_workers, check_running_flows, flow_transmit, loss, plan_resume, plan_start,
+            plan_stop, publish, resolve_names, rx_tables, stale_counters, update_workers,
         },
         otg::{
             capture::{CaptureQuery, Packets},
@@ -588,9 +587,9 @@ struct Daemon {
     rx_flows: HashMap<String, RxFlows>,
     port_rates: RateHistory,
     flow_rates: RateHistory,
-    /// Most bytes the frame tables of all running flows may take. While a
-    /// port's flows are being restarted, or flows are being updated, the old
-    /// and new tables coexist, so up to twice this may be used briefly.
+    /// Most bytes the frame tables of all running flows may take. While flows
+    /// are being started over or updated, their old and new tables coexist, so
+    /// up to twice this may be used briefly.
     flow_table_limit: u64,
     pcap_dir: PathBuf,
 }
@@ -802,10 +801,10 @@ impl Daemon {
     /// counting the new counters of the plan as well as the current ones. Afterwards, also if `apply` failed, they count the current ones
     /// only, which drops replaced signatures and those of flows that did not
     /// start.
-    fn with_published<P: NewCounters>(
+    fn with_published(
         &mut self,
-        plan: P,
-        apply: impl FnOnce(&mut Self, P) -> Result<()>,
+        plan: TxPlan,
+        apply: impl FnOnce(&mut Self, TxPlan) -> Result<()>,
     ) -> Result<()> {
         // Before any Tx starts, so that no frame is received before its flow
         // is known.
@@ -930,31 +929,24 @@ impl Daemon {
     }
 
     fn start_flows(&mut self, backend: &mut DpdkBackend, target: &[String]) -> Result<Reply> {
-        // Everything that can fail on the request is done here, before any
-        // running Tx is stopped.
-        let paused = paused_flows(
-            self.ports
-                .values()
-                .filter_map(|e| e.tx.as_ref())
-                .map(|tx| &tx.flows),
-        );
+        // Everything that can fail on the request is done here, before
+        // anything is changed.
         let plan = plan_start(
             target,
             &running_flows(&self.ports),
             &self.flows,
-            &self.flow_counters,
             &Resources {
                 table_bytes: self.flow_table_limit,
                 link_speed: &|port| link_speed(&self.ports, port),
                 signatures: &self.signatures,
             },
-            &paused,
         )?;
-        self.with_published(plan, |daemon, plan| daemon.spawn_tx(backend, plan))?;
+        self.with_published(plan, |daemon, plan| daemon.apply_tx_plan(backend, plan))?;
         Ok(Reply::Empty)
     }
 
-    /// (Re)starts the Tx workers of `plan`, with no flow paused.
+    /// Starts a Tx worker on the port of each of `plan`, with no flow paused,
+    /// in place of any worker the port still has.
     fn spawn_tx(&mut self, backend: &mut DpdkBackend, plan: Vec<PortStart>) -> Result<()> {
         for start in plan {
             let port_name = start.port;
@@ -1042,31 +1034,30 @@ impl Daemon {
                 signatures: &self.signatures,
             },
         )?;
-        self.with_published(plan, |daemon, plan| {
-            daemon.apply_resume(backend, plan, target)
-        })?;
+        self.with_published(plan, |daemon, plan| daemon.apply_tx_plan(backend, plan))?;
         Ok(Reply::Empty)
     }
 
-    /// Starts, adds and unpauses the flows of a planned resume of `target`.
-    fn apply_resume(
-        &mut self,
-        backend: &mut DpdkBackend,
-        plan: ResumePlan,
-        target: &[String],
-    ) -> Result<()> {
+    /// Applies the `plan` of a start or a resume: starts its new Tx workers,
+    /// and gives the running ones their additions.
+    fn apply_tx_plan(&mut self, backend: &mut DpdkBackend, plan: TxPlan) -> Result<()> {
         // The starts can fail, so they come first.
         self.spawn_tx(backend, plan.starts)?;
         let workers = self
             .ports
             .iter_mut()
             .filter_map(|(name, e)| Some((name.as_str(), &mut e.tx.as_mut()?.flows)));
-        let resumed = resume_workers(workers, plan.adds, target, &mut self.flow_counters);
-        for (port_name, flows) in resumed.changed {
-            info!("Tx resumed on port {port_name:?} for flows {flows:?}.");
+        let applied =
+            apply_to_workers(workers, plan.adds, &plan.operation, &mut self.flow_counters);
+        let done = match plan.operation {
+            Operation::Start => "started",
+            Operation::Resume(_) => "resumed",
+        };
+        for (port_name, flows) in applied.changed {
+            info!("Tx {done} on port {port_name:?} for flows {flows:?}.");
         }
         // Workers that ended after the planning are started anew.
-        self.spawn_tx(backend, resumed.restarts)
+        self.spawn_tx(backend, applied.restarts)
     }
 
     // -------------------------------------------------------------
@@ -1852,14 +1843,18 @@ mod tests {
         let old = flow_counters(daemon);
         daemon.flow_counters.insert("a".to_string(), old.clone());
         let new = flow_counters(daemon);
-        let plan = vec![PortStart {
-            port: "p1".to_string(),
-            flow_names: Vec::new(),
-            patterns: Vec::new(),
-            new_counters: vec![("a".to_string(), new.clone())],
-        }];
+        let plan = TxPlan {
+            starts: vec![PortStart {
+                port: "p1".to_string(),
+                flow_names: Vec::new(),
+                patterns: Vec::new(),
+                new_counters: vec![("a".to_string(), new.clone())],
+            }],
+            adds: Vec::new(),
+            operation: Operation::Start,
+        };
         let outcome = daemon.with_published(plan, |daemon, _| {
-            // Frames of both may arrive while the workers are replaced.
+            // Frames of both may arrive while the flow is started over.
             assert!(new.is_counted_on(rx_flows), "added");
             assert!(old.is_counted_on(rx_flows), "current");
             spawn(daemon, new.clone())
@@ -2027,22 +2022,25 @@ mod tests {
 
     #[test]
     fn the_flows_of_a_start_plan_are_counted_while_it_is_applied() {
-        let (mut daemon, p2) = daemon_receiving(&[flow_between("a", "p1", &["p2"])]);
-        let idle = Vec::new();
+        let (mut daemon, p2) = daemon_receiving(&[
+            flow_between("running", "p1", &["p2"]),
+            flow_between("added", "p1", &["p2"]),
+            flow_between("started", "p2", &["p2"]),
+        ]);
+        let (on_p1, on_p2) = (vec!["running".to_string()], Vec::new());
         let plan = plan_start(
-            &["a".to_string()],
-            &RunningFlows::from([("p1", &idle[..])]),
+            &["added".to_string(), "started".to_string()],
+            &RunningFlows::from([("p1", &on_p1[..]), ("p2", &on_p2[..])]),
             &daemon.flows,
-            &daemon.flow_counters,
             &resources(&daemon),
-            &HashSet::new(),
         )
         .unwrap();
 
         let mut applied = false;
         daemon
             .with_published(plan, |_, plan| {
-                assert!(plan[0].new_counters[0].1.is_counted_on(&p2));
+                assert!(plan.adds[0].new_counters[0].1.is_counted_on(&p2), "add");
+                assert!(plan.starts[0].new_counters[0].1.is_counted_on(&p2), "start");
                 applied = true;
                 Ok(())
             })
