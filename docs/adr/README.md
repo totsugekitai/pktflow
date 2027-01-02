@@ -15,8 +15,9 @@ An ADR records one design decision: the situation, what was decided, what was re
 | [0009](0009-pace-by-frame-cost.md) | Pace Tx by the cost of each frame | Accepted |
 | [0010](0010-match-flows-by-signature.md) | Match received frames to flows by a signature | Accepted |
 | [0011](0011-write-only-what-differs.md) | Write only the parts of a frame that are not zero | Accepted |
+| [0012](0012-refuse-requests-from-web-pages.md) | Refuse API requests that come from web pages | Accepted |
 
-ADRs 0001 to 0008 were written on 2026-12-30 from commit messages, pull requests, and design notes. Their dates are those of the decisions, so they are not in numerical order.
+ADRs 0001 to 0008 were written on 2026-12-30 from commit messages, pull requests, and design notes. Their dates are those of the decisions, so they are not in numerical order. The same applies to ADR 0012, written on 2027-01-02.
 
 ## Rules
 
